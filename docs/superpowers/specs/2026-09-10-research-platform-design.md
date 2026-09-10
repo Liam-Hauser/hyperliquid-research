@@ -136,7 +136,7 @@ class Bar:
 class AssetState:
     """Everything an Idea needs to decide, immediately after a bar has
     closed."""
-    bar_history: list[Bar]       # chronological, most recent last -- INCLUDES the bar that just closed
+    bar_history: tuple[Bar, ...]  # chronological, most recent last -- INCLUDES the bar that just closed
     position_qty: float          # signed: + long, - short
     position_avg_px: float | None
     cum_funding_usd: float
@@ -146,7 +146,11 @@ class AssetState:
 already fully realized by the time `on_bar` is called for it, so there is
 no look-ahead in reading its close. What prevents look-ahead is that the
 `Intent` this produces only rests through the *next* bar (§9), which
-hasn't happened yet. Because §9 only calls `build_asset_state`/`on_bar`
+hasn't happened yet. `bar_history` is a `tuple`, not a `list` — `AssetState`
+is `frozen=True`, but a frozen dataclass only stops the *field* from being
+reassigned, not a mutable list's contents from being appended to; a `tuple`
+closes that gap structurally rather than relying on `build_asset_state`
+remembering to always construct a fresh list. Because §9 only calls `build_asset_state`/`on_bar`
 for an asset once that asset actually has a bar at `t_ms` (see the
 missing-bar handling in §9 below), `bar_history` is never empty when
 `on_bar` runs — an asset's first-ever call already has exactly one bar in
@@ -354,16 +358,28 @@ quote is a function of information available *before* bar `T` (§5's
 `bar_history` cutoff), and only bar `T`'s own high/low — realized after the
 quote was set — decides whether it filled.
 
-### 8.3 Deferred: `L2ReplayExecutionModel`
+### 8.3 Deferred: better fill models, once real market data exists
 
-Not built in Phase 1. Noted here because it's the reason the
-`ExecutionModel` seam exists at all: the reference database already has
-`l2book_snapshot` / `l2book_snapshot_level` / `l2book_diff` /
-`l2book_diff_change` tables (currently unpopulated — no recorder writes to
-them yet). Once a recorder exists and those tables have data, a
-queue-aware execution model can be added as a second `ExecutionModel`
-implementation with no change to `SimulationEngine`, `Idea`, or
-`SimpleQuoterIdea`.
+Not built in Phase 1, but this is the reason the `ExecutionModel` seam
+exists — either of these plugs in as a second implementation with no
+change to `SimulationEngine`, `Idea`, or `SimpleQuoterIdea`:
+
+- **`TradePrintExecutionModel`** (preferred next step): uses the `trades`
+  hypertable (already in the reference schema, currently unpopulated) to
+  check whether the market actually *traded through* a resting quote's
+  price after it was placed, rather than just touching it on an OHLC
+  high/low. More realistic than `TouchFillExecutionModel` without needing
+  order-book data at all.
+- **`L2ReplayExecutionModel`**: queue-aware, using `l2book_snapshot(_level)`
+  /`l2book_diff(_change)` (also unpopulated). Considered and deliberately
+  not prioritized: L2 feeds are throttled and can lag by ~1s in practice,
+  making them a weaker foundation for realistic fill simulation than
+  trade prints — the extra fidelity L2 nominally offers doesn't survive
+  that lag in a live-comparable way.
+
+Both require a recorder that doesn't exist yet to populate their source
+tables — neither is closer than "next phase" regardless of which is
+preferred.
 
 ## 9. Simulation engine (`research/engine/simulation.py`)
 
@@ -378,8 +394,10 @@ throughout this section without ever pinning down what it was, while
 `repository.py`'s functions take `dex`/`ticker` as two separate
 arguments — a real seam where an implementer keying on bare ticker would
 silently defeat §10.1's whole cross-dex-collision fix.) `build_asset_state`
-splits it back into `(dex, ticker)` — `asset.split(":", 1)` — wherever it
-needs to call `repository.bar_series(dex, ticker, ...)`.
+uses `asset` two different ways, not uniformly: passed whole to
+`ledger.position_snapshot(asset)`, but split via `asset.split(":", 1)`
+into `(dex, ticker)` only for the one call that needs those separately —
+`repository.bar_series(dex, ticker, ...)`.
 
 ```
 resting: dict[str, list[Intent]] = {asset: [] for asset in tracked_assets}
@@ -413,7 +431,12 @@ makes this acceptable rather than arbitrary-and-hidden is that it's the
 `funding_skew_weight` values is comparing runs that all made the same
 ordering choice — the comparison Phase 1 actually needs stays valid even
 though any single run's absolute P&L carries this documented convention's
-influence.
+influence. How often this actually matters is an empirical question, not
+a theoretical one — §14's golden-path test reports what fraction of a
+real run's bars have both sides fill, so this stops being an unmeasured
+assumption once the first real run exists. It's more likely to bite near
+`max_inventory`, where §7.1's clamp can make `bid_sz` and `ask_sz` very
+different sizes on the same bar.
 
 `accrue_funding` and `record_equity` are `PortfolioLedger` methods, not
 free functions — written as bare calls above only because this is
@@ -480,6 +503,14 @@ class LedgerSnapshot:
     fills: list[Fill]
     equity_curve: list[tuple[int, float]]   # (t_ms, equity) from every record_equity call
 ```
+
+`snapshot()` returns the **full accumulated** `fills`/`equity_curve` for
+the run so far, not a delta since the last call — simplest contract, and
+sized fine for Phase 1's run lengths (weeks to months of hourly bars is
+thousands of points, not millions). If run lengths grow enough for this
+to matter, streaming `fills.csv` writes during the run rather than
+accumulating in memory is the fix, not something to build speculatively
+now.
 
 (An earlier draft named only `accrue_funding`/`apply`/`record_equity`/
 `position_snapshot` — enough for the engine loop, but nothing `report.py`
@@ -573,6 +604,12 @@ builder-dex indices start at 1 (`xyz` was 1, `para` was 8 as of this
 check — these shift as new dexes list, so `ensure_asset` re-derives them
 every time, never hardcodes them). `index_in_meta` is the ticker's
 position in that one dex's own `{"type": "meta", "dex": dex}` `universe[]`.
+"Never hardcodes" doesn't mean "one API round-trip per asset," though:
+both calls' results are cached in memory for the lifetime of one CLI
+invocation (§11.1) — backfilling ten tickers on the same dex needs one
+`perpDexs` call and one `meta` call total, not twenty, and correctness
+(re-deriving per process start, since dex listings do shift) isn't
+traded away to get that.
 
 *(Two earlier drafts of this section reasoned from a docstring summary in
 `assets.py` rather than the live API and concluded the opposite — that
@@ -723,8 +760,13 @@ def ensure_asset(dex: str, ticker: str, asset_type: str = "hip3") -> int:
 def backfill_funding(dex: str, ticker: str, start_ms: int, end_ms: int) -> int:
     """ensure_asset() first, then pulls fundingHistory via
     HyperliquidMarketClient, upserts into funding_rate_history ON
-    CONFLICT (coin_id, server_time) DO UPDATE. Returns rows written.
-    Safe to re-run over an overlapping range."""
+    CONFLICT (coin_id, server_time) DO UPDATE SET funding_rate =
+    EXCLUDED.funding_rate WHERE funding_rate_history.funding_rate IS
+    DISTINCT FROM EXCLUDED.funding_rate -- not a bare DO UPDATE, so
+    re-running backfill over an already-populated range is a genuine
+    no-op (no write at all) unless Hyperliquid's own value actually
+    changed, rather than unconditionally overwriting on every re-run.
+    Returns rows written (inserted or actually changed, not touched)."""
 
 def backfill_candles(dex: str, ticker: str, start_ms: int, end_ms: int, interval: str = "1h") -> int:
     """Same shape, candleSnapshot -> candles, but upserts ON CONFLICT
@@ -786,6 +828,18 @@ this is expected whenever backfill windows for the two series don't
 exactly line up, or a print was missed, not treated as an error. §7.1
 specifies how `SimpleQuoterIdea` handles that `None`.
 
+**This floor-and-equality join is only correct when `interval` matches
+funding's actual cadence (hourly, i.e. `interval="1h"`).** For any wider
+interval (e.g. `"4h"`), a funding print doesn't necessarily floor to the
+same boundary the candle closes on — flooring a print at `03:59:58` to a
+4h grid lands it on `00:00`, not the `04:00` candle it economically
+belongs to, silently misattributing it rather than dropping it. Phase 1's
+CLI (§11.1) defaults to and is only validated against `interval="1h"`;
+using a wider interval needs a real interval-containment join (bucket the
+print by which candle's time range it falls inside, not by flooring both
+to the same grid independently) before its `funding_rate` values can be
+trusted.
+
 ## 11. Config (`research/config.py`)
 
 A `ResearchConfig` dataclass — the removed bot had its own `config.py`
@@ -798,7 +852,7 @@ class SimpleQuoterConfig:
     half_spread_bps: float
     quote_size: float
     inventory_skew_bps_per_unit: float
-    funding_skew_weight: float       # 0.0 - 1.0, the knob
+    funding_skew_weight: float       # 0.0 - 1.0, the knob; CLI default 0.0 (funding-blind baseline) -- a single `run` with no --funding-skew-weight flag gets the baseline, not an arbitrary influence level
     funding_skew_bps_per_ann_pct: float
     max_inventory: float             # hard cap, unleveraged by construction
     fee_bps: float                    # fee per fill, caller's choice (maker or taker) -- TouchFillExecutionModel fills resting quotes, a maker-shaped fill (§8.2), not a taker crossing the spread like backtest.py's bot
@@ -872,6 +926,22 @@ spread capture" as a metric without ever defining it — dropped rather
 than left as another undefined term; the P&L/funding split above already
 answers Phase 1's actual question.)*
 
+**Every `summary.json` and `sweep_comparison.csv` carries this disclaimer
+verbatim, the same way `backtest.py`'s old `BACKTEST_DISCLAIMER` did:**
+absolute P&L is not predictive of live performance — `TouchFillExecutionModel`
+assumes zero slippage, no queue priority, and full size at the touch
+(§8.2). These numbers are for *relative* comparison across
+`funding_skew_weight` values within one run's fixed assumptions, not a
+forecast of what live quoting would actually earn.
+
+A `sweep_comparison.csv` from a single `(dex, ticker, window)` is also
+only as trustworthy as that one sample: report whether performance moves
+smoothly across `funding_skew_weight` values or peaks sharply at one —
+a sharp peak on a single ticker/window is a red flag for overfitting to
+that specific sample, not a discovery. Treat the first sweep as a
+methodology check, not a conclusion, until it's been repeated on a
+second ticker and a non-overlapping window.
+
 ## 14. Testing
 
 - `research/domain`, `research/ideas`, `research/engine`: pure unit tests
@@ -886,7 +956,11 @@ answers Phase 1's actual question.)*
   `SimulationEngine`, assert the report's numbers are internally consistent
   against §9's full net-P&L formula (`funding + realized price P&L - fees
   + unrealized P&L == net P&L`) — not the shorter form that only holds
-  when a window happens to end flat.
+  when a window happens to end flat. This same run also reports what
+  fraction of bars had both `Quote` sides fill (§9's fill-ordering note) —
+  not asserted against a threshold (there's no "correct" value), just
+  surfaced so the first real run turns that convention's materiality into
+  a known number instead of an open question.
 
 ## 15. Milestones
 
