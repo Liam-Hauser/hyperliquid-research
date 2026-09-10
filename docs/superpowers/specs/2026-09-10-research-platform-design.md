@@ -189,11 +189,15 @@ class Idea(ABC):
     intent_type: ClassVar[type[Intent]]  # which Intent subclass on_bar() returns
 
     @abstractmethod
-    def on_bar(self, state: AssetState, config) -> Intent | None:
+    def on_bar(self, state: AssetState, config: Any) -> Intent | None:
         """Called once per (asset, bar). Pure function of `state` and
         `config` -- no I/O, no hidden state beyond what the Idea itself
         owns (e.g. an EMA it maintains internally is fine; reaching back
-        into the engine or database is not)."""
+        into the engine or database is not). The ABC declares `config:
+        Any` since each concrete `Idea` narrows it to its own config type
+        -- `SimpleQuoterIdea.on_bar`'s signature narrows to `config:
+        SimpleQuoterConfig` (§11), not something a future idea's config
+        type has to be compatible with."""
 ```
 
 `Idea.intent_type` is a concrete class attribute (e.g.
@@ -213,7 +217,7 @@ Each bar, computes a bid/ask around the previous bar's close:
 mid = state.bar_history[-1].close
 current_funding_ann_pct = annualize(state.bar_history[-1].funding_rate)  # None if this bar has no matching funding print (see §10.7)
 inventory_skew = -inventory_skew_bps_per_unit * state.position_qty
-funding_skew   = 0.0 if current_funding_ann_pct is None else funding_skew_weight * funding_skew_bps_per_ann_pct * current_funding_ann_pct
+funding_skew   = 0.0 if current_funding_ann_pct is None else -funding_skew_weight * funding_skew_bps_per_ann_pct * current_funding_ann_pct
 center = mid * (1 + (inventory_skew + funding_skew) / 10_000)
 bid_px = center * (1 - half_spread_bps / 10_000)
 ask_px = center * (1 + half_spread_bps / 10_000)
@@ -227,12 +231,29 @@ return None if bid_sz == 0.0 and ask_sz == 0.0 else Quote(bid_px, bid_sz, ask_px
   parameters, always active.
 - `funding_skew_weight` **is the knob**: `0.0` makes this a funding-blind
   quoter (a legitimate baseline); `1.0` fully leans the quotes toward
-  accumulating inventory on whichever side is currently paid. Running the
-  same `SimpleQuoterIdea` at `funding_skew_weight ∈ {0, 0.25, 0.5, 0.75, 1}`
-  against the same ticker/window is the Phase 1 experiment. (An earlier
-  draft wrote this term as `weight * sign(x) * k * |x|` — algebraically
-  identical to `weight * k * x` since `sign(x) * |x| = x`; simplified here
-  to the direct product since nothing in Phase 1 needs the two apart.)
+  *collecting* funding. Running the same `SimpleQuoterIdea` at
+  `funding_skew_weight ∈ {0, 0.25, 0.5, 0.75, 1}` against the same
+  ticker/window is the Phase 1 experiment.
+- **Sign, worked through explicitly, because an earlier draft got this
+  backwards and it's the sign of the whole experiment:** on Hyperliquid,
+  positive funding means longs pay shorts — the short side is the one
+  *collecting*. A quoter that wants to collect funding should therefore
+  bias toward accumulating a **short** position when funding is positive,
+  which means *lowering* `center` (a lower ask is more likely to be hit,
+  selling into short; a lower bid is less likely to be hit, buying less).
+  The formula's leading `-` sign encodes exactly that: positive
+  `current_funding_ann_pct` combined with a positive, "how strongly should
+  I lean into this" `funding_skew_bps_per_ann_pct` produces a *negative*
+  `funding_skew`, lowering `center`. `funding_skew_bps_per_ann_pct` is
+  meant to be entered as a positive sensitivity magnitude — the
+  collection-direction sign is built into the formula, not something a
+  CLI user has to get right by guessing whether to type a negative
+  number. (An earlier draft omitted the leading `-` entirely, which
+  biased the quoter toward *paying* funding at `funding_skew_weight > 0`
+  — the opposite of the intended experiment — and separately wrote this
+  term as `weight * sign(x) * k * |x|`, algebraically identical to
+  `weight * k * x` since `sign(x) * |x| = x`; simplified to the direct
+  product since nothing in Phase 1 needs the two apart.)
 - `max_inventory` **is a true hard cap, not just a stop-quoting
   threshold**: `bid_sz`/`ask_sz` are clamped to whatever room remains
   before `position_qty` would cross `±max_inventory`, not merely zeroed
@@ -241,7 +262,12 @@ return None if bid_sz == 0.0 and ask_sz == 0.0 else Quote(bid_px, bid_sz, ask_px
   the cap by up to a full `quote_size` — a real gap an earlier draft had,
   caught by independent review, since that draft's docstring claimed a
   hard cap while the logic only implemented the weaker threshold. Clamping
-  the size itself is what makes "hard cap" true.
+  the size itself is what makes "hard cap" true. Proof, since both fills
+  can land in the same bar (§9's fill-ordering note): starting from any
+  `initial` with `-max_inventory <= initial <= max_inventory`, `final =
+  initial + bid_sz - ask_sz <= initial + (max_inventory - initial) - 0 =
+  max_inventory`, and `final >= initial + 0 - (initial + max_inventory) =
+  -max_inventory` — the cap holds regardless of fill order.
 - `current_funding_ann_pct` comes from `state.bar_history[-1].funding_rate`,
   annualized the way `models.py`'s `FundingQuote.funding_ann_pct` does:
   `rate * (HOURS_PER_YEAR / FUNDING_INTERVAL_HOURS) * 100`. `research/`
@@ -372,10 +398,15 @@ change to `SimulationEngine`, `Idea`, or `SimpleQuoterIdea`:
   order-book data at all.
 - **`L2ReplayExecutionModel`**: queue-aware, using `l2book_snapshot(_level)`
   /`l2book_diff(_change)` (also unpopulated). Considered and deliberately
-  not prioritized: L2 feeds are throttled and can lag by ~1s in practice,
-  making them a weaker foundation for realistic fill simulation than
-  trade prints — the extra fidelity L2 nominally offers doesn't survive
-  that lag in a live-comparable way.
+  not prioritized, on two grounds of different weight: (a) the user's own
+  operating experience is that L2 feeds are throttled and can lag by ~1s
+  in practice — a real-world observation, not independently re-verified
+  against a live feed in this spec the way §10.1's API claims were, so
+  it's carried here as a stated, trusted input rather than a
+  self-verified fact; (b) independent of that, `trades` is the smaller,
+  simpler table to populate first regardless of L2's fidelity ceiling —
+  a `TradePrintExecutionModel` is useful sooner even if L2 later proves
+  worth adding too.
 
 Both require a recorder that doesn't exist yet to populate their source
 tables — neither is closer than "next phase" regardless of which is
@@ -432,11 +463,12 @@ makes this acceptable rather than arbitrary-and-hidden is that it's the
 ordering choice — the comparison Phase 1 actually needs stays valid even
 though any single run's absolute P&L carries this documented convention's
 influence. How often this actually matters is an empirical question, not
-a theoretical one — §14's golden-path test reports what fraction of a
-real run's bars have both sides fill, so this stops being an unmeasured
-assumption once the first real run exists. It's more likely to bite near
-`max_inventory`, where §7.1's clamp can make `bid_sz` and `ask_sz` very
-different sizes on the same bar.
+a theoretical one — every run's `summary.json` reports
+`both_sides_fill_fraction` (§13), the share of fill-bars where both sides
+filled, so this stops being an unmeasured assumption once the first real
+run exists rather than a number that only ever appears in a test log.
+It's more likely to bite near `max_inventory`, where §7.1's clamp can
+make `bid_sz` and `ask_sz` very different sizes on the same bar.
 
 `accrue_funding` and `record_equity` are `PortfolioLedger` methods, not
 free functions — written as bare calls above only because this is
@@ -763,10 +795,16 @@ def backfill_funding(dex: str, ticker: str, start_ms: int, end_ms: int) -> int:
     CONFLICT (coin_id, server_time) DO UPDATE SET funding_rate =
     EXCLUDED.funding_rate WHERE funding_rate_history.funding_rate IS
     DISTINCT FROM EXCLUDED.funding_rate -- not a bare DO UPDATE, so
-    re-running backfill over an already-populated range is a genuine
-    no-op (no write at all) unless Hyperliquid's own value actually
-    changed, rather than unconditionally overwriting on every re-run.
-    Returns rows written (inserted or actually changed, not touched)."""
+    re-running backfill over an already-populated range is a no-op for
+    bit-identical values, unlike an unconditional overwrite on every
+    re-run. `IS DISTINCT FROM` on a `DOUBLE PRECISION` column compares
+    bit patterns, not fuzzy equality -- if Hyperliquid's REST API ever
+    returns the same logical rate with a marginally different float
+    representation across two fetches, this still writes. Harmless (the
+    written value is the fresh one either way, and no data is lost) but
+    worth naming precisely: this guarantees "no-op for identical
+    re-fetches," not "no-op unless the true rate changed." Returns rows
+    written (inserted or actually changed, not touched)."""
 
 def backfill_candles(dex: str, ticker: str, start_ms: int, end_ms: int, interval: str = "1h") -> int:
     """Same shape, candleSnapshot -> candles, but upserts ON CONFLICT
@@ -776,7 +814,15 @@ def backfill_candles(dex: str, ticker: str, start_ms: int, end_ms: int, interval
     (coin_id, server_time) DO UPDATE, which Postgres rejects for
     Candle: an ON CONFLICT target must name a real unique constraint
     exactly, and §10.3 added `interval` to Candle's specifically to
-    stop same-epoch-ms candles at different intervals from colliding."""
+    stop same-epoch-ms candles at different intervals from colliding.
+    The no-op WHERE clause checks all four OHLC columns (not just
+    `close`): DO UPDATE fires if ANY of open/high/low/close differs from
+    its EXCLUDED value (`open IS DISTINCT FROM EXCLUDED.open OR high IS
+    DISTINCT FROM EXCLUDED.high OR low IS DISTINCT FROM EXCLUDED.low OR
+    close IS DISTINCT FROM EXCLUDED.close`), and when it does fire, all
+    five value columns (open/high/low/close/volume) are set together --
+    never just the one column that happened to differ, which would leave
+    the row internally inconsistent between old and new values."""
 ```
 
 No incremental/streaming ingestion in Phase 1 — re-running backfill for a
@@ -834,11 +880,16 @@ interval (e.g. `"4h"`), a funding print doesn't necessarily floor to the
 same boundary the candle closes on — flooring a print at `03:59:58` to a
 4h grid lands it on `00:00`, not the `04:00` candle it economically
 belongs to, silently misattributing it rather than dropping it. Phase 1's
-CLI (§11.1) defaults to and is only validated against `interval="1h"`;
-using a wider interval needs a real interval-containment join (bucket the
-print by which candle's time range it falls inside, not by flooring both
-to the same grid independently) before its `funding_rate` values can be
-trusted.
+CLI (§11.1) **rejects any `--interval` other than `"1h"` with a hard
+error** in Phase 1 — not merely a default left unvalidated. Silently
+producing misattributed `funding_rate` values for a wider interval would
+violate §2's own "every simplification is a stated limitation, never a
+silent one" goal; refusing to run is what actually keeps that promise
+here, since the alternative (accept it and get it quietly wrong) is
+exactly what that goal rules out. Widening this needs a real
+interval-containment join (bucket the print by which candle's time range
+it falls inside, not by flooring both to the same grid independently)
+before `--interval` other than `"1h"` can be accepted at all.
 
 ## 11. Config (`research/config.py`)
 
@@ -902,6 +953,16 @@ this is what "no recoding to switch ideas" (§2) looks like at the CLI
 layer: a future idea registers itself in that same dict and both `run`
 and `sweep` work with it unchanged.
 
+`--interval` defaults to `"1h"` and **any other value is a hard CLI
+error** in all three subcommands (§10.7) — not silently accepted and
+silently wrong. `funding_skew_weight` is the only `SimpleQuoterConfig`
+field with a CLI default (`0.0`); the other six (`half-spread-bps`,
+`quote-size`, `inventory-skew-bps-per-unit`, `funding-skew-bps-per-ann-pct`,
+`max-inventory`, `fee-bps`) are required flags — no config file in Phase
+1 to source them from otherwise. The `--start`/`--end` dates in the
+examples above are illustrative, not a recommended window — pick real
+values per experiment.
+
 ## 12. Lineage from the removed bot's code
 
 Nothing here is an import — the bot's code is deleted (§1, §4) — but two
@@ -916,11 +977,13 @@ need to be checked against them.
 
 ## 13. Reporting (`research/reporting/report.py`)
 
-Mirrors the existing `backtest_output/<timestamp>/` convention:
+Mirrors the removed bot's old `backtest_output/<timestamp>/` convention:
 `run_output/<timestamp>/fills.csv`, `summary.json` (net P&L — realized +
 unrealized, per §9's ledger algorithm — funding collected vs. price P&L
-split, fill count, max drawdown), `equity_curve.png`. A `sweep` run
-additionally writes `sweep_comparison.csv` (one row per
+split, fill count, `both_sides_fill_fraction` (§9's fill-ordering note —
+lives here, in every run's actual output, not only in a test log), max
+drawdown), `equity_curve.png`. A `sweep` run additionally writes
+`sweep_comparison.csv` (one row per
 `funding_skew_weight` value tested). *(An earlier draft listed "realized
 spread capture" as a metric without ever defining it — dropped rather
 than left as another undefined term; the P&L/funding split above already
@@ -956,11 +1019,12 @@ second ticker and a non-overlapping window.
   `SimulationEngine`, assert the report's numbers are internally consistent
   against §9's full net-P&L formula (`funding + realized price P&L - fees
   + unrealized P&L == net P&L`) — not the shorter form that only holds
-  when a window happens to end flat. This same run also reports what
-  fraction of bars had both `Quote` sides fill (§9's fill-ordering note) —
-  not asserted against a threshold (there's no "correct" value), just
-  surfaced so the first real run turns that convention's materiality into
-  a known number instead of an open question.
+  when a window happens to end flat. Also asserts `summary.json`'s
+  `both_sides_fill_fraction` field (§13, §9's fill-ordering note) is
+  actually present and in `[0, 1]` — not asserted against a threshold
+  (there's no "correct" value), just confirmed to be computed and
+  reported, since the field belongs in every run's actual output, not
+  only in this test's assertions.
 
 ## 15. Milestones
 
@@ -985,9 +1049,10 @@ second ticker and a non-overlapping window.
   platform. Not blocking for Phase 1 (tickers can be named explicitly on
   the CLI), but worth deciding before `sweep` is run over a wide universe.
 - Whether `SimpleQuoterIdea` should eventually use `mmquotes`' GLFT
-  solver (`closed_form_approximation.py`/`exact_solver.py`) instead of
-  the linear formula in §7.1. Considered during this design and set
-  aside for Phase 1: proper `k`/`A` calibration needs order-flow data
+  (Guéant–Lehalle–Fernandez-Tapia, a closed-form optimal market-making
+  formula) solver (`closed_form_approximation.py`/`exact_solver.py`)
+  instead of the linear formula in §7.1. Considered during this design
+  and set aside for Phase 1: proper `k`/`A` calibration needs order-flow data
   this platform doesn't have (no L2/trade data, §3), and vendoring the
   solver without that calibration pipeline adds real complexity for no
   Phase-1 benefit. Revisit once a later phase adds trade-level data.
