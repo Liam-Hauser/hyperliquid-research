@@ -21,9 +21,14 @@ def backfill_funding(session: Session, client: HyperliquidMarketClient, dex: str
     if not records:
         return 0
 
+    # ON CONFLICT DO UPDATE can't affect the same row twice in one
+    # statement -- dedupe by the conflict key first, keeping the last
+    # occurrence, in case the API ever returns two records for the same
+    # (coin_id, server_time) in one response.
+    by_key = {int(r["time"]): r for r in records}
     rows = [
-        {"coin_id": coin_id, "server_time": int(r["time"]), "funding_rate": float(r["fundingRate"])}
-        for r in records
+        {"coin_id": coin_id, "server_time": t, "funding_rate": float(r["fundingRate"])}
+        for t, r in by_key.items()
     ]
     stmt = insert(FundingRateHistory).values(rows)
     stmt = stmt.on_conflict_do_update(
@@ -42,11 +47,16 @@ def backfill_candles(session: Session, client: HyperliquidMarketClient, dex: str
     if not records:
         return 0
 
+    # ON CONFLICT DO UPDATE can't affect the same row twice in one
+    # statement -- dedupe by the conflict key first, keeping the last
+    # occurrence, in case the API ever returns two records for the same
+    # (coin_id, interval, server_time) in one response.
+    by_key = {int(r["t"]): r for r in records}
     rows = [
-        {"coin_id": coin_id, "server_time": int(r["t"]), "interval": interval,
+        {"coin_id": coin_id, "server_time": t, "interval": interval,
          "open": float(r["o"]), "high": float(r["h"]), "low": float(r["l"]),
          "close": float(r["c"]), "volume": float(r["v"])}
-        for r in records
+        for t, r in by_key.items()
     ]
     stmt = insert(Candle).values(rows)
     stmt = stmt.on_conflict_do_update(

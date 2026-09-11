@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import os
 from datetime import datetime, timezone
 
 from research.config import SimpleQuoterConfig
@@ -47,16 +49,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     backfill_parser = subparsers.add_parser("backfill")
     backfill_parser.add_argument("--dex", required=True)
     backfill_parser.add_argument("--ticker", required=True)
-    backfill_parser.add_argument("--start", required=True)
-    backfill_parser.add_argument("--end", required=True)
+    backfill_parser.add_argument("--start", required=True, help="inclusive start date, UTC (YYYY-MM-DD)")
+    backfill_parser.add_argument("--end", required=True, help="exclusive end date, UTC (YYYY-MM-DD)")
     backfill_parser.add_argument("--interval", default="1h", choices=["1h"])  # Phase 1: hard error for anything else, per spec §10.7/§11.1
 
     run_parser = subparsers.add_parser("run")
     run_parser.add_argument("--idea", required=True, choices=list(IDEA_REGISTRY))
     run_parser.add_argument("--dex", required=True)
     run_parser.add_argument("--ticker", required=True)
-    run_parser.add_argument("--start", required=True)
-    run_parser.add_argument("--end", required=True)
+    run_parser.add_argument("--start", required=True, help="inclusive start date, UTC (YYYY-MM-DD)")
+    run_parser.add_argument("--end", required=True, help="exclusive end date, UTC (YYYY-MM-DD)")
     run_parser.add_argument("--interval", default="1h", choices=["1h"])  # Phase 1: hard error for anything else, per spec §10.7/§11.1
     run_parser.add_argument("--out-dir", default="run_output")
     _add_quoter_config_flags(run_parser, sweep=False)
@@ -65,8 +67,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     sweep_parser.add_argument("--idea", required=True, choices=list(IDEA_REGISTRY))
     sweep_parser.add_argument("--dex", required=True)
     sweep_parser.add_argument("--ticker", required=True)
-    sweep_parser.add_argument("--start", required=True)
-    sweep_parser.add_argument("--end", required=True)
+    sweep_parser.add_argument("--start", required=True, help="inclusive start date, UTC (YYYY-MM-DD)")
+    sweep_parser.add_argument("--end", required=True, help="exclusive end date, UTC (YYYY-MM-DD)")
     sweep_parser.add_argument("--interval", default="1h", choices=["1h"])  # Phase 1: hard error for anything else, per spec §10.7/§11.1
     sweep_parser.add_argument("--out-dir", default="run_output")
     _add_quoter_config_flags(sweep_parser, sweep=True)
@@ -74,8 +76,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run_one(args, funding_skew_weight: float, out_dir: str) -> dict:
-    session_factory = make_session_factory()
+def _run_one(args, funding_skew_weight: float, out_dir: str, session_factory) -> dict:
     session = session_factory()
     try:
         # No HyperliquidMarketClient needed here -- bar_series reads from
@@ -97,15 +98,17 @@ def _run_one(args, funding_skew_weight: float, out_dir: str) -> dict:
             max_inventory=args.max_inventory, fee_bps=args.fee_bps,
         )
         idea = IDEA_REGISTRY[args.idea]()
-        execution_model = TouchFillExecutionModel(fee_bps=args.fee_bps)
+        execution_model = TouchFillExecutionModel(fee_bps=config.fee_bps)
         ledger = PortfolioLedger()
         engine = SimulationEngine({asset: bars}, idea, execution_model, ledger, config)
         engine.run()
 
         return write_report(ledger.snapshot(asset), out_dir)
     finally:
-        # `sweep` calls _run_one once per weight -- without this, N weights
-        # leaks N open sessions instead of one reused connection each time.
+        # `sweep` calls _run_one once per weight -- close this call's
+        # session, but the session_factory (and its underlying engine/pool)
+        # is created once by main() and reused across every call, not
+        # rebuilt per weight.
         session.close()
 
 
@@ -113,9 +116,13 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    # Created once and reused across every session this invocation opens --
+    # `sweep` in particular calls _run_one once per swept weight, and
+    # without a shared session_factory that would open N engines/pools
+    # instead of reusing one.
+    session_factory = make_session_factory()
 
     if args.command == "backfill":
-        session_factory = make_session_factory()
         session = session_factory()
         try:
             client = HyperliquidMarketClient()
@@ -133,7 +140,7 @@ def main(argv: list[str] | None = None) -> None:
 
     elif args.command == "run":
         out_dir = f"{args.out_dir}/{timestamp}"
-        summary = _run_one(args, args.funding_skew_weight, out_dir)
+        summary = _run_one(args, args.funding_skew_weight, out_dir, session_factory)
         print(f"wrote {out_dir}/  net_pnl_usd={summary['net_pnl_usd']}")
 
     elif args.command == "sweep":
@@ -141,11 +148,9 @@ def main(argv: list[str] | None = None) -> None:
         comparison_rows = []
         for weight in args.funding_skew_weights:
             out_dir = f"{base_out_dir}/{weight}"
-            summary = _run_one(args, weight, out_dir)
+            summary = _run_one(args, weight, out_dir, session_factory)
             comparison_rows.append({"funding_skew_weight": weight, **summary})
 
-        import csv
-        import os
         os.makedirs(base_out_dir, exist_ok=True)
         with open(f"{base_out_dir}/sweep_comparison.csv", "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(comparison_rows[0].keys()))

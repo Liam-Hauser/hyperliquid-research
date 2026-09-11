@@ -13,7 +13,10 @@ on low-volatility/high-funding tickers like `BIRD-USDC`).
 
 ## Status
 
-Design approved, implementation not yet started. This repo previously
+Phase 1 is implemented: the `research/` package (domain model, simulation
+engine, data layer, and a `backfill`/`run`/`sweep` CLI) exists and is
+tested. This is a backtesting research tool — it hasn't yet been run
+against real data to produce any live results. This repo previously
 contained a live cross-dex funding-arbitrage trading bot; that code has
 been removed in favor of a research-only focus — see git history if you
 need to reference it.
@@ -29,6 +32,36 @@ Copy `.env.example` to `.env` and fill in `REFERENCE_DATABASE_URL` (the
 shared TimescaleDB instance `research/` reads from and writes new
 tables into — see the design spec's §10 for exactly which tables are
 reused as-is vs. newly added).
+
+Optionally, set `RESEARCH_TEST_DATABASE_URL` to a dedicated, disposable
+`research_test` database (never the shared reference database) if you
+want to run the DB-integration tests (`tests/research/data/`,
+`tests/research/test_golden_path.py`). One-time bootstrap:
+
+```
+createdb research_test
+alembic -c alembic_research/alembic_research.ini -x db_url=<research_test URL> upgrade head
+```
+
+The rest of the test suite runs without this — those tests just skip.
+
+## Usage
+
+The CLI has three subcommands: `backfill` (pull funding/candle history
+from Hyperliquid into the reference DB), `run` (simulate one Idea/config
+over a date range), and `sweep` (run the same Idea over a set of
+funding-skew weights and write a comparison CSV). See
+`docs/superpowers/specs/2026-09-10-research-platform-design.md` for full
+detail on the CLI, the `Idea`/`ExecutionModel`/`SimulationEngine`
+architecture, and the data layer.
+
+```
+python -m research.cli backfill --dex para --ticker BIRD --start 2026-01-01 --end 2026-03-01
+python -m research.cli run --idea simple_quoter --dex para --ticker BIRD --start 2026-01-01 --end 2026-03-01 --half-spread-bps 5 --quote-size 10 --inventory-skew-bps-per-unit 0.5 --funding-skew-bps-per-ann-pct 2 --max-inventory 50 --fee-bps 2.5
+python -m research.cli sweep --idea simple_quoter --dex para --ticker BIRD --start 2026-01-01 --end 2026-03-01 --half-spread-bps 5 --quote-size 10 --inventory-skew-bps-per-unit 0.5 --funding-skew-weights 0,0.25,0.5,0.75,1 --funding-skew-bps-per-ann-pct 2 --max-inventory 50 --fee-bps 2.5
+```
+
+`run` and `sweep` write their output to `run_output/<timestamp>/`.
 
 ## Running the test suite
 

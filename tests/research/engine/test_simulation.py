@@ -90,6 +90,38 @@ def test_intent_rests_exactly_one_bar_before_filling():
     assert snap.fills[0].t_ms == 2000  # filled on bar_2, not bar_1 itself
 
 
+def test_funding_accrues_on_position_carried_into_a_bar_with_a_nonzero_rate():
+    # Idea quotes tight enough to fill (bid) on the very next bar's touch,
+    # opening a long position, then stays out of the way -- the bid no
+    # longer touches and the ask never does -- so the position is carried
+    # unchanged into a later bar that prints a nonzero funding_rate.
+    class TightQuoter(Idea):
+        intent_type = Quote
+
+        def on_bar(self, state, config):
+            mid = state.bar_history[-1].close
+            return Quote(bid_px=mid, bid_sz=1.0, ask_px=mid * 1.5, ask_sz=1.0)
+
+    bars = {"para:BIRD": [
+        _bar(1000, close=100.0),                                  # decided from nothing -> quotes bid=100
+        _bar(2000, close=100.0, low=99.0),                         # bar_1's resting bid=100 fills here -> long 1.0 @ 100
+        _bar(3000, close=100.0, low=100.5, funding_rate=0.001),    # position carried in; funding accrues on it here
+    ]}
+    ledger = PortfolioLedger()
+    engine = SimulationEngine(bars, TightQuoter(), TouchFillExecutionModel(fee_bps=0.0),
+                               ledger, config=None)
+    engine.run()
+
+    snap = ledger.snapshot("para:BIRD")
+    assert len(snap.fills) == 1  # only bar_2's fill -- bar_3's low stays above the bid, and the ask never touches
+    position_qty, _, cum_funding_usd = ledger.position_snapshot("para:BIRD")
+    assert position_qty > 0  # long
+    # Long position + positive funding_rate -> pays funding -> negative
+    # cum_funding_usd, per PortfolioLedger's documented sign convention.
+    assert cum_funding_usd != 0
+    assert cum_funding_usd < 0
+
+
 class MultiAssetRecordingQuoter(Idea):
     """Tags each recording by ticker (read off AssetState.bar_history,
     which carries it) so ONE shared instance can be used safely across

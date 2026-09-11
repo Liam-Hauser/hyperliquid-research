@@ -58,5 +58,9 @@ def test_golden_path_end_to_end_pnl_invariant(db_session):
                     - snapshot.cum_fee_usd + unrealized)
 
     assert summary["net_pnl_usd"] == round(expected_net, 4)
+    # Guards against this test silently becoming a tautology if the fixture
+    # ever stops producing fills (both_sides_fill_fraction is 0.0 whether
+    # there are zero fills or simply no both-sided bars).
+    assert summary["fill_count"] > 0
     # Not asserted against a threshold -- just surfaced, per spec §14.
     assert 0.0 <= summary["both_sides_fill_fraction"] <= 1.0

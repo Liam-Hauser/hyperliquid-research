@@ -14,7 +14,7 @@ class HyperliquidMarketClient:
         self.base_url = base_url
         self.session = session or requests.Session()
 
-    def _post(self, payload: dict):
+    def _post(self, payload: dict) -> dict | list:
         response = self.session.post(self.base_url, json=payload, timeout=30)
         response.raise_for_status()
         return response.json()

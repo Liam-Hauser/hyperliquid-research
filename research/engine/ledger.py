@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from research.domain.market_state import Bar
-from research.engine.execution_models import Fill, Side
+from research.domain.market_state import Bar, Side
+from research.engine.execution_models import Fill
 
 
 @dataclass(frozen=True)
@@ -31,7 +31,13 @@ class PortfolioLedger:
     Idea or ExecutionModel. cum_realized_pnl_usd is always a GROSS,
     fee-exclusive figure -- fees accumulate only in cum_fee_usd, never
     netted into realized P&L, so there is exactly one place fees are
-    subtracted (record_equity's net figure)."""
+    subtracted (record_equity's net figure). Per SimulationEngine's loop,
+    accrue_funding for a bar is called before that bar's fills are applied
+    -- so it accrues on the position held through the prior bar -- but is
+    valued using that same bar's close (the mark available at the moment
+    the funding print lands); this mixing of "prior-bar position" with
+    "current-bar mark" is a deliberate, documented choice, not an
+    inconsistency."""
 
     def __init__(self) -> None:
         self._state: dict[str, _AssetLedgerState] = {}
