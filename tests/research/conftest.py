@@ -2,75 +2,66 @@ import os
 
 import pytest
 from dotenv import load_dotenv
-from sqlalchemy import (BigInteger, Boolean, Column, Integer, MetaData, String,
-                         Table, create_engine, text)
+from sqlalchemy import create_engine, inspect
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from research.data.schema import Base
 
 load_dotenv()
 
+REQUIRED_TABLES = {"assets", "candles", "funding_rate_history"}
+
 
 @pytest.fixture(scope="session")
 def research_test_engine():
+    """Schema is NOT managed here -- `assets` comes from
+    scripts/bootstrap_research_test_assets.py (run once, outside pytest,
+    per the README's setup steps) and `funding_rate_history`/`candles`
+    come from `alembic_research`'s own migration chain (also applied once,
+    outside pytest). This fixture only opens the connection; it creates
+    and drops nothing.
+
+    Every test using this fixture (via db_session) DELETES ALL ROWS from
+    assets/candles/funding_rate_history after each test -- the guards
+    below exist so a misconfigured RESEARCH_TEST_DATABASE_URL can never
+    point this at the shared reference database or any database other
+    than a properly-named, properly-bootstrapped `research_test`."""
     url = os.environ.get("RESEARCH_TEST_DATABASE_URL")
     if url is None:
         pytest.skip("RESEARCH_TEST_DATABASE_URL not configured — see .env.example")
+
+    reference_url = os.environ.get("REFERENCE_DATABASE_URL")
+    if reference_url is not None and url == reference_url:
+        pytest.exit(
+            "REFUSING TO RUN: RESEARCH_TEST_DATABASE_URL is identical to "
+            "REFERENCE_DATABASE_URL. These fixtures DELETE every row in "
+            "assets/candles/funding_rate_history after each test — this "
+            "must never point at the shared reference database.",
+            returncode=1,
+        )
+    if make_url(url).database != "research_test":
+        pytest.exit(
+            f"REFUSING TO RUN: RESEARCH_TEST_DATABASE_URL must point at a "
+            f"database literally named 'research_test', got "
+            f"{make_url(url).database!r}. These fixtures DELETE every row "
+            f"in assets/candles/funding_rate_history after each test.",
+            returncode=1,
+        )
+
     engine = create_engine(url)
-    # `assets` shape for FK targets, matching the reference DB's real
-    # column set (spec §10.1) -- research_test doesn't carry
-    # market_making_hyperliquid's own schema/enum, just a plain-typed
-    # stand-in with every column ensure_asset's INSERT and the reference
-    # schema's NOT NULL constraints actually need, so a fixture gap
-    # doesn't hide an INSERT failure that would only show up against the
-    # real reference DB.
-    # Add assets to Base.metadata so FK resolution works when ORM persists
-    # Candle/FundingRateHistory objects.
-    assets_table = Table(
-        "assets", Base.metadata,
-        Column("id", Integer, primary_key=True),
-        Column("name", String(32), nullable=False),
-        Column("asset_type", String(9), nullable=False),
-        Column("sz_decimals", Integer, nullable=False),
-        Column("first_seen_at", BigInteger, nullable=False),
-        Column("asset_index", Integer, nullable=True, unique=True),
-        Column("max_leverage", Integer, nullable=True),
-        Column("only_isolated", Boolean, nullable=True, default=False),
-        Column("full_name", String(128), nullable=True),
-        Column("is_active", Boolean, nullable=True, default=True),
-        Column("is_delisted", Boolean, nullable=True, default=False),
-        Column("delisted_at", BigInteger, nullable=True),
-        Column("synced_at", BigInteger, nullable=True),
-    )
-    Base.metadata.create_all(engine)
-    # Un-register assets from Base.metadata after create_all() succeeds, keeping
-    # Base.metadata scoped to exactly the 2 tables this package owns
-    # (funding_rate_history, candles). The table still exists in the database.
-    Base.metadata.remove(assets_table)
-    # Stash the table reference on the engine so db_session's teardown can
-    # clean up assets rows per-test even though it's no longer in
-    # Base.metadata.sorted_tables.
-    engine.assets_table = assets_table
+    existing_tables = set(inspect(engine).get_table_names())
+    missing = REQUIRED_TABLES - existing_tables
+    if missing:
+        pytest.exit(
+            f"research_test is missing {sorted(missing)}. Run, in order:\n"
+            "  1. python -m scripts.bootstrap_research_test_assets\n"
+            "  2. alembic -c alembic_research/alembic_research.ini "
+            '-x db_url="$RESEARCH_TEST_DATABASE_URL" upgrade head',
+            returncode=1,
+        )
+
     yield engine
-    # Only drop assets_table here -- it's a test-local FK-resolution stub,
-    # not Alembic-managed. Do NOT drop_all() the Base.metadata tables
-    # (funding_rate_history, candles): those are the real, migration-owned
-    # tables, and dropping them here would desync alembic_version bookkeeping
-    # (it would still say "at head" while the tables no longer exist, turning
-    # a future `alembic upgrade head` into a silent no-op). create_all() above
-    # is idempotent (checkfirst), so leaving them in place between sessions
-    # is safe and simpler.
-    # CASCADE is required here: this research_test instance's
-    # funding_rate_history/candles tables carry a live coin_id -> assets.id
-    # FK constraint (added when this fixture's own create_all() first built
-    # them, before alembic tracking existed for this DB -- the checked-in
-    # migration itself doesn't declare the FK). A plain DROP TABLE assets
-    # fails with DependentObjectsStillExist. CASCADE only drops that FK
-    # constraint object, not the funding_rate_history/candles tables or
-    # their rows -- next session's create_all() recreates a fresh assets
-    # stub either way.
-    with engine.begin() as conn:
-        conn.execute(text("DROP TABLE IF EXISTS assets CASCADE"))
 
 
 @pytest.fixture
@@ -78,11 +69,10 @@ def db_session(research_test_engine):
     session_factory = sessionmaker(bind=research_test_engine, expire_on_commit=False)
     session = session_factory()
     yield session
-    # Delete FK-referencing tables (funding_rate_history, candles) first,
-    # then assets -- assets rows are referenced by coin_id FKs on both, so
-    # deleting assets first would violate those constraints.
+    # sorted_tables puts FK targets first (e.g. ['assets', 'candles',
+    # 'funding_rate_history']) -- reversed() deletes the dependents
+    # (candles/funding_rate_history) before their FK target (assets).
     for table in reversed(Base.metadata.sorted_tables):
         session.execute(table.delete())
-    session.execute(research_test_engine.assets_table.delete())
     session.commit()
     session.close()
