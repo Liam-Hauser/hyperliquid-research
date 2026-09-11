@@ -10,7 +10,7 @@ from research.data.schema import Base
 
 load_dotenv()
 
-REQUIRED_TABLES = {"assets", "candles", "funding_rate_history"}
+REQUIRED_TABLES = {"assets", "candles", "funding_rate_history", "alembic_research_version"}
 
 
 @pytest.fixture(scope="session")

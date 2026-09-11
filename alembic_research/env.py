@@ -34,6 +34,9 @@ target_metadata = Base.metadata
 
 # This chain's own tables -- everything else (assets, any other table in
 # whatever database this points at) is invisible to autogenerate.
+# Add any new table this chain owns to this set -- omitting it means
+# autogenerate silently produces an EMPTY migration for that table
+# instead of erroring, not an obvious failure.
 OWNED_TABLES = {"funding_rate_history", "candles"}
 
 # The reference database already has its own `alembic_version` table,

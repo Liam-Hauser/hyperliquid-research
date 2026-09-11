@@ -70,6 +70,12 @@ class FundingRateHistory(Base):
     # constraint exactly (Task 4) -- otherwise Alembic's connection-vs-metadata
     # comparison disagrees on every future autogenerate and proposes a
     # spurious drop/recreate of a constraint that hasn't actually changed.
+    # deferrable=True itself is a convention-matching choice, not a
+    # behavior-changing one: it matches the convention already used by every
+    # other FK to assets.id in the reference database (verified live across
+    # 14+ existing tables during this plan's design), and without an explicit
+    # initially="DEFERRED" it behaves identically to a non-deferrable
+    # constraint unless a caller issues SET CONSTRAINTS ... DEFERRED.
     coin_id: Mapped[int] = mapped_column(
         ForeignKey("assets.id", name="funding_rate_history_coin_id_fkey", deferrable=True),
         nullable=False,
@@ -84,6 +90,11 @@ class Candle(Base):
     __tablename__ = "candles"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    # See the matching coin_id comment on FundingRateHistory above:
+    # deferrable=True here matches the convention used by every other FK to
+    # assets.id in the reference database, and is not behavior-changing on
+    # its own without an explicit initially="DEFERRED" or a caller issuing
+    # SET CONSTRAINTS ... DEFERRED.
     coin_id: Mapped[int] = mapped_column(
         ForeignKey("assets.id", name="candles_coin_id_fkey", deferrable=True),
         nullable=False,

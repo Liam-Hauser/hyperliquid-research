@@ -38,11 +38,21 @@ Optionally, set `RESEARCH_TEST_DATABASE_URL` to a dedicated, disposable
 want to run the DB-integration tests (`tests/research/data/`,
 `tests/research/test_golden_path.py`). One-time bootstrap:
 
+**Warning:** every `alembic_research` command MUST include `-x db_url=...`
+pointing at `research_test` (or whichever test database you intend).
+Omitting it silently falls back to `REFERENCE_DATABASE_URL` — the shared
+reference database other systems depend on.
+
 ```
 createdb research_test
 ./.venv/Scripts/python -m scripts.bootstrap_research_test_assets
-alembic -c alembic_research/alembic_research.ini -x db_url=<research_test URL> upgrade head
+./.venv/Scripts/python -m alembic -c alembic_research/alembic_research.ini -x db_url=<research_test URL> upgrade head
 ```
+
+(If you copy `<research_test URL>` from `$RESEARCH_TEST_DATABASE_URL`,
+note that bash-style `$VAR` expansion does not work as-is in PowerShell —
+substitute the literal URL, or use PowerShell's own
+`$env:RESEARCH_TEST_DATABASE_URL` instead.)
 
 The rest of the test suite runs without this — those tests just skip.
 

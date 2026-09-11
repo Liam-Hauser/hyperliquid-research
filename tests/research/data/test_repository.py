@@ -112,6 +112,15 @@ def test_ensure_asset_round_trips_through_the_orm(db_session):
     coin_id = ensure_asset(db_session, client, "para", "BIRD")
     db_session.commit()
 
+    # expire_all() clears the session's identity map so the db_session.get()
+    # below issues a real SELECT instead of returning the same in-memory
+    # Asset object ensure_asset() already attached to the session. Without
+    # this, expire_on_commit=False (set by the research_test_engine/
+    # db_session fixtures) means commit() never expires that object, so
+    # .get() would just hand back the identity-mapped instance -- no query,
+    # and no exercise of ENUM result-processing on read.
+    db_session.expire_all()
+
     asset = db_session.get(Asset, coin_id)
     assert asset.name == "para:BIRD"
     assert asset.asset_type == "hip3"       # exercises the ENUM read path end-to-end
