@@ -3,7 +3,7 @@ import os
 import pytest
 from dotenv import load_dotenv
 from sqlalchemy import (BigInteger, Boolean, Column, Integer, MetaData, String,
-                         Table, create_engine, text)
+                         Table, create_engine)
 from sqlalchemy.orm import sessionmaker
 
 from research.data.schema import Base
@@ -24,7 +24,7 @@ def research_test_engine():
     # real reference DB.
     # Add assets to Base.metadata so FK resolution works when ORM persists
     # Candle/FundingRateHistory objects.
-    Table(
+    assets_table = Table(
         "assets", Base.metadata,
         Column("id", Integer, primary_key=True),
         Column("name", String(32), nullable=False),
@@ -41,8 +41,14 @@ def research_test_engine():
         Column("synced_at", BigInteger, nullable=True),
     )
     Base.metadata.create_all(engine)
+    # Un-register assets from Base.metadata after create_all() succeeds, keeping
+    # Base.metadata scoped to exactly the 2 tables this package owns
+    # (funding_rate_history, candles). The table still exists in the database.
+    Base.metadata.remove(assets_table)
     yield engine
     Base.metadata.drop_all(engine)
+    # Drop the assets table separately since it's no longer in Base.metadata
+    assets_table.drop(engine)
 
 
 @pytest.fixture
