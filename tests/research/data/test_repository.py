@@ -93,3 +93,15 @@ def test_bar_series_joins_candles_and_funding(db_session):
     assert len(bars) == 2
     assert bars[0].t_ms == HOUR_MS and bars[0].funding_rate == 0.0001
     assert bars[1].t_ms == 2 * HOUR_MS and bars[1].funding_rate is None
+
+
+def test_fk_constraint_rejects_invalid_coin_id(db_session):
+    # No ensure_asset call here on purpose -- coin_id=999999 was never
+    # created, so this must be rejected at the database level once the
+    # FK constraint is real.
+    from sqlalchemy.exc import IntegrityError
+    db_session.add(Candle(coin_id=999_999, server_time=1000, interval="1h",
+                           open=1.0, high=1.1, low=0.9, close=1.05, volume=10.0))
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()
