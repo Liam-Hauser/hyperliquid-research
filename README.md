@@ -40,6 +40,7 @@ want to run the DB-integration tests (`tests/research/data/`,
 
 ```
 createdb research_test
+./.venv/Scripts/python -m scripts.bootstrap_research_test_assets
 alembic -c alembic_research/alembic_research.ini -x db_url=<research_test URL> upgrade head
 ```
 
