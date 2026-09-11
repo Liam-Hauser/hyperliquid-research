@@ -4,7 +4,7 @@ import pytest
 
 from research.data.repository import (bar_series, candle_series, ensure_asset,
                                        funding_series, resolve_asset_id)
-from research.data.schema import Candle, FundingRateHistory
+from research.data.schema import Asset, Candle, FundingRateHistory
 
 
 def _fake_client():
@@ -105,3 +105,16 @@ def test_fk_constraint_rejects_invalid_coin_id(db_session):
     with pytest.raises(IntegrityError):
         db_session.commit()
     db_session.rollback()
+
+
+def test_ensure_asset_round_trips_through_the_orm(db_session):
+    client = _fake_client()  # already defined earlier in this file
+    coin_id = ensure_asset(db_session, client, "para", "BIRD")
+    db_session.commit()
+
+    asset = db_session.get(Asset, coin_id)
+    assert asset.name == "para:BIRD"
+    assert asset.asset_type == "hip3"       # exercises the ENUM read path end-to-end
+    assert asset.sz_decimals == 1
+    assert asset.first_seen_at > 0
+    assert asset.asset_index == 100_000 + 8 * 10_000 + 63  # matches _fake_client()'s configured values
