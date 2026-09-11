@@ -1,0 +1,158 @@
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+
+from research.config import SimpleQuoterConfig
+from research.data.backfill import backfill_candles, backfill_funding
+from research.data.hl_market_client import HyperliquidMarketClient
+from research.data.reference_db import make_session_factory
+from research.data.repository import bar_series, resolve_asset_id
+from research.engine.execution_models import TouchFillExecutionModel
+from research.engine.ledger import PortfolioLedger
+from research.engine.simulation import SimulationEngine
+from research.ideas.base import Idea
+from research.ideas.simple_quoter import SimpleQuoterIdea
+from research.reporting.report import write_report
+
+IDEA_REGISTRY: dict[str, type[Idea]] = {
+    "simple_quoter": SimpleQuoterIdea,
+}
+
+
+def _parse_date_ms(date_str: str) -> int:
+    """--start/--end are parsed as UTC midnight of the given date."""
+    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    return int(dt.timestamp() * 1000)
+
+
+def _add_quoter_config_flags(parser: argparse.ArgumentParser, sweep: bool) -> None:
+    parser.add_argument("--half-spread-bps", type=float, required=True)
+    parser.add_argument("--quote-size", type=float, required=True)
+    parser.add_argument("--inventory-skew-bps-per-unit", type=float, required=True)
+    if sweep:
+        parser.add_argument("--funding-skew-weights", type=lambda s: [float(x) for x in s.split(",")],
+                             required=True)
+    else:
+        parser.add_argument("--funding-skew-weight", type=float, default=0.0)
+    parser.add_argument("--funding-skew-bps-per-ann-pct", type=float, required=True)
+    parser.add_argument("--max-inventory", type=float, required=True)
+    parser.add_argument("--fee-bps", type=float, required=True)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="research.cli")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    backfill_parser = subparsers.add_parser("backfill")
+    backfill_parser.add_argument("--dex", required=True)
+    backfill_parser.add_argument("--ticker", required=True)
+    backfill_parser.add_argument("--start", required=True)
+    backfill_parser.add_argument("--end", required=True)
+    backfill_parser.add_argument("--interval", default="1h", choices=["1h"])  # Phase 1: hard error for anything else, per spec §10.7/§11.1
+
+    run_parser = subparsers.add_parser("run")
+    run_parser.add_argument("--idea", required=True, choices=list(IDEA_REGISTRY))
+    run_parser.add_argument("--dex", required=True)
+    run_parser.add_argument("--ticker", required=True)
+    run_parser.add_argument("--start", required=True)
+    run_parser.add_argument("--end", required=True)
+    run_parser.add_argument("--interval", default="1h", choices=["1h"])  # Phase 1: hard error for anything else, per spec §10.7/§11.1
+    run_parser.add_argument("--out-dir", default="run_output")
+    _add_quoter_config_flags(run_parser, sweep=False)
+
+    sweep_parser = subparsers.add_parser("sweep")
+    sweep_parser.add_argument("--idea", required=True, choices=list(IDEA_REGISTRY))
+    sweep_parser.add_argument("--dex", required=True)
+    sweep_parser.add_argument("--ticker", required=True)
+    sweep_parser.add_argument("--start", required=True)
+    sweep_parser.add_argument("--end", required=True)
+    sweep_parser.add_argument("--interval", default="1h", choices=["1h"])  # Phase 1: hard error for anything else, per spec §10.7/§11.1
+    sweep_parser.add_argument("--out-dir", default="run_output")
+    _add_quoter_config_flags(sweep_parser, sweep=True)
+
+    return parser
+
+
+def _run_one(args, funding_skew_weight: float, out_dir: str) -> dict:
+    session_factory = make_session_factory()
+    session = session_factory()
+    try:
+        # No HyperliquidMarketClient needed here -- bar_series reads from
+        # the reference DB only; an earlier draft instantiated one anyway
+        # (opening an unused HTTP session) with nothing ever calling it.
+        coin_id = resolve_asset_id(session, args.dex, args.ticker)
+        if coin_id is None:
+            raise SystemExit(f"{args.dex}:{args.ticker} not found -- run `backfill` first")
+
+        start_ms, end_ms = _parse_date_ms(args.start), _parse_date_ms(args.end)
+        bars = bar_series(session, args.dex, args.ticker, coin_id, start_ms, end_ms, args.interval)
+        asset = f"{args.dex}:{args.ticker}"
+
+        config = SimpleQuoterConfig(
+            half_spread_bps=args.half_spread_bps, quote_size=args.quote_size,
+            inventory_skew_bps_per_unit=args.inventory_skew_bps_per_unit,
+            funding_skew_weight=funding_skew_weight,
+            funding_skew_bps_per_ann_pct=args.funding_skew_bps_per_ann_pct,
+            max_inventory=args.max_inventory, fee_bps=args.fee_bps,
+        )
+        idea = IDEA_REGISTRY[args.idea]()
+        execution_model = TouchFillExecutionModel(fee_bps=args.fee_bps)
+        ledger = PortfolioLedger()
+        engine = SimulationEngine({asset: bars}, idea, execution_model, ledger, config)
+        engine.run()
+
+        return write_report(ledger.snapshot(asset), out_dir)
+    finally:
+        # `sweep` calls _run_one once per weight -- without this, N weights
+        # leaks N open sessions instead of one reused connection each time.
+        session.close()
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+    if args.command == "backfill":
+        session_factory = make_session_factory()
+        session = session_factory()
+        try:
+            client = HyperliquidMarketClient()
+            start_ms, end_ms = _parse_date_ms(args.start), _parse_date_ms(args.end)
+            funding_rows = backfill_funding(session, client, args.dex, args.ticker, start_ms, end_ms)
+            candle_rows = backfill_candles(session, client, args.dex, args.ticker, start_ms, end_ms, args.interval)
+            session.commit()
+            print(f"backfilled {funding_rows} funding rows, {candle_rows} candle rows")
+        finally:
+            # Symmetric with _run_one's cleanup (run/sweep) -- harmless for
+            # a single one-shot backfill call, but consistent is simpler
+            # than explaining why one CLI path closes its session and
+            # another doesn't.
+            session.close()
+
+    elif args.command == "run":
+        out_dir = f"{args.out_dir}/{timestamp}"
+        summary = _run_one(args, args.funding_skew_weight, out_dir)
+        print(f"wrote {out_dir}/  net_pnl_usd={summary['net_pnl_usd']}")
+
+    elif args.command == "sweep":
+        base_out_dir = f"{args.out_dir}/{timestamp}_sweep"
+        comparison_rows = []
+        for weight in args.funding_skew_weights:
+            out_dir = f"{base_out_dir}/{weight}"
+            summary = _run_one(args, weight, out_dir)
+            comparison_rows.append({"funding_skew_weight": weight, **summary})
+
+        import csv
+        import os
+        os.makedirs(base_out_dir, exist_ok=True)
+        with open(f"{base_out_dir}/sweep_comparison.csv", "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(comparison_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(comparison_rows)
+        print(f"wrote {base_out_dir}/sweep_comparison.csv")
+
+
+if __name__ == "__main__":
+    main()
