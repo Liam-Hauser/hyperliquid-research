@@ -10,7 +10,6 @@ from logging.config import fileConfig
 from alembic import context
 from dotenv import load_dotenv
 from sqlalchemy import engine_from_config, pool, MetaData, Table, Column, Integer, String
-from sqlalchemy.exc import NoReferencedTableError
 
 from research.data.schema import Base
 
@@ -27,16 +26,13 @@ for table in Base.metadata.tables.values():
     table.to_metadata(target_metadata)
 
 # Add minimal assets table for FK resolution (won't be migrated)
-try:
-    if "assets" not in target_metadata.tables:
-        Table(
-            "assets",
-            target_metadata,
-            Column("id", Integer, primary_key=True),
-            Column("coin", String(20), nullable=False, unique=True),
-        )
-except Exception:
-    pass  # If it already exists, that's fine
+if "assets" not in target_metadata.tables:
+    Table(
+        "assets",
+        target_metadata,
+        Column("id", Integer, primary_key=True),
+        Column("coin", String(20), nullable=False, unique=True),
+    )
 
 
 def include_object(obj, name, type_, reflected, compare_to):
@@ -44,12 +40,14 @@ def include_object(obj, name, type_, reflected, compare_to):
     # Exclude the assets stub table from migration (it's only for FK resolution)
     if type_ == "table" and name == "assets":
         return False
-    # Exclude foreign key constraints that reference external tables (like assets)
-    # The research tables can reference assets, but since assets is external,
-    # we create the constraints as deferred or handle them separately
+    # Exclude foreign key constraints that reference external tables (like assets).
+    # The FK to assets.id is intentionally omitted from this migration chain's DDL.
+    # Assets is owned by a different Alembic chain (the reference database's own),
+    # and this chain is deliberately scoped to only funding_rate_history/candles,
+    # never assuming anything about tables it doesn't own. Referential integrity for
+    # coin_id is enforced at the ORM/application level (research.data.schema's
+    # ForeignKey("assets.id")) rather than as a live DB constraint in this chain.
     if type_ == "foreign_key_constraint":
-        # For now, exclude FK constraints to allow the tables to be created
-        # They can be added later when the assets table exists
         if hasattr(obj, "elements") and obj.elements:
             for elem in obj.elements:
                 if hasattr(elem, "column") and hasattr(elem.column, "table"):
@@ -87,7 +85,6 @@ def run_migrations_online() -> None:
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
-            render_as_batch=True,
             include_object=include_object,
         )
         with context.begin_transaction():
