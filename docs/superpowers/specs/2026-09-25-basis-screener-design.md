@@ -23,7 +23,7 @@ All data and results live in the shared reference PostgreSQL/TimescaleDB databas
 - The API's candle record carries `t` (bar **open** time, epoch ms) and `T` (close time minus 1 ms). The repo's `backfill_candles` stores `t` as `server_time`, while `schema.py` and the parent spec call it "bar close" (see §6.1).
 - Live on two or more dexes today: `xyz:SP500` vs `mkts:US500` (×10 scale; raw marks about +37 bps richer on `xyz`; only about 12 weekends of overlap because `xyz:SP500` candles start 2026-03-18 and `mkts:US500` starts 2026-07-01), and about ten thin `xyz` vs `para`/`io` pairs (SNDK, DRAM, NBIS, EWY, AVGO, IREN, CRWD, AAOI, UNITREE, NET, RDDT), whose second venue mostly trades under $3M/day (`io:SNDK` about $15M/day).
 - `km` (ends 2026-06-17) and `mkts` (starts 2026-07-01) never overlap, so a price-overlap check cannot link them.
-- The reference database is reachable but `assets` has 0 rows and the `candles` / `funding_rate_history` tables do not exist: the `alembic_research` migrations (head `fd22e278e14f`) have never been applied. `trades`, `bbo`, `fills` exist and are empty. `assets` is owned by another Alembic chain.
+- **State of the shared reference database is not known to the author.** The author has not inspected it and this spec makes no claim about which tables or rows exist there; the owner verifies (and runs) every reference-database operation. What the repo itself shows: the `alembic_research` chain has head `fd22e278e14f`, and `assets` is owned by another Alembic chain.
 
 ## 3. Goals and non-goals
 
@@ -67,7 +67,7 @@ research/cli.py               + `screen` subcommand
 tests/research/basis/         mirrors the package
 ```
 
-No new database tables in Phase A: it uses `assets`, `candles` and (optionally) `funding_rate_history` from the existing chain. Pending prerequisite: applying that chain to the reference database (§10).
+No new database tables in Phase A: it uses `assets`, `candles` and (optionally) `funding_rate_history` from the existing chain. Prerequisite: that chain must be applied wherever the screener runs; the owner confirms whether it already is and performs any migration (§10).
 
 ## 6. Data layer changes
 
