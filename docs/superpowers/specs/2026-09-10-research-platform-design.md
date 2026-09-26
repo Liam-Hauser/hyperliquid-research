@@ -12,8 +12,8 @@ and this spec defines the one thing it does: a research/backtesting
 platform for testing trading ideas against Hyperliquid perp data — market
 making first, others later — without editing shared engine code every time
 the idea changes. Cross-venue, multi-leg ideas (the shape the removed bot
-needed) are out of scope entirely, not a deferred phase of this spec — see
-§3.
+needed) are out of scope for `SimulationEngine`; they live in the separate
+`research/basis/` package (see `2026-09-25-basis-screener-design.md`) — see §3.
 
 Concrete first deliverable (Phase 1): quantify how much a perp's funding
 rate should influence a simple market-making quoter's behavior on
@@ -69,8 +69,10 @@ comparing results.
   own `AssetState`; giving an idea visibility across multiple assets'
   state simultaneously would need a different `on_bar` signature or a
   second engine variant. This is a real scope boundary, not an oversight
-  — this spec covers single-asset ideas only, full stop, not "single-asset
-  now, multi-asset in a later phase of this document."
+  — `SimulationEngine` covers single-asset ideas only, full stop. Cross-venue
+  pair research lives in the separate `research/basis/` package (see the
+  basis-screener spec) rather than being "single-asset now, multi-asset in a
+  later phase of this document."
 
 ## 4. Package layout
 
@@ -98,6 +100,7 @@ research/
     report.py               # writes run_output/<timestamp>/{fills.csv,summary.json,equity_curve.png}
   cli.py                     # `python -m research.cli backfill ...` / `run ...` / `sweep ...`
   config.py                  # ResearchConfig dataclass(es) — the only Config in the repo now
+  basis/                     # cross-venue pair research (screener now, backtester later); see 2026-09-25-basis-screener-design.md
 
 alembic_research/            # separate Alembic chain, targets REFERENCE_DATABASE_URL only
 tests/research/              # mirrors research/ package structure
@@ -685,7 +688,7 @@ class Candle(Base):
     __tablename__ = "candles"
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     coin_id: Mapped[int] = mapped_column(ForeignKey("assets.id"), nullable=False)
-    server_time: Mapped[int] = mapped_column(BigInteger, nullable=False)  # bar close, epoch ms
+    server_time: Mapped[int] = mapped_column(BigInteger, nullable=False)  # bar OPEN time, epoch ms (close = open + interval)
     interval: Mapped[str] = mapped_column(String(8), nullable=False)     # "1h", matching HL's candleSnapshot vocabulary
     open: Mapped[float] = mapped_column(Float, nullable=False)
     high: Mapped[float] = mapped_column(Float, nullable=False)

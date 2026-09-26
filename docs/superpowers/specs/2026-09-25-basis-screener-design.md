@@ -199,3 +199,22 @@ Pure unit tests with hand-built fixtures: gap sign and A/B canonical order; the 
 3. **Gate:** owner approves the exact migration command and target; apply the chain to `research_test`, then (on approval) the reference database.
 4. `universe` and `equivalence`, run against the live API.
 5. `screen` CLI, reporting, and the first real run: the answer to "does the edge still exist?", the placebo excess with intervals, and the calibration comparison from §8.5.
+
+## 17. Clarifications made while planning (supersede the earlier text where they differ)
+
+1. Exit is expressed as elapsed hours after the Sunday 18:00 ET reopen (default 1) and entry as elapsed hours after the Friday 17:00 ET close (default 1). This is §8.3's "x = 50" made DST-exact (the Friday-close-to-reopen span is 48, 49 or 50 elapsed hours).
+2. Entry is exactly the bar closing at entry-hour + 1, not "the next usable bar"; an unusable entry bar invalidates that weekend (choosing the next usable bar would condition on the future).
+3. Chunking (at most 4,000 bars per request; a response of 5,000 or more bars is an error) replaces §6.2's "first bar within one bar of the requested start" check, which misfires for markets listed after the start.
+4. Canonical pair order is lexicographic by wire name, not lower `coin_id`; future persisted tables store lower/higher `coin_id`.
+5. `screen --source api` (in-memory, no database) is added beside `--source db`.
+6. Extra outputs: `surface.csv`, `rejected.csv`, and `calibration.csv` (with `--fills-csv`).
+7. Scale is relative to the reference leg (most bars; ties by name), so a pair's scales can be `(1.0, 0.1)`; the gap is identical.
+8. Milestone 1's "reproduce the reviewer's ~0 bps" check is done in spirit via `--no-lag` and the placebo.
+9. `aligned_pair_series` is implemented for Phase B; the Phase A screener aligns in memory.
+10. `ensure_asset` writes `is_delisted` and `is_active` only, and does not update an existing row.
+11. Parent §10.6 is amended accordingly: `research/data/repository.py` gains `aligned_pair_stmt` / `aligned_pair_series` (same file, no second query layer).
+12. The API retains only about the 5,000 most recent hourly bars per market (verified 2026-09-25), so chunking cannot recover old bars of long-lived markets; each run records per-leg coverage (`legs.csv`, `retention_limited`) and saves the candles it used (`candles/*.csv`).
+13. Ranking eligibility also requires `n_paired >= min_windows`; `edge_supported` requires the net-median and excess-over-placebo interval lower bounds above 0; the spec's `n_windows` is implemented as `n_traded`.
+14. Also implemented from the spec: `live_now`, `touches_holiday` (2026 NYSE closures), slippage sensitivity at 0/1/2/3 bps (`net_at_slip_*`), scales in `windows.csv`, `monthly.csv`, an opt-in live smoke test.
+15. Scale detection uses usable bars only and picks as reference the leg that the most others agree with.
+16. `screen --source` defaults to `api`; `--source db` requires `--confirm-db-write`.

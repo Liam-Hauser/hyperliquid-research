@@ -1,23 +1,109 @@
 """General, venue-general Hyperliquid REST client -- any dex, any ticker.
 No pair-discovery logic here (that concept belonged to the removed live
-bot); just the raw endpoints research needs for backfill."""
+bot); just the raw endpoints research needs for backfill.
+
+Pacing, retry/backoff (429s, connection errors, timeouts) and an in-process response cache are OPT-IN
+constructor options (all off by default), so existing callers and tests keep
+their exact behaviour; the basis screener turns them on."""
 
 from __future__ import annotations
+
+import json
+import time
+from collections import deque
 
 import requests
 
 MAINNET_API_URL = "https://api.hyperliquid.xyz/info"
 
 
+def _request_weight(payload: dict) -> float:
+    """Hyperliquid's info rate limit is by request WEIGHT (about 1,200 per minute per IP): 20 for most
+    requests, plus roughly 1 per 60 bars returned for candleSnapshot (estimated from the requested range)."""
+    if payload.get("type") == "candleSnapshot":
+        req = payload["req"]
+        bars = min(5000, max(0, (req["endTime"] - req["startTime"]) // 3_600_000 + 1))
+        return 20.0 + bars / 60.0
+    return 20.0
+
+
 class HyperliquidMarketClient:
-    def __init__(self, base_url: str = MAINNET_API_URL, session: requests.Session | None = None):
+    def __init__(self, base_url: str = MAINNET_API_URL, session: requests.Session | None = None, *,
+                 min_interval_s: float = 0.0, max_retries: int = 0, cache: bool = False,
+                 max_weight_per_min: float | None = None, timeout_s: float = 30, sleep=time.sleep, clock=time.monotonic):
         self.base_url = base_url
         self.session = session or requests.Session()
+        self.min_interval_s = min_interval_s
+        self.max_retries = max_retries
+        self._cache: dict[str, dict | list] | None = {} if cache else None
+        self._sleep = sleep
+        self._clock = clock
+        self._last_request_at: float | None = None
+        self.max_weight_per_min = max_weight_per_min
+        self.timeout_s = timeout_s
+        self._weights: deque[tuple[float, float]] = deque()
+
+    def _pace(self) -> None:
+        if self.min_interval_s <= 0:
+            return
+        if self._last_request_at is not None:
+            wait = self.min_interval_s - (self._clock() - self._last_request_at)
+            if wait > 0:
+                self._sleep(wait)
+        self._last_request_at = self._clock()
+
+    def _wait_for_weight(self, payload: dict) -> None:
+        """Sliding 60 s window: sleep until this request's weight fits in the per-minute budget."""
+        if self.max_weight_per_min is None:
+            return
+        w = _request_weight(payload)
+        while True:
+            now = self._clock()
+            while self._weights and now - self._weights[0][0] >= 60:
+                self._weights.popleft()
+            used = sum(x for _, x in self._weights)
+            if not self._weights or used + w <= self.max_weight_per_min:
+                break
+            self._sleep(self._weights[0][0] + 60 - now + 0.01)
+        self._weights.append((self._clock(), w))
 
     def _post(self, payload: dict) -> dict | list:
-        response = self.session.post(self.base_url, json=payload, timeout=30)
-        response.raise_for_status()
-        return response.json()
+        """POST with optional cache, pacing, and retry (with exponential backoff) on HTTP 429,
+        connection errors and timeouts. Other HTTP errors are raised immediately."""
+        key = None
+        if self._cache is not None:
+            key = json.dumps(payload, sort_keys=True)
+            if key in self._cache:
+                return self._cache[key]
+        for attempt in range(self.max_retries + 1):
+            self._wait_for_weight(payload)
+            self._pace()
+            try:
+                response = self.session.post(self.base_url, json=payload, timeout=self.timeout_s)
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt < self.max_retries:
+                    self._sleep(2 ** attempt)
+                    continue
+                raise
+            if response.status_code == 429 and attempt < self.max_retries:
+                self._sleep(2 ** attempt)   # 1s, 2s, 4s, ... -- the live API returns 429 when hit quickly
+                continue
+            response.raise_for_status()
+            data = response.json()
+            break
+        if key is not None:
+            self._cache[key] = data
+        return data
+
+    def perp_dexs(self) -> list:
+        """Index 0 is always null (the native dex's placeholder); builder dexes follow."""
+        return self._post({"type": "perpDexs"})
+
+    def meta_and_asset_ctxs(self, dex: str) -> list:
+        """[meta, assetCtxs] for one dex. meta["universe"][i] lines up with
+        assetCtxs[i]; delisted markets stay in the universe and may lack an
+        `isDelisted` key when live."""
+        return self._post({"type": "metaAndAssetCtxs", "dex": dex})
 
     def get_universe_asset(self, dex: str, ticker: str) -> dict | None:
         """Coin name on the wire for a HIP-3 dex is already dex-prefixed

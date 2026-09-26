@@ -99,7 +99,7 @@ class Candle(Base):
         ForeignKey("assets.id", name="candles_coin_id_fkey", deferrable=True),
         nullable=False,
     )
-    server_time: Mapped[int] = mapped_column(BigInteger, nullable=False)  # bar close, epoch ms
+    server_time: Mapped[int] = mapped_column(BigInteger, nullable=False)  # bar OPEN time, epoch ms (close = open + interval)
     interval: Mapped[str] = mapped_column(String(8), nullable=False)  # "1h" for Phase 1
     open: Mapped[float] = mapped_column(Float, nullable=False)
     high: Mapped[float] = mapped_column(Float, nullable=False)

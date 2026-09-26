@@ -87,10 +87,28 @@ public `/info` API. Read-only, and only the public wallet address is needed
 
 `data/trades/` is git-ignored (`trade_history.csv` is the UI export; `hl_data/` is the API
 download). API caps: latest 10,000 fills and latest 2,000 orders only, so re-run periodically
-to keep older history. UI-export timestamps are UTC+1 (CET); API timestamps are UTC.
+to keep older history. UI-export timestamps are Europe/Amsterdam local time (UTC+1 in winter, UTC+2 in summer); API timestamps are UTC.
+
+## Cross-venue basis screener
+
+Finds price gaps between listings of the same underlying on different HIP-3 dexes and measures them around the weekly US closure (lag-safe entry, mid-week placebo, bootstrap intervals). See `docs/superpowers/specs/2026-09-25-basis-screener-design.md`.
+
+```
+python -m research.cli screen --start 2026-01-01 --end 2026-09-26 --universe all --fills-csv data/trades/hl_data/fills.csv
+```
+
+The default `--source api` reads the public info API into memory and never touches a database. `--source db` backfills candles into a database and therefore **writes to it**; it refuses to run without `--confirm-db-write`. The API keeps only about the last 5,000 hourly bars per market, so each run saves the candles it used under `candles/` and flags legs whose history was cut off (`legs.csv`). Output goes to `screen_output/<timestamp>/` (git-ignored) with a verbatim disclaimer in `summary.json` and `DISCLAIMER.txt`.
+
+Run the offline tests without touching any database:
+
+```
+./.venv/Scripts/python -m pytest tests --ignore=tests/research/data/test_backfill.py --ignore=tests/research/data/test_repository.py --ignore=tests/research/test_golden_path.py -q
+```
 
 ## Running the test suite
 
 ```
-./.venv/Scripts/python -m pytest -q
+./.venv/Scripts/python -m pytest tests --ignore=tests/research/data/test_backfill.py --ignore=tests/research/data/test_repository.py --ignore=tests/research/test_golden_path.py -q
 ```
+
+A bare `pytest -q` also runs the database integration tests (`test_backfill.py`, `test_repository.py`, `test_golden_path.py`) against the database named by `RESEARCH_TEST_DATABASE_URL` in `.env`; run those only deliberately, against `research_test`.

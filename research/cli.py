@@ -5,6 +5,7 @@ import csv
 import os
 from datetime import datetime, timezone
 
+from research.basis.screen_cli import add_screen_parser, run_screen
 from research.config import SimpleQuoterConfig
 from research.data.backfill import backfill_candles, backfill_funding
 from research.data.hl_market_client import HyperliquidMarketClient
@@ -73,6 +74,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     sweep_parser.add_argument("--out-dir", default="run_output")
     _add_quoter_config_flags(sweep_parser, sweep=True)
 
+    add_screen_parser(subparsers)
+
     return parser
 
 
@@ -115,6 +118,10 @@ def _run_one(args, funding_skew_weight: float, out_dir: str, session_factory) ->
 def main(argv: list[str] | None = None) -> None:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.command == "screen":
+        # Dispatched BEFORE any session factory exists: `--source api` must never touch a database.
+        run_screen(args)
+        return
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     # Created once and reused across every session this invocation opens --
     # `sweep` in particular calls _run_one once per swept weight, and

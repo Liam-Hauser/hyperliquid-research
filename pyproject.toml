@@ -1,2 +1,5 @@
 [tool.pytest.ini_options]
 pythonpath = ["."]
+markers = [
+    "live: read-only tests that call the public Hyperliquid API (opt in with RUN_LIVE_TESTS=1)",
+]

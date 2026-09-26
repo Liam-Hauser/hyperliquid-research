@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import time
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, select
+from sqlalchemy.orm import Session, aliased
 
 from research.data.hl_market_client import HyperliquidMarketClient
 from research.data.schema import Asset, Candle, FundingRateHistory
@@ -57,12 +57,16 @@ def ensure_asset(session: Session, client: HyperliquidMarketClient, dex: str, ti
     perp_dex_index = client.get_perp_dex_index(dex)
     asset_index = 100_000 + perp_dex_index * 10_000 + index_in_meta
 
+    # Hyperliquid keeps delisted markets in `universe` and OMITS `isDelisted` on live ones.
+    is_delisted = bool(universe_asset.get("isDelisted", False))
     asset = Asset(
         name=universe_asset["name"],
         asset_type=asset_type,
         sz_decimals=universe_asset["szDecimals"],
         first_seen_at=int(time.time() * 1000),
         asset_index=asset_index,
+        is_delisted=is_delisted,
+        is_active=not is_delisted,
     )
     session.add(asset)
     session.flush()  # assigns asset.id via the identity column, without committing
@@ -95,6 +99,26 @@ def candle_series(session: Session, coin_id: int, start_ms: int, end_ms: int,
          "low": c.low, "close": c.close, "volume": c.volume}
         for c in rows
     ]
+
+
+def aligned_pair_stmt(coin_a: int, coin_b: int, start_ms: int, end_ms: int, interval: str = "1h"):
+    """Inner join of two coins' candles on (interval, server_time). server_time is the bar OPEN time."""
+    a, b = aliased(Candle), aliased(Candle)
+    return (
+        select(a.server_time, a.close.label("close_a"), b.close.label("close_b"),
+               a.volume.label("vol_a"), b.volume.label("vol_b"))
+        .select_from(a)
+        .join(b, and_(b.coin_id == coin_b, b.interval == a.interval, b.server_time == a.server_time))
+        .where(a.coin_id == coin_a, a.interval == interval,
+               a.server_time >= start_ms, a.server_time < end_ms)
+        .order_by(a.server_time)
+    )
+
+
+def aligned_pair_series(session: Session, coin_a: int, coin_b: int, start_ms: int, end_ms: int,
+                        interval: str = "1h") -> list[tuple[int, float, float, float, float]]:
+    """(open_time_ms, close_a, close_b, volume_a, volume_b) for every bar both coins have."""
+    return [tuple(r) for r in session.execute(aligned_pair_stmt(coin_a, coin_b, start_ms, end_ms, interval)).all()]
 
 
 INTERVAL_MS = {"1h": 3_600_000}  # Phase 1 only supports "1h" -- cli.py enforces choices=["1h"]
