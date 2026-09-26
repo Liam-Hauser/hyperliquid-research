@@ -30,7 +30,7 @@ def _request_weight(payload: dict) -> float:
 class HyperliquidMarketClient:
     def __init__(self, base_url: str = MAINNET_API_URL, session: requests.Session | None = None, *,
                  min_interval_s: float = 0.0, max_retries: int = 0, cache: bool = False,
-                 max_weight_per_min: float | None = None, sleep=time.sleep, clock=time.monotonic):
+                 max_weight_per_min: float | None = None, timeout_s: float = 30, sleep=time.sleep, clock=time.monotonic):
         self.base_url = base_url
         self.session = session or requests.Session()
         self.min_interval_s = min_interval_s
@@ -40,6 +40,7 @@ class HyperliquidMarketClient:
         self._clock = clock
         self._last_request_at: float | None = None
         self.max_weight_per_min = max_weight_per_min
+        self.timeout_s = timeout_s
         self._weights: deque[tuple[float, float]] = deque()
 
     def _pace(self) -> None:
@@ -78,7 +79,7 @@ class HyperliquidMarketClient:
             self._wait_for_weight(payload)
             self._pace()
             try:
-                response = self.session.post(self.base_url, json=payload, timeout=30)
+                response = self.session.post(self.base_url, json=payload, timeout=self.timeout_s)
             except (requests.ConnectionError, requests.Timeout):
                 if attempt < self.max_retries:
                     self._sleep(2 ** attempt)

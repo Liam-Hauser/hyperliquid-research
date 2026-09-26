@@ -111,7 +111,8 @@ def run_screen(args, client=None, source=None, now: datetime | None = None) -> d
     if args.source == "db" and not args.confirm_db_write:
         raise SystemExit("--source db writes candles and asset rows to the database; "
                          "pass --confirm-db-write to proceed (the default --source api never touches a database)")
-    client = client or HyperliquidMarketClient(min_interval_s=0.25, max_retries=8, cache=True, max_weight_per_min=1000)
+    client = client or HyperliquidMarketClient(min_interval_s=0.25, max_retries=8, cache=True, max_weight_per_min=1000,
+                                                timeout_s=90)
     start_ms, end_ms = _parse_date_ms(args.start), _parse_date_ms(args.end)
     cfg = _config(args, start_ms, end_ms)
     if args.no_lag:

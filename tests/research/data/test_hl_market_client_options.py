@@ -162,3 +162,11 @@ def test_no_weight_budget_means_no_weight_pacing():
         for _ in range(50):
             client.perp_dexs()
     assert t.sleeps == []
+
+
+def test_request_timeout_is_configurable_and_defaults_to_30_seconds():
+    with requests_mock.Mocker() as m:
+        m.post(URL, json=[])
+        HyperliquidMarketClient().perp_dexs()
+        HyperliquidMarketClient(timeout_s=90).perp_dexs()
+    assert [r.timeout for r in m.request_history] == [30, 90]
