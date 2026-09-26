@@ -52,6 +52,8 @@ def add_screen_parser(subparsers) -> None:
     p.add_argument("--theta-bps", type=float, default=0.0)
     p.add_argument("--entry-hour", type=int, default=1, help="hours after the Friday 17:00 ET close")
     p.add_argument("--exit-after-reopen-hours", type=int, default=1, help="hours after the Sunday 18:00 ET reopen")
+    p.add_argument("--only", default=None, type=lambda v: [x.strip() for x in v.split(",") if x.strip()],
+                   help="comma-separated underlyings/tickers to screen (aliases apply, e.g. SP500,US500); default: all")
     p.add_argument("--no-lag", action="store_true", help="diagnostic only: shows the look-ahead bias; never rank on it")
     p.add_argument("--fills-csv", default=None, help="owner's hl_data/fills.csv, for the calibration report")
     p.add_argument("--out-dir", default="screen_output")
@@ -121,6 +123,9 @@ def run_screen(args, client=None, source=None, now: datetime | None = None) -> d
     fills = load_fills_csv(args.fills_csv) if args.fills_csv else None   # fail fast, before any network call
 
     markets = discover_markets(client, include_delisted=(args.universe == "all"))
+    if args.only:
+        wanted = {underlying_key(t) for t in args.only}
+        markets = [m for m in markets if underlying_key(m.ticker) in wanted]
     dexes_by_key: dict[str, set[str]] = defaultdict(set)
     for m in markets:
         dexes_by_key[underlying_key(m.ticker)].add(m.dex)

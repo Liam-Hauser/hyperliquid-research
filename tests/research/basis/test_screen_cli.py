@@ -187,3 +187,17 @@ def test_one_failing_market_is_recorded_and_the_run_still_writes_its_report(tmp_
     legs = {row["name"]: row for row in csv.DictReader((out / "legs.csv").read_text().splitlines())}
     assert "ConnectionError" in legs["mkts:US500"]["error"] and legs["xyz:SP500"]["error"] == ""
     assert (out / "pairs.csv").exists() and (out / "summary.json").exists()
+
+
+def test_only_restricts_the_run_to_the_named_underlyings_using_aliases(tmp_path):
+    src = FakeSource({})
+    args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--only", "us500", "--out-dir", str(tmp_path)])
+    run_screen(args, client=FakeClient(), source=src, now=datetime(2026, 9, 25, tzinfo=timezone.utc))
+    assert sorted(src.asked) == ["mkts:US500", "xyz:SP500"]      # US500 and SP500 are aliases; LONER is excluded
+
+
+def test_only_with_an_unknown_name_fetches_nothing(tmp_path):
+    src = FakeSource({})
+    args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--only", "NOPE", "--out-dir", str(tmp_path)])
+    run_screen(args, client=FakeClient(), source=src, now=datetime(2026, 9, 25, tzinfo=timezone.utc))
+    assert src.asked == []
