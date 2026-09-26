@@ -1,0 +1,159 @@
+"""`python -m research.cli screen ...` : discover -> group -> fetch candles -> screen -> report.
+
+`--source api` (the default: in-memory, public API only) never creates a database
+session. `--source db` is the only path that touches a database, it WRITES to it
+(backfill), and it refuses to run without the explicit `--confirm-db-write` flag."""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from datetime import datetime, timezone
+
+from research.basis.calendar import weekends
+from research.basis.calibration import fills_weekend_bps, load_fills_csv
+from research.basis.equivalence import group_markets, underlying_key
+from research.basis.reporting import write_screen_report
+from research.basis.screener import ScreenConfig, rank_results, screen_pair
+from research.basis.gap_series import INTERVAL_MS
+from research.basis.sources import ApiCandleSource, DbCandleSource
+from research.basis.universe import discover_markets
+from research.data.hl_market_client import HyperliquidMarketClient
+
+
+def _parse_date_ms(date_str: str) -> int:
+    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    return int(dt.timestamp() * 1000)
+
+
+def add_screen_parser(subparsers) -> None:
+    p = subparsers.add_parser("screen", help="screen cross-venue gaps around the weekly closure")
+    p.add_argument("--start", required=True, help="inclusive start date, UTC (YYYY-MM-DD)")
+    p.add_argument("--end", required=True, help="exclusive end date, UTC (YYYY-MM-DD)")
+    p.add_argument("--interval", default="1h", choices=["1h"])   # hard error for anything else (parent spec §10.7)
+    p.add_argument("--universe", default="all", choices=["all", "live"],
+                   help="all = include delisted markets (historical screening); live = live markets only")
+    p.add_argument("--source", default="api", choices=["api", "db"],
+                   help="api = in-memory from the public API, no database (default); "
+                        "db = backfill into the reference database (WRITES to it; needs --confirm-db-write)")
+    p.add_argument("--confirm-db-write", action="store_true",
+                   help="required with --source db, which writes candles and asset rows to the database")
+    p.add_argument("--min-bar-notional-usd", type=float, default=1_000.0)
+    p.add_argument("--min-window-notional-usd", type=float, default=200_000.0)
+    p.add_argument("--min-windows", type=int, default=12)
+    p.add_argument("--fee-bps", type=float, default=1.0, help="per fill")
+    p.add_argument("--slippage-bps", type=float, default=0.0, help="per fill")
+    p.add_argument("--theta-bps", type=float, default=0.0)
+    p.add_argument("--entry-hour", type=int, default=1, help="hours after the Friday 17:00 ET close")
+    p.add_argument("--exit-after-reopen-hours", type=int, default=1, help="hours after the Sunday 18:00 ET reopen")
+    p.add_argument("--no-lag", action="store_true", help="diagnostic only: shows the look-ahead bias; never rank on it")
+    p.add_argument("--fills-csv", default=None, help="owner's hl_data/fills.csv, for the calibration report")
+    p.add_argument("--out-dir", default="screen_output")
+
+
+def _config(args, start_ms: int, end_ms: int) -> ScreenConfig:
+    return ScreenConfig(
+        start_ms=start_ms, end_ms=end_ms, fee_bps=args.fee_bps, slippage_bps=args.slippage_bps,
+        theta_bps=args.theta_bps, entry_hour=args.entry_hour, exit_after_reopen_h=args.exit_after_reopen_hours,
+        min_bar_notional_usd=args.min_bar_notional_usd, min_window_notional_usd=args.min_window_notional_usd,
+        min_windows=args.min_windows, lag=not args.no_lag)
+
+
+RETENTION_BARS = 4_900   # the API keeps only ~5,000 most recent bars per market
+
+
+def leg_coverage(rows: list[dict], start_ms: int) -> dict:
+    """What history a leg actually has. `retention_limited` = the API's rolling ~5,000-bar window cut off
+    the requested start (it looks full and starts later than asked), so earlier weekends are unavailable."""
+    if not rows:
+        return {"n_bars": 0, "first_bar_utc": None, "last_bar_utc": None, "retention_limited": False}
+    first, last = rows[0]["server_time"], rows[-1]["server_time"]
+    fmt = lambda t: datetime.fromtimestamp(t / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+    return {"n_bars": len(rows), "first_bar_utc": fmt(first), "last_bar_utc": fmt(last),
+            "retention_limited": len(rows) >= RETENTION_BARS and first > start_ms + 2 * INTERVAL_MS}
+
+
+def _default_source(args, client):
+    if args.source == "api":
+        return ApiCandleSource(client, args.interval)
+    from research.data.reference_db import make_session_factory   # only reached for --source db
+    return DbCandleSource(make_session_factory()(), client, args.interval)
+
+
+def _calibration_rows(results, fills, weekends_) -> list[dict]:
+    rows = []
+    for r in results:
+        owner = fills_weekend_bps(fills, {r.name_a, r.name_b}, weekends_)
+        if not owner:
+            continue
+        for w in r.windows:
+            o = owner.get(w["anchor_ms"])
+            if o is not None:
+                rows.append({"name_a": r.name_a, "name_b": r.name_b, "anchor_utc": w["anchor_utc"],
+                             "screener_net_bps": w["net_bps"], "owner_net_bps": o["net_bps"],
+                             "owner_n_fills": o["n_fills"]})
+    return rows
+
+
+def run_screen(args, client=None, source=None, now: datetime | None = None) -> dict:
+    if args.source == "db" and not args.confirm_db_write:
+        raise SystemExit("--source db writes candles and asset rows to the database; "
+                         "pass --confirm-db-write to proceed (the default --source api never touches a database)")
+    client = client or HyperliquidMarketClient(min_interval_s=0.4, max_retries=5, cache=True)
+    start_ms, end_ms = _parse_date_ms(args.start), _parse_date_ms(args.end)
+    cfg = _config(args, start_ms, end_ms)
+    now = now or datetime.now(timezone.utc)
+    fills = load_fills_csv(args.fills_csv) if args.fills_csv else None   # fail fast, before any network call
+
+    markets = discover_markets(client, include_delisted=(args.universe == "all"))
+    dexes_by_key: dict[str, set[str]] = defaultdict(set)
+    for m in markets:
+        dexes_by_key[underlying_key(m.ticker)].add(m.dex)
+    candidates = [m for m in markets if len(dexes_by_key[underlying_key(m.ticker)]) >= 2]
+    print(f"discovered {len(markets)} markets; {len(candidates)} listed on 2+ dexes")
+
+    source = source or _default_source(args, client)
+    rows_by_name = {}
+    for i, m in enumerate(candidates, start=1):
+        rows_by_name[m.name] = source.candles(m, start_ms, end_ms)
+        print(f"  [{i}/{len(candidates)}] {m.name}: {len(rows_by_name[m.name])} bars")
+    coverage = {n: leg_coverage(rows, start_ms) for n, rows in rows_by_name.items()}
+    limited = sorted(n for n, c in coverage.items() if c["retention_limited"])
+    if limited:
+        print(f"WARNING: {len(limited)} market(s) hit the API's rolling ~5,000-bar retention window, so weekends "
+              f"before their first bar are unavailable (see legs.csv): {', '.join(limited[:6])}"
+              f"{' ...' if len(limited) > 6 else ''}")
+    # Scale detection sees only usable bars: a thin venue's stale prints must not decide the scale.
+    closes_by_name = {n: {r["server_time"]: r["close"] for r in rows
+                          if r["close"] * r["volume"] >= cfg.min_bar_notional_usd}
+                      for n, rows in rows_by_name.items()}
+
+    groups, rejected = group_markets(candidates, closes_by_name)
+    wks = weekends(start_ms, end_ms)
+    by_name = {m.name: m for m in markets}
+    results = []
+    for g in groups:
+        legs = sorted(g.legs, key=lambda leg: leg.name)       # canonical order: lexicographic wire name
+        for i in range(len(legs)):
+            for j in range(i + 1, len(legs)):
+                a, b = legs[i], legs[j]
+                res = screen_pair(a.name, b.name, a.scale, b.scale,
+                                  rows_by_name[a.name], rows_by_name[b.name], cfg, wks)
+                res.live_now = by_name[a.name].live and by_name[b.name].live
+                results.append(res)
+    ranked = rank_results(results)
+
+    calibration = _calibration_rows(results, fills, wks) if fills is not None else None
+
+    out_dir = f"{args.out_dir}/{now.strftime('%Y%m%dT%H%M%SZ')}"
+    summary = write_screen_report(out_dir, results, ranked, groups, rejected, cfg,
+                                  generated_at=now.isoformat(), calibration_rows=calibration,
+                                  coverage=coverage, candles=rows_by_name)
+    print(f"wrote {out_dir}/  pairs={len(results)} ranked={len(ranked)} rejected_legs={len(rejected)}")
+    for r in ranked[:10]:
+        flag = "EDGE SUPPORTED" if r.edge_supported else "not supported"
+        print(f"  #{r.rank} {r.name_a} / {r.name_b}: median net {r.median_net_bps:.1f} bps "
+              f"[{r.ci_low:.1f}, {r.ci_high:.1f}] over {r.n_traded} weekends; excess over placebo "
+              f"{r.excess_median_bps:.1f} [{r.excess_ci_low:.1f}, {r.excess_ci_high:.1f}] ({flag})")
+    summary["out_dir"] = out_dir
+    return summary
