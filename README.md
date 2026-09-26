@@ -74,6 +74,21 @@ python -m research.cli sweep --idea simple_quoter --dex para --ticker BIRD --sta
 
 `run` and `sweep` write their output to `run_output/<timestamp>/`.
 
+## Personal trade history (fills, orders, funding, ledger)
+
+`scripts/fetch_hl_data.py` downloads your own account history from Hyperliquid's
+public `/info` API. Read-only, and only the public wallet address is needed
+(`HYPERLIQUID_ACCOUNT_ADDRESS` in `.env`; the private key is never read).
+
+```
+./.venv/Scripts/python scripts/fetch_hl_data.py                  # writes data/trades/hl_data/*.csv|json
+./.venv/Scripts/python scripts/fetch_hl_data.py --start 2026-01-01
+```
+
+`data/trades/` is git-ignored (`trade_history.csv` is the UI export; `hl_data/` is the API
+download). API caps: latest 10,000 fills and latest 2,000 orders only, so re-run periodically
+to keep older history. UI-export timestamps are UTC+1 (CET); API timestamps are UTC.
+
 ## Running the test suite
 
 ```
