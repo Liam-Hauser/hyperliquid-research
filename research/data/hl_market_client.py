@@ -1,8 +1,15 @@
 """General, venue-general Hyperliquid REST client -- any dex, any ticker.
 No pair-discovery logic here (that concept belonged to the removed live
-bot); just the raw endpoints research needs for backfill."""
+bot); just the raw endpoints research needs for backfill.
+
+Pacing, retry/backoff (429s, connection errors, timeouts) and an in-process response cache are OPT-IN
+constructor options (all off by default), so existing callers and tests keep
+their exact behaviour; the basis screener turns them on."""
 
 from __future__ import annotations
+
+import json
+import time
 
 import requests
 
@@ -10,14 +17,63 @@ MAINNET_API_URL = "https://api.hyperliquid.xyz/info"
 
 
 class HyperliquidMarketClient:
-    def __init__(self, base_url: str = MAINNET_API_URL, session: requests.Session | None = None):
+    def __init__(self, base_url: str = MAINNET_API_URL, session: requests.Session | None = None, *,
+                 min_interval_s: float = 0.0, max_retries: int = 0, cache: bool = False,
+                 sleep=time.sleep, clock=time.monotonic):
         self.base_url = base_url
         self.session = session or requests.Session()
+        self.min_interval_s = min_interval_s
+        self.max_retries = max_retries
+        self._cache: dict[str, dict | list] | None = {} if cache else None
+        self._sleep = sleep
+        self._clock = clock
+        self._last_request_at: float | None = None
+
+    def _pace(self) -> None:
+        if self.min_interval_s <= 0:
+            return
+        if self._last_request_at is not None:
+            wait = self.min_interval_s - (self._clock() - self._last_request_at)
+            if wait > 0:
+                self._sleep(wait)
+        self._last_request_at = self._clock()
 
     def _post(self, payload: dict) -> dict | list:
-        response = self.session.post(self.base_url, json=payload, timeout=30)
-        response.raise_for_status()
-        return response.json()
+        """POST with optional cache, pacing, and retry (with exponential backoff) on HTTP 429,
+        connection errors and timeouts. Other HTTP errors are raised immediately."""
+        key = None
+        if self._cache is not None:
+            key = json.dumps(payload, sort_keys=True)
+            if key in self._cache:
+                return self._cache[key]
+        for attempt in range(self.max_retries + 1):
+            self._pace()
+            try:
+                response = self.session.post(self.base_url, json=payload, timeout=30)
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt < self.max_retries:
+                    self._sleep(2 ** attempt)
+                    continue
+                raise
+            if response.status_code == 429 and attempt < self.max_retries:
+                self._sleep(2 ** attempt)   # 1s, 2s, 4s, ... -- the live API returns 429 when hit quickly
+                continue
+            response.raise_for_status()
+            data = response.json()
+            break
+        if key is not None:
+            self._cache[key] = data
+        return data
+
+    def perp_dexs(self) -> list:
+        """Index 0 is always null (the native dex's placeholder); builder dexes follow."""
+        return self._post({"type": "perpDexs"})
+
+    def meta_and_asset_ctxs(self, dex: str) -> list:
+        """[meta, assetCtxs] for one dex. meta["universe"][i] lines up with
+        assetCtxs[i]; delisted markets stay in the universe and may lack an
+        `isDelisted` key when live."""
+        return self._post({"type": "metaAndAssetCtxs", "dex": dex})
 
     def get_universe_asset(self, dex: str, ticker: str) -> dict | None:
         """Coin name on the wire for a HIP-3 dex is already dex-prefixed
