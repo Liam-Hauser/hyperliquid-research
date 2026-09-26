@@ -9,6 +9,7 @@ from sqlalchemy import or_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from research.data.candle_fetch import fetch_candles_chunked
 from research.data.hl_market_client import HyperliquidMarketClient
 from research.data.repository import ensure_asset
 from research.data.schema import Candle, FundingRateHistory
@@ -43,7 +44,9 @@ def backfill_funding(session: Session, client: HyperliquidMarketClient, dex: str
 def backfill_candles(session: Session, client: HyperliquidMarketClient, dex: str, ticker: str,
                       start_ms: int, end_ms: int, interval: str = "1h") -> int:
     coin_id = ensure_asset(session, client, dex, ticker)
-    records = client.fetch_candles(dex, ticker, start_ms, end_ms, interval=interval)
+    # Chunked: candleSnapshot returns only the 5,000 MOST RECENT bars, so one wide request would
+    # silently drop the oldest ones. `t` below is the bar OPEN time (basis-screener spec §6.1).
+    records = fetch_candles_chunked(client, dex, ticker, start_ms, end_ms, interval)
     if not records:
         return 0
 
