@@ -50,3 +50,14 @@ def test_friday_daytime_opens_count_because_their_closes_land_in_the_weekend():
     out = fills_weekend_bps(fills, {"km:US500", "cash:USA500"}, [wk])
     assert out[wk.anchor_ms]["n_fills"] == 3
     assert out[wk.anchor_ms]["one_leg_opened_usd"] == pytest.approx(1_000.0)
+
+
+def test_a_weekend_with_opens_on_only_one_leg_of_the_pair_is_skipped_not_reported_as_basis_pnl():
+    wk = Weekend(anchor_ms=1_000 * H, reopen_ms=1_049 * H, cash_open_ms=1_064 * H)
+    fills = [
+        fill(wk.anchor_ms + 2 * H, "km:US500", "Open Short", 100.0, 10.0),      # only km was opened: a directional bet here
+        fill(wk.reopen_ms, "km:US500", "Close Short", 99.0, 10.0, pnl=10.0),
+    ]
+    assert fills_weekend_bps(fills, {"km:US500", "xyz:SP500"}, [wk]) == {}       # the owner hedged with cash, not xyz
+    fills.append(fill(wk.anchor_ms + 3 * H, "xyz:SP500", "Open Long", 100.0, 10.0))
+    assert wk.anchor_ms in fills_weekend_bps(fills, {"km:US500", "xyz:SP500"}, [wk])

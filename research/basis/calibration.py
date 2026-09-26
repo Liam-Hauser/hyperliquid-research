@@ -37,6 +37,9 @@ def fills_weekend_bps(fills: list[dict], coins: set[str], weekends_: list[Weeken
         window = [f for f in fills if f["coin"] in coins and wk.anchor_ms - PRE_MS <= f["time"] < wk.anchor_ms + WEEK_MS]
         if not window:
             continue
+        opened_coins = {f["coin"] for f in window if f["dir"].startswith("Open")}
+        if not coins <= opened_coins:      # an unhedged (single-leg) weekend is a directional bet, not basis P&L
+            continue
         opened = sum(f["px"] * f["sz"] for f in window if f["dir"].startswith("Open"))
         if opened <= 0:
             continue

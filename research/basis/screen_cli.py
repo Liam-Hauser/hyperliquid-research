@@ -10,6 +10,8 @@ import argparse
 from collections import defaultdict
 from datetime import datetime, timezone
 
+import requests
+
 from research.basis.calendar import weekends
 from research.basis.calibration import fills_weekend_bps, load_fills_csv
 from research.basis.equivalence import group_markets, underlying_key
@@ -24,6 +26,10 @@ from research.data.hl_market_client import HyperliquidMarketClient
 def _parse_date_ms(date_str: str) -> int:
     dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     return int(dt.timestamp() * 1000)
+
+
+def _say(*args) -> None:
+    print(*args, flush=True)
 
 
 def add_screen_parser(subparsers) -> None:
@@ -59,18 +65,24 @@ def _config(args, start_ms: int, end_ms: int) -> ScreenConfig:
         min_windows=args.min_windows, lag=not args.no_lag)
 
 
-RETENTION_BARS = 4_900   # the API keeps only ~5,000 most recent bars per market
+RETENTION_BARS = 4_900    # a leg this full and starting late was cut off by the API's ~5,000-bar window
+RETENTION_WINDOW_BARS = 5_000
 
 
-def leg_coverage(rows: list[dict], start_ms: int) -> dict:
-    """What history a leg actually has. `retention_limited` = the API's rolling ~5,000-bar window cut off
-    the requested start (it looks full and starts later than asked), so earlier weekends are unavailable."""
+def leg_coverage(rows: list[dict], start_ms: int, now_ms: int | None = None, error: str | None = None) -> dict:
+    """What history a leg actually has. `retention_limited` = the API's rolling ~5,000-bar window cut off the
+    requested start: the first bar is later than asked AND either the leg is nearly full (>= 4,900 bars) or,
+    when `now_ms` is known, its first bar sits within a day of the retention edge (now - 5,000 h). The second
+    rule catches short legs and runs whose --end is in the past."""
     if not rows:
-        return {"n_bars": 0, "first_bar_utc": None, "last_bar_utc": None, "retention_limited": False}
+        return {"n_bars": 0, "first_bar_utc": None, "last_bar_utc": None, "retention_limited": False, "error": error}
     first, last = rows[0]["server_time"], rows[-1]["server_time"]
     fmt = lambda t: datetime.fromtimestamp(t / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+    cut_short = first > start_ms + 2 * INTERVAL_MS
+    near_edge = (now_ms is not None
+                 and abs(first - (now_ms - RETENTION_WINDOW_BARS * INTERVAL_MS)) <= 24 * INTERVAL_MS)
     return {"n_bars": len(rows), "first_bar_utc": fmt(first), "last_bar_utc": fmt(last),
-            "retention_limited": len(rows) >= RETENTION_BARS and first > start_ms + 2 * INTERVAL_MS}
+            "retention_limited": cut_short and (len(rows) >= RETENTION_BARS or near_edge), "error": error}
 
 
 def _default_source(args, client):
@@ -99,9 +111,11 @@ def run_screen(args, client=None, source=None, now: datetime | None = None) -> d
     if args.source == "db" and not args.confirm_db_write:
         raise SystemExit("--source db writes candles and asset rows to the database; "
                          "pass --confirm-db-write to proceed (the default --source api never touches a database)")
-    client = client or HyperliquidMarketClient(min_interval_s=0.4, max_retries=5, cache=True)
+    client = client or HyperliquidMarketClient(min_interval_s=0.25, max_retries=8, cache=True, max_weight_per_min=1000)
     start_ms, end_ms = _parse_date_ms(args.start), _parse_date_ms(args.end)
     cfg = _config(args, start_ms, end_ms)
+    if args.no_lag:
+        _say("NOTE: --no-lag is a look-ahead diagnostic; its results are never ranked and never called an edge")
     now = now or datetime.now(timezone.utc)
     fills = load_fills_csv(args.fills_csv) if args.fills_csv else None   # fail fast, before any network call
 
@@ -110,17 +124,26 @@ def run_screen(args, client=None, source=None, now: datetime | None = None) -> d
     for m in markets:
         dexes_by_key[underlying_key(m.ticker)].add(m.dex)
     candidates = [m for m in markets if len(dexes_by_key[underlying_key(m.ticker)]) >= 2]
-    print(f"discovered {len(markets)} markets; {len(candidates)} listed on 2+ dexes")
+    _say(f"discovered {len(markets)} markets; {len(candidates)} listed on 2+ dexes")
 
     source = source or _default_source(args, client)
     rows_by_name = {}
+    errors: dict[str, str] = {}
     for i, m in enumerate(candidates, start=1):
-        rows_by_name[m.name] = source.candles(m, start_ms, end_ms)
-        print(f"  [{i}/{len(candidates)}] {m.name}: {len(rows_by_name[m.name])} bars")
-    coverage = {n: leg_coverage(rows, start_ms) for n, rows in rows_by_name.items()}
+        try:
+            rows_by_name[m.name] = source.candles(m, start_ms, end_ms)
+            _say(f"  [{i}/{len(candidates)}] {m.name}: {len(rows_by_name[m.name])} bars")
+        except (requests.RequestException, RuntimeError) as exc:      # one bad market must not lose the whole run
+            rows_by_name[m.name] = []
+            errors[m.name] = f"{type(exc).__name__}: {exc}"
+            _say(f"  [{i}/{len(candidates)}] {m.name}: FETCH FAILED ({errors[m.name]})")
+    now_ms = int(now.timestamp() * 1000)
+    coverage = {n: leg_coverage(rows, start_ms, now_ms, errors.get(n)) for n, rows in rows_by_name.items()}
+    if errors:
+        _say(f"WARNING: {len(errors)} market(s) could not be fetched and are excluded (see legs.csv, summary.json)")
     limited = sorted(n for n, c in coverage.items() if c["retention_limited"])
     if limited:
-        print(f"WARNING: {len(limited)} market(s) hit the API's rolling ~5,000-bar retention window, so weekends "
+        _say(f"WARNING: {len(limited)} market(s) hit the API's rolling ~5,000-bar retention window, so weekends "
               f"before their first bar are unavailable (see legs.csv): {', '.join(limited[:6])}"
               f"{' ...' if len(limited) > 6 else ''}")
     # Scale detection sees only usable bars: a thin venue's stale prints must not decide the scale.
@@ -149,10 +172,10 @@ def run_screen(args, client=None, source=None, now: datetime | None = None) -> d
     summary = write_screen_report(out_dir, results, ranked, groups, rejected, cfg,
                                   generated_at=now.isoformat(), calibration_rows=calibration,
                                   coverage=coverage, candles=rows_by_name)
-    print(f"wrote {out_dir}/  pairs={len(results)} ranked={len(ranked)} rejected_legs={len(rejected)}")
+    _say(f"wrote {out_dir}/  pairs={len(results)} ranked={len(ranked)} rejected_legs={len(rejected)}")
     for r in ranked[:10]:
         flag = "EDGE SUPPORTED" if r.edge_supported else "not supported"
-        print(f"  #{r.rank} {r.name_a} / {r.name_b}: median net {r.median_net_bps:.1f} bps "
+        _say(f"  #{r.rank} {r.name_a} / {r.name_b}: median net {r.median_net_bps:.1f} bps "
               f"[{r.ci_low:.1f}, {r.ci_high:.1f}] over {r.n_traded} weekends; excess over placebo "
               f"{r.excess_median_bps:.1f} [{r.excess_ci_low:.1f}, {r.excess_ci_high:.1f}] ({flag})")
     summary["out_dir"] = out_dir

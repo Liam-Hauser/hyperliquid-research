@@ -146,6 +146,8 @@ def screen_pair(name_a: str, name_b: str, scale_a: float, scale_b: float, rows_a
     reason = unranked_reason(len(traded), min_leg_notional, cfg.min_windows, cfg.min_window_notional_usd)
     if reason is None and len(diffs) < cfg.min_windows:
         reason = f"n_paired {len(diffs)} < {cfg.min_windows}"     # the placebo comparison needs enough paired weeks too
+    if not cfg.lag:
+        reason = "no_lag diagnostic (never ranked)"      # a look-ahead diagnostic is never a result
     edge_supported = (reason is None and ci[0] is not None and ci[0] > 0
                       and ex_ci[0] is not None and ex_ci[0] > 0)
     grosses = [r.gross_bps for r in traded]

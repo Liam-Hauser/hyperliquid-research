@@ -1,5 +1,7 @@
 import argparse
 import csv
+
+import requests
 from datetime import datetime, timezone
 
 from research.basis.calendar import HOUR_MS, placebo_anchor_ms, weekends
@@ -134,7 +136,8 @@ def test_leg_coverage_flags_history_cut_off_by_the_api_retention_window():
     assert c["retention_limited"] is True and c["n_bars"] == 5000
     assert leg_coverage(rows, start_ms=1_000 * H)["retention_limited"] is False     # starts where it was asked to
     assert leg_coverage(rows[:100], 0)["retention_limited"] is False                # a short history is a young market
-    assert leg_coverage([], 0) == {"n_bars": 0, "first_bar_utc": None, "last_bar_utc": None, "retention_limited": False}
+    assert leg_coverage([], 0) == {"n_bars": 0, "first_bar_utc": None, "last_bar_utc": None,
+                                   "retention_limited": False, "error": None}
 
 
 def test_stale_thin_prints_do_not_break_scale_detection(tmp_path, build_rows):
@@ -152,3 +155,35 @@ def test_stale_thin_prints_do_not_break_scale_detection(tmp_path, build_rows):
     summary = run_screen(args, client=FakeClient(), source=FakeSource({"xyz:SP500": a, "mkts:US500": b}),
                          now=datetime(2026, 9, 25, tzinfo=timezone.utc))
     assert summary["pairs_screened"] == 1 and summary["rejected_count"] == 0
+
+
+def test_leg_coverage_flags_cut_off_history_even_with_few_bars_and_a_past_end():
+    now = 20_000 * H
+    cutoff = now - 5_000 * H                                            # the API's rolling retention edge
+    rows = [{"server_time": cutoff + 12 * H + i * H} for i in range(301)]   # few bars, first one just after the cutoff
+    assert leg_coverage(rows, start_ms=cutoff - 1_500 * H, now_ms=now)["retention_limited"] is True
+    young = [{"server_time": now - 900 * H + i * H} for i in range(300)]    # listed recently, nowhere near the cutoff
+    assert leg_coverage(young, start_ms=cutoff - 1_500 * H, now_ms=now)["retention_limited"] is False
+    assert leg_coverage(rows, start_ms=cutoff + 12 * H, now_ms=now)["retention_limited"] is False   # starts where asked
+
+
+class FlakySource(FakeSource):
+    def candles(self, market, start_ms, end_ms):
+        if market.name == "mkts:US500":
+            raise requests.ConnectionError("connection reset")
+        return super().candles(market, start_ms, end_ms)
+
+
+def test_one_failing_market_is_recorded_and_the_run_still_writes_its_report(tmp_path, build_rows):
+    start = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    end = int(datetime(2026, 4, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    a, b = build_rows(start, end, lambda t: 0.5, base=7700.0, b_div=10.0)
+    args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--out-dir", str(tmp_path)])
+    summary = run_screen(args, client=FakeClient(), source=FlakySource({"xyz:SP500": a, "mkts:US500": b}),
+                         now=datetime(2026, 9, 25, tzinfo=timezone.utc))
+    out = tmp_path / "20260925T000000Z"
+    assert summary["pairs_screened"] == 0
+    assert "ConnectionError" in summary["fetch_errors"]["mkts:US500"]
+    legs = {row["name"]: row for row in csv.DictReader((out / "legs.csv").read_text().splitlines())}
+    assert "ConnectionError" in legs["mkts:US500"]["error"] and legs["xyz:SP500"]["error"] == ""
+    assert (out / "pairs.csv").exists() and (out / "summary.json").exists()

@@ -195,3 +195,19 @@ def test_a_gap_that_also_appears_mid_week_is_not_an_edge_even_though_net_is_posi
     assert r.median_net_bps == pytest.approx(21.0, abs=0.01) and r.ci_low > 0      # looks profitable on its own ...
     assert abs(r.excess_median_bps) < 1e-6                                          # ... but so does an ordinary Tuesday
     assert r.edge_supported is False
+
+
+def test_the_no_lag_diagnostic_is_never_ranked_and_never_called_an_edge(build_rows):
+    pts = {}
+    for wk in WKS:
+        pts[wk.anchor_ms + 1 * H] = 30.0
+        pts[wk.anchor_ms + 2 * H] = 10.0
+        pts[wk.reopen_ms + 1 * H] = 5.0
+    a, b = build_rows(START, END, lambda t: pts.get(t, 0.5))
+    cfg = ScreenConfig(start_ms=START, end_ms=END, bootstrap_b=200, min_windows=5,
+                       min_window_notional_usd=1e6, lag=False)
+    r = screen_pair("a", "b", 1.0, 1.0, a, b, cfg, WKS)
+    assert r.median_net_bps == pytest.approx(21.0, abs=0.01)         # the flattered number is still reported ...
+    assert r.unranked_reason == "no_lag diagnostic (never ranked)"   # ... but never ranked
+    assert r.edge_supported is False
+    assert rank_results([r]) == [] and r.rank is None

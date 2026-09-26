@@ -129,3 +129,36 @@ def test_connection_errors_are_not_retried_by_default():
         with pytest.raises(requests.ConnectionError):
             client.perp_dexs()
         assert m.call_count == 1
+
+
+def test_weight_budget_delays_a_request_until_the_minute_window_has_room():
+    t = FakeTime()
+    client = HyperliquidMarketClient(max_weight_per_min=100, sleep=t.sleep, clock=t.clock)
+    with requests_mock.Mocker() as m:
+        m.post(URL, json=[])
+        for _ in range(5):                    # 5 x weight 20 = 100: exactly fits the budget, no waiting
+            client.perp_dexs()
+            t.now += 1
+        assert t.sleeps == []
+        client.perp_dexs()                    # the 6th must wait for the first request to leave the 60 s window
+    assert len(t.sleeps) == 1 and 54 < t.sleeps[0] < 56      # first request at t=100, now t=105 -> ~55 s
+
+
+def test_a_full_candle_chunk_weighs_far_more_than_a_plain_request():
+    t = FakeTime()
+    client = HyperliquidMarketClient(max_weight_per_min=100, sleep=t.sleep, clock=t.clock)
+    with requests_mock.Mocker() as m:
+        m.post(URL, json=[])
+        client.fetch_candles("xyz", "SP500", 0, 4_000 * 3_600_000)     # ~4,000 bars: weight 20 + ~67 = ~87
+        client.perp_dexs()                                             # 87 + 20 > 100: must wait
+    assert len(t.sleeps) == 1 and t.sleeps[0] > 55
+
+
+def test_no_weight_budget_means_no_weight_pacing():
+    t = FakeTime()
+    client = HyperliquidMarketClient(sleep=t.sleep, clock=t.clock)
+    with requests_mock.Mocker() as m:
+        m.post(URL, json=[])
+        for _ in range(50):
+            client.perp_dexs()
+    assert t.sleeps == []

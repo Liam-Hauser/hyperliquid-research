@@ -72,7 +72,7 @@ def write_screen_report(out_dir: str, results: list[PairResult], ranked: list[Pa
                [{"name_a": r.name_a, "name_b": r.name_b, **s} for r in ordered for s in r.surface])
     _write_csv(f"{out_dir}/rejected.csv", ["name", "underlying", "reason"], [asdict(x) for x in rejected])
     if coverage is not None:
-        _write_csv(f"{out_dir}/legs.csv", ["name", "n_bars", "first_bar_utc", "last_bar_utc", "retention_limited"],
+        _write_csv(f"{out_dir}/legs.csv", ["name", "n_bars", "first_bar_utc", "last_bar_utc", "retention_limited", "error"],
                    [{"name": n, **c} for n, c in sorted(coverage.items())])
     if candles is not None:
         os.makedirs(f"{out_dir}/candles", exist_ok=True)
@@ -93,6 +93,7 @@ def write_screen_report(out_dir: str, results: list[PairResult], ranked: list[Pa
         "pairs_ranked": len(ranked),
         "groups": [{"underlying": g.underlying, "legs": [asdict(l) for l in g.legs]} for g in groups],
         "rejected_count": len(rejected),
+        "fetch_errors": {n: c["error"] for n, c in (coverage or {}).items() if c.get("error")},
         "legs_with_retention_limited_history": sorted(n for n, c in (coverage or {}).items() if c["retention_limited"]),
         "edge_supported": [f"{x.name_a} / {x.name_b}" for x in results if x.edge_supported],
         "ranking": [{"rank": r.rank, "pair": f"{r.name_a} / {r.name_b}", "median_net_bps": r.median_net_bps,
