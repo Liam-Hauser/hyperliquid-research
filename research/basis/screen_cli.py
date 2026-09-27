@@ -12,20 +12,16 @@ from datetime import datetime, timezone
 
 import requests
 
-from research.basis.calendar import weekends
+from research.basis.calendar import fmt_utc, weekends
 from research.basis.calibration import fills_weekend_bps, load_fills_csv
-from research.basis.equivalence import group_markets, underlying_key
+from research.basis.gap_series import INTERVAL_MS
 from research.basis.reporting import write_screen_report
 from research.basis.screener import ScreenConfig, rank_results, screen_pair
-from research.basis.gap_series import INTERVAL_MS
-from research.basis.sources import ApiCandleSource, DbCandleSource
-from research.basis.universe import discover_markets
+from research.data.candle_source import ApiCandleSource, DbCandleSource
+from research.data.equivalence import group_markets, underlying_key
 from research.data.hl_market_client import HyperliquidMarketClient
-
-
-def _parse_date_ms(date_str: str) -> int:
-    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    return int(dt.timestamp() * 1000)
+from research.data.universe import discover_markets
+from research.timeutil import parse_date_ms as _parse_date_ms
 
 
 def _say(*args) -> None:
@@ -79,11 +75,10 @@ def leg_coverage(rows: list[dict], start_ms: int, now_ms: int | None = None, err
     if not rows:
         return {"n_bars": 0, "first_bar_utc": None, "last_bar_utc": None, "retention_limited": False, "error": error}
     first, last = rows[0]["server_time"], rows[-1]["server_time"]
-    fmt = lambda t: datetime.fromtimestamp(t / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
     cut_short = first > start_ms + 2 * INTERVAL_MS
     near_edge = (now_ms is not None
                  and abs(first - (now_ms - RETENTION_WINDOW_BARS * INTERVAL_MS)) <= 24 * INTERVAL_MS)
-    return {"n_bars": len(rows), "first_bar_utc": fmt(first), "last_bar_utc": fmt(last),
+    return {"n_bars": len(rows), "first_bar_utc": fmt_utc(first), "last_bar_utc": fmt_utc(last),
             "retention_limited": cut_short and (len(rows) >= RETENTION_BARS or near_edge), "error": error}
 
 
@@ -113,8 +108,10 @@ def run_screen(args, client=None, source=None, now: datetime | None = None) -> d
     if args.source == "db" and not args.confirm_db_write:
         raise SystemExit("--source db writes candles and asset rows to the database; "
                          "pass --confirm-db-write to proceed (the default --source api never touches a database)")
-    client = client or HyperliquidMarketClient(min_interval_s=0.25, max_retries=8, cache=True, max_weight_per_min=1000,
-                                                timeout_s=90)
+    # max_weight_per_min alone already bounds the request rate (weight >= 20/call, so 1000/min
+    # caps cheap calls at ~1.2s apart on average); a separate fixed min_interval_s would only
+    # duplicate that throttle.
+    client = client or HyperliquidMarketClient(max_retries=8, cache=True, max_weight_per_min=1000, timeout_s=90)
     start_ms, end_ms = _parse_date_ms(args.start), _parse_date_ms(args.end)
     cfg = _config(args, start_ms, end_ms)
     if args.no_lag:

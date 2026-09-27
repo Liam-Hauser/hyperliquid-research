@@ -42,6 +42,7 @@ class HyperliquidMarketClient:
         self.max_weight_per_min = max_weight_per_min
         self.timeout_s = timeout_s
         self._weights: deque[tuple[float, float]] = deque()
+        self._weight_used = 0.0   # running total for self._weights, so _wait_for_weight never rescans it
 
     def _pace(self) -> None:
         if self.min_interval_s <= 0:
@@ -60,12 +61,12 @@ class HyperliquidMarketClient:
         while True:
             now = self._clock()
             while self._weights and now - self._weights[0][0] >= 60:
-                self._weights.popleft()
-            used = sum(x for _, x in self._weights)
-            if not self._weights or used + w <= self.max_weight_per_min:
+                self._weight_used -= self._weights.popleft()[1]
+            if not self._weights or self._weight_used + w <= self.max_weight_per_min:
                 break
             self._sleep(self._weights[0][0] + 60 - now + 0.01)
         self._weights.append((self._clock(), w))
+        self._weight_used += w
 
     def _post(self, payload: dict) -> dict | list:
         """POST with optional cache, pacing, and retry (with exponential backoff) on HTTP 429,

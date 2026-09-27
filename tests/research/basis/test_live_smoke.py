@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from research.basis.universe import discover_markets
+from research.data.universe import discover_markets
 from research.data.hl_market_client import HyperliquidMarketClient
 
 pytestmark = [

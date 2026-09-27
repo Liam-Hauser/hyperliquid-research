@@ -12,8 +12,10 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from research.basis.universe import MarketInfo
+from research.data.backfill import backfill_candles
 from research.data.candle_fetch import fetch_candles_chunked
+from research.data.repository import candle_series, resolve_asset_id
+from research.data.universe import MarketInfo
 
 
 class CandleSource(Protocol):
@@ -48,12 +50,10 @@ class DbCandleSource:
     the wiring can be tested without a database."""
 
     def __init__(self, session, client, interval: str = "1h", backfill=None, resolve=None, series=None):
-        if backfill is None or resolve is None or series is None:
-            from research.data.backfill import backfill_candles
-            from research.data.repository import candle_series, resolve_asset_id
-            backfill, resolve, series = backfill or backfill_candles, resolve or resolve_asset_id, series or candle_series
         self._session, self._client, self._interval = session, client, interval
-        self._backfill, self._resolve, self._series = backfill, resolve, series
+        self._backfill = backfill or backfill_candles
+        self._resolve = resolve or resolve_asset_id
+        self._series = series or candle_series
 
     def candles(self, market: MarketInfo, start_ms: int, end_ms: int) -> list[dict]:
         self._backfill(self._session, self._client, market.dex, market.ticker, start_ms, end_ms,

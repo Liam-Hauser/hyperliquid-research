@@ -1,7 +1,7 @@
 import csv
 import json
 
-from research.basis.equivalence import Group, GroupLeg, Rejection
+from research.data.equivalence import Group, GroupLeg, Rejection
 from research.basis.reporting import DISCLAIMER, write_screen_report
 from research.basis.screener import ScreenConfig, rank_results, screen_pair
 

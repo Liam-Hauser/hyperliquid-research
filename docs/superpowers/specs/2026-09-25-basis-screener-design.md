@@ -67,6 +67,8 @@ research/cli.py               + `screen` subcommand
 tests/research/basis/         mirrors the package
 ```
 
+**Post-implementation note (2026-09-27):** a `/simplify` pass after Phase A landed found that `universe.py`, `equivalence.py`, `sources.py` (candle sourcing) and `stats.py` contain no weekend/gap/basis-specific logic, so a future single-asset or different cross-venue idea would otherwise have had to depend on `research.basis` to reuse market discovery, equivalence/scale matching, candle sourcing or bootstrap statistics. They moved to the shared layers: `research/data/universe.py`, `research/data/equivalence.py`, `research/data/candle_source.py` (renamed from `sources.py`), and `research/stats.py`. `calendar.py`, `gap_series.py`, `estimator.py`, `screener.py`, `reporting.py` and `screen_cli.py` stayed in `research/basis/` — they are genuinely weekend/gap-specific. Tests moved with their modules (`tests/research/data/`, `tests/research/test_stats.py`); `tests/research/basis/` now holds only the basis-specific tests.
+
 No new database tables in Phase A: it uses `assets`, `candles` and (optionally) `funding_rate_history` from the existing chain. Prerequisite: that chain must be applied wherever the screener runs; the owner confirms whether it already is and performs any migration (§10).
 
 ## 6. Data layer changes

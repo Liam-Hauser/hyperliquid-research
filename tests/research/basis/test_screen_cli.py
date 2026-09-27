@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 from research.basis.calendar import HOUR_MS, placebo_anchor_ms, weekends
 from research.basis.screen_cli import add_screen_parser, leg_coverage, run_screen
-from research.basis.universe import MarketInfo
+from research.data.universe import MarketInfo
 
 H = HOUR_MS
 

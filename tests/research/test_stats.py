@@ -1,6 +1,6 @@
 import pytest
 
-from research.basis.stats import (bootstrap_ci_median, hit_rate, median, paired_differences,
+from research.stats import (bootstrap_ci_median, hit_rate, median, paired_differences,
                                    percentile, sign_persistence, unranked_reason)
 
 

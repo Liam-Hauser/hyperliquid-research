@@ -13,7 +13,7 @@ US holidays that lengthen a closure are not modelled (spec §8.2).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 NY = ZoneInfo("America/New_York")
@@ -65,6 +65,11 @@ def placebo_anchor_ms(wk: Weekend) -> int:
     effect should exist."""
     friday = datetime.fromtimestamp(wk.anchor_ms / 1000, tz=NY).date()
     return _ny_ms(friday + timedelta(days=4), 17)
+
+
+def fmt_utc(ms: int, fmt: str = "%Y-%m-%d %H:%M") -> str:
+    """Epoch ms -> a UTC timestamp string; the one place the basis package does this conversion."""
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime(fmt)
 
 
 def weekend_touches_holiday(wk: Weekend) -> bool:

@@ -4,13 +4,12 @@ confidence intervals, sensitivity surface, gap paths. Pure (no I/O)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 
-from research.basis.calendar import HOUR_MS, Weekend, weekend_touches_holiday
+from research.basis.calendar import HOUR_MS, Weekend, fmt_utc, weekend_touches_holiday
 from research.basis.estimator import (WindowResult, placebo_window, round_trip_cost_bps,
                                        sensitivity_surface, weekend_window)
 from research.basis.gap_series import INTERVAL_MS, align_bars, build_gap_path
-from research.basis.stats import (bootstrap_ci_median, hit_rate, median, paired_differences,
+from research.stats import (bootstrap_ci_median, hit_rate, median, paired_differences,
                                    percentile, sign_persistence, unranked_reason)
 
 
@@ -94,13 +93,13 @@ def split_closure_gaps(path: dict[int, float], weekends_: list[Weekend]) -> tupl
 
 
 def _month(anchor_ms: int) -> str:
-    return datetime.fromtimestamp(anchor_ms / 1000, tz=timezone.utc).strftime("%Y-%m")
+    return fmt_utc(anchor_ms, "%Y-%m")
 
 
 def _window_row(wk: Weekend, w: WindowResult, p: WindowResult) -> dict:
     return {
         "anchor_ms": wk.anchor_ms, "touches_holiday": weekend_touches_holiday(wk),
-        "anchor_utc": datetime.fromtimestamp(wk.anchor_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
+        "anchor_utc": fmt_utc(wk.anchor_ms),
         "valid": w.valid, "reason": w.reason, "traded": w.traded, "direction": w.direction,
         "g_decision_bps": w.g_decision, "g_in_bps": w.g_in, "g_out_bps": w.g_out,
         "gross_bps": w.gross_bps, "net_bps": w.net_bps,

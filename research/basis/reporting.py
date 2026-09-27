@@ -12,7 +12,7 @@ import json
 import os
 from dataclasses import asdict
 
-from research.basis.equivalence import Group, Rejection
+from research.data.equivalence import Group, Rejection
 from research.basis.screener import PairResult, ScreenConfig
 
 DISCLAIMER = (

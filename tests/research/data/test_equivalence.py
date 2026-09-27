@@ -1,8 +1,8 @@
 import math
 import random
 
-from research.basis.equivalence import (detect_scale, group_markets, underlying_key)
-from research.basis.universe import MarketInfo
+from research.data.equivalence import (detect_scale, group_markets, underlying_key)
+from research.data.universe import MarketInfo
 
 H = 3_600_000
 

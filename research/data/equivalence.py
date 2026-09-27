@@ -13,8 +13,10 @@ import math
 from collections import defaultdict
 from dataclasses import dataclass
 
-from research.basis.gap_series import INTERVAL_MS
-from research.basis.universe import MarketInfo
+from research.data.candle_fetch import INTERVAL_MS as _INTERVAL_MS_BY_KEY
+from research.data.universe import MarketInfo
+
+INTERVAL_MS = _INTERVAL_MS_BY_KEY["1h"]  # this module (like the rest of Phase A) is 1h-only
 
 ALIASES: dict[str, set[str]] = {
     "SP500": {"SP500", "US500", "USA500"},

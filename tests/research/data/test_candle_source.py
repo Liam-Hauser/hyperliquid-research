@@ -1,5 +1,5 @@
-from research.basis.sources import ApiCandleSource, DbCandleSource
-from research.basis.universe import MarketInfo
+from research.data.candle_source import ApiCandleSource, DbCandleSource
+from research.data.universe import MarketInfo
 
 H = 3_600_000
 MARKET = MarketInfo("xyz", "SP500", "xyz:SP500", False, True, 1e6, 1e6, 1.0, 2)

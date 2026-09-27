@@ -1,4 +1,4 @@
-from research.basis.universe import discover_markets
+from research.data.universe import discover_markets
 
 
 class FakeClient:

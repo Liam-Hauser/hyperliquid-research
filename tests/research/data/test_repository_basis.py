@@ -34,18 +34,18 @@ def client_returning(universe_asset):
     return c
 
 
-def test_ensure_asset_marks_a_delisted_market_delisted_and_inactive():
+def test_ensure_asset_marks_a_delisted_market_delisted():
     s = FakeSession()
     repository.ensure_asset(s, client_returning({"name": "km:US500", "szDecimals": 2, "isDelisted": True}), "km", "US500")
     [asset] = s.added
-    assert (asset.is_delisted, asset.is_active) == (True, False)
+    assert asset.is_delisted is True
 
 
 def test_ensure_asset_treats_an_absent_isdelisted_key_as_live():
     s = FakeSession()
     repository.ensure_asset(s, client_returning({"name": "xyz:SP500", "szDecimals": 3}), "xyz", "SP500")
     [asset] = s.added
-    assert (asset.is_delisted, asset.is_active) == (False, True)
+    assert asset.is_delisted is False
     assert asset.asset_index == 100_000 + 8 * 10_000 + 63      # existing formula untouched
 
 

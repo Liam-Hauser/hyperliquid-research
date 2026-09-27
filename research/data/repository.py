@@ -58,15 +58,15 @@ def ensure_asset(session: Session, client: HyperliquidMarketClient, dex: str, ti
     asset_index = 100_000 + perp_dex_index * 10_000 + index_in_meta
 
     # Hyperliquid keeps delisted markets in `universe` and OMITS `isDelisted` on live ones.
-    is_delisted = bool(universe_asset.get("isDelisted", False))
+    # is_active is not written here: nothing queries it, and it would only ever carry
+    # `not is_delisted` -- derive that from is_delisted at query time if it's ever needed.
     asset = Asset(
         name=universe_asset["name"],
         asset_type=asset_type,
         sz_decimals=universe_asset["szDecimals"],
         first_seen_at=int(time.time() * 1000),
         asset_index=asset_index,
-        is_delisted=is_delisted,
-        is_active=not is_delisted,
+        is_delisted=bool(universe_asset.get("isDelisted", False)),
     )
     session.add(asset)
     session.flush()  # assigns asset.id via the identity column, without committing

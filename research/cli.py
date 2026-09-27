@@ -17,16 +17,11 @@ from research.engine.simulation import SimulationEngine
 from research.ideas.base import Idea
 from research.ideas.simple_quoter import SimpleQuoterIdea
 from research.reporting.report import write_report
+from research.timeutil import parse_date_ms as _parse_date_ms
 
 IDEA_REGISTRY: dict[str, type[Idea]] = {
     "simple_quoter": SimpleQuoterIdea,
 }
-
-
-def _parse_date_ms(date_str: str) -> int:
-    """--start/--end are parsed as UTC midnight of the given date."""
-    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    return int(dt.timestamp() * 1000)
 
 
 def _add_quoter_config_flags(parser: argparse.ArgumentParser, sweep: bool) -> None:

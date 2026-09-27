@@ -9,10 +9,12 @@ observed at or after the entry bar can influence the direction.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from dataclasses import dataclass
 
 from research.basis.calendar import HOUR_MS, Weekend, placebo_anchor_ms
-from research.basis.stats import median
+from research.stats import median
 
 
 def round_trip_cost_bps(fee_bps: float, slippage_bps: float) -> float:
@@ -86,8 +88,7 @@ def placebo_window(path: dict[int, float], wk: Weekend, entry_hour: int, exit_af
     exit_offset = (wk.reopen_ms + exit_after_reopen_h * HOUR_MS) - wk.anchor_ms
     res = evaluate_window(path, p_anchor, p_anchor + exit_offset, entry_hour, theta_bps, cost_bps,
                           kind="placebo", lag=lag)
-    return WindowResult(wk.anchor_ms, res.kind, res.valid, res.reason, res.traded, res.direction,
-                        res.g_decision, res.g_in, res.g_out, res.gross_bps, res.net_bps)
+    return replace(res, anchor_ms=wk.anchor_ms)   # re-key from the placebo's own anchor to the paired weekend's
 
 
 def sensitivity_surface(path: dict[int, float], weekends_: list[Weekend], entry_hours: list[int],
