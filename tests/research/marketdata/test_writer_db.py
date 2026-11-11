@@ -1,3 +1,5 @@
+import json
+
 from sqlalchemy import func, select
 
 from research.marketdata.schema import Asset, Bbo, Trade
@@ -90,3 +92,26 @@ def test_bbo_rows_written(md_session, md_session_factory):
         assert rows[0].coin_id == coin_id
         assert rows[0].bid_px == 7_374_800_000_000
         assert rows[0].ask_px is None
+
+
+def test_fk_violation_quarantined(md_session, md_session_factory, tmp_path):
+    coin_id = _make_asset(md_session)
+    quarantine = tmp_path / "quarantine.jsonl"
+    writer = BatchWriter(
+        md_session_factory, max_batch_age_s=0.05, quarantine_path=quarantine
+    )
+    writer.start()
+    writer.submit(Trade.__table__, _trade_row(coin_id, tid=1))
+    writer.submit(Trade.__table__, _trade_row(coin_id + 100_000, tid=2))  # no such coin
+    writer.submit(Trade.__table__, _trade_row(coin_id, tid=3))
+    writer.stop(timeout_s=30)
+
+    with md_session_factory() as fresh:
+        tids = sorted(fresh.scalars(select(Trade.tid)).all())
+    assert tids == [1, 3]
+    lines = quarantine.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["row"]["tid"] == 2
+    stats = writer.stats()
+    assert stats["quarantined"] == 1
+    assert stats["written"] == {"trades": 2}

@@ -4,11 +4,23 @@ Single responsibility: accept rows from the websocket thread without ever
 blocking it, and insert them into Postgres in batches on a dedicated thread.
 A failed batch is retried (same rows, last retry delay repeating forever) so
 nothing is ever dropped; duplicate keys are silently ignored.
+
+Error handling: transient database errors (connection loss etc.) retry the same
+batch forever. A non-transient error (e.g. a foreign-key violation) isolates the
+offending rows by bisection, writes the good rows, and quarantines each bad row
+(JSON lines file and/or ERROR log) so a poison row can never stall the writer.
+
+Known limitation: if a commit succeeds server-side but the connection drops
+before the acknowledgement arrives, the retry re-inserts the batch. `trades`
+dedupes on its primary key, but `bbo` rows get a fresh identity id, so that
+rare ambiguous-commit case can leave duplicate bbo rows.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import queue
 import threading
 import time
@@ -18,11 +30,21 @@ from typing import Any
 
 from sqlalchemy import Table
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 
 logger = logging.getLogger(__name__)
 
 _STOP = object()
 _QUEUE_WARN_INTERVAL_S = 60.0
+
+_Item = tuple[Table, dict[str, Any]]
+
+
+def _is_transient(exc: Exception) -> bool:
+    """Connection-level failures worth retrying; everything else is poison."""
+    if isinstance(exc, (OperationalError, InterfaceError)):
+        return True
+    return isinstance(exc, DBAPIError) and bool(exc.connection_invalidated)
 
 
 class BatchWriter:
@@ -35,6 +57,7 @@ class BatchWriter:
         retry_delays_s: tuple[float, ...] = (1, 2, 5, 10, 30),
         warn_queue_rows: int = 200_000,
         sleep: Callable[[float], None] = time.sleep,
+        quarantine_path: str | os.PathLike | None = None,
     ) -> None:
         if not retry_delays_s:
             raise ValueError("retry_delays_s must not be empty")
@@ -44,17 +67,23 @@ class BatchWriter:
         self._retry_delays_s = retry_delays_s
         self._warn_queue_rows = warn_queue_rows
         self._sleep = sleep
+        self._quarantine_path = quarantine_path
 
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._written: Counter[str] = Counter()
         self._failed_attempts = 0
+        self._quarantined = 0
+        self._stop_requested = False
+        self._died = False
         self._in_flight = 0  # rows taken off the queue but not yet committed
         self._last_warn = float("-inf")
 
     def submit(self, table: Table, row: dict[str, Any]) -> None:
         """Thread-safe and non-blocking (the queue is unbounded)."""
+        if self._stop_requested:
+            raise RuntimeError("BatchWriter.submit() called after stop()")
         self._queue.put((table, row))
 
     def start(self) -> None:
@@ -66,15 +95,26 @@ class BatchWriter:
         self._thread.start()
 
     def stop(self, timeout_s: float = 60) -> None:
-        """Flush every row submitted before this call, then join the thread."""
+        """Flush every row submitted before this call, then join the thread.
+
+        Raises TimeoutError if the thread is still draining after timeout_s,
+        and RuntimeError if it died or left rows unwritten.
+        """
         if self._thread is None:
             return
+        self._stop_requested = True
         self._queue.put(_STOP)
         self._thread.join(timeout_s)
         if self._thread.is_alive():
             raise TimeoutError(
                 f"BatchWriter did not drain within {timeout_s}s "
                 f"({self.stats()['queued']} rows still unwritten)"
+            )
+        queued = self.stats()["queued"]
+        if self._died or queued:
+            raise RuntimeError(
+                f"BatchWriter thread {'died' if self._died else 'exited'} with "
+                f"{queued} rows unwritten"
             )
 
     def stats(self) -> dict[str, Any]:
@@ -83,12 +123,25 @@ class BatchWriter:
                 "queued": self._queue.qsize() + self._in_flight,
                 "written": dict(self._written),
                 "failed_attempts": self._failed_attempts,
+                "quarantined": self._quarantined,
+                "alive": self._thread is not None and self._thread.is_alive(),
             }
 
     # -- writer thread ---------------------------------------------------
 
     def _run(self) -> None:
-        pending: list[tuple[Table, dict[str, Any]]] = []
+        try:
+            self._loop()
+        except Exception:
+            self._died = True
+            logger.critical(
+                "batch writer thread died; %d rows unwritten",
+                self.stats()["queued"],
+                exc_info=True,
+            )
+
+    def _loop(self) -> None:
+        pending: list[_Item] = []
         first_at = 0.0
         while True:
             if pending:
@@ -118,7 +171,7 @@ class BatchWriter:
                 pending = []
                 self._set_in_flight(0)
 
-    def _drain(self, pending: list[tuple[Table, dict[str, Any]]]) -> None:
+    def _drain(self, pending: list[_Item]) -> None:
         """Final flush: everything still queued, in max_batch_rows chunks."""
         while True:
             try:
@@ -132,46 +185,105 @@ class BatchWriter:
             self._flush(pending[start : start + self._max_batch_rows])
         self._set_in_flight(0)
 
-    def _flush(self, batch: list[tuple[Table, dict[str, Any]]]) -> None:
-        """Write one batch in a single transaction; retry it until it commits."""
+    def _flush(self, batch: list[_Item]) -> None:
+        """Write one batch; transient errors retry, poison rows are quarantined."""
         # Group by (table, key set) so every executemany has uniform keys.
         groups: dict[tuple[Table, tuple[str, ...]], list[dict[str, Any]]] = {}
         for table, row in batch:
             groups.setdefault((table, tuple(sorted(row))), []).append(row)
+        grouped = [(table, rows) for (table, _keys), rows in groups.items()]
 
+        exc = self._try_write(grouped)
+        if exc is None:
+            self._record_written(grouped)
+            return
+        logger.error(
+            "batch write of %d rows failed non-transiently; isolating bad rows",
+            len(batch),
+            exc_info=exc,
+        )
+        for table, rows in grouped:
+            self._write_isolating(table, rows)
+
+    def _write_isolating(self, table: Table, rows: list[dict[str, Any]]) -> None:
+        """Write rows, bisecting on non-transient failure down to single rows."""
+        exc = self._try_write([(table, rows)])
+        if exc is None:
+            self._record_written([(table, rows)])
+        elif len(rows) == 1:
+            self._quarantine(table, rows[0], exc)
+        else:
+            mid = len(rows) // 2
+            self._write_isolating(table, rows[:mid])
+            self._write_isolating(table, rows[mid:])
+
+    def _try_write(
+        self, groups: list[tuple[Table, list[dict[str, Any]]]]
+    ) -> Exception | None:
+        """One transaction over groups. Transient failures retry forever with
+        backoff; returns None on commit or the first non-transient exception."""
         attempt = 0
         while True:
             session = None
+            connecting = True
             try:
                 session = self._session_factory()
-                for (table, _keys), rows in groups.items():
+                connecting = False
+                for table, rows in groups:
                     session.execute(insert(table).on_conflict_do_nothing(), rows)
                 session.commit()
-            except Exception:
+            except Exception as exc:
+                self._rollback(session)
+                self._close(session)
+                if not connecting and not _is_transient(exc):
+                    return exc
                 with self._lock:
                     self._failed_attempts += 1
                 delay = self._retry_delays_s[min(attempt, len(self._retry_delays_s) - 1)]
                 attempt += 1
                 logger.exception(
-                    "batch write of %d rows failed (attempt %d); retrying in %ss",
-                    len(batch),
+                    "batch write failed (attempt %d, %d rows queued); retrying in %ss",
                     attempt,
+                    self._queue.qsize(),
                     delay,
                 )
-                if session is not None:
-                    try:
-                        session.rollback()
-                    except Exception:
-                        logger.exception("rollback failed")
-                self._close(session)
                 self._sleep(delay)
                 continue
             self._close(session)
-            break
+            return None
 
+    def _record_written(
+        self, groups: list[tuple[Table, list[dict[str, Any]]]]
+    ) -> None:
         with self._lock:
-            for (table, _keys), rows in groups.items():
+            for table, rows in groups:
                 self._written[table.name] += len(rows)
+
+    def _quarantine(self, table: Table, row: dict[str, Any], exc: Exception) -> None:
+        with self._lock:
+            self._quarantined += 1
+        if self._quarantine_path is not None:
+            try:
+                line = json.dumps(
+                    {"table": table.name, "row": row, "error": repr(exc)}, default=repr
+                )
+                with open(self._quarantine_path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+                    f.flush()
+                logger.error("quarantined bad %s row", table.name, exc_info=exc)
+                return
+            except Exception:
+                logger.exception("could not write quarantine file")
+        logger.error("quarantined bad %s row: %r", table.name, row, exc_info=exc)
+
+    @staticmethod
+    def _rollback(session: Any) -> None:
+        if session is None:
+            return
+        try:
+            session.rollback()
+        except Exception:
+            logger.exception("rollback failed")
 
     @staticmethod
     def _close(session: Any) -> None:

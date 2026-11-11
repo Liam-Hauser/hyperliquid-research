@@ -1,6 +1,8 @@
+import json
 import threading
 
-from sqlalchemy.exc import OperationalError
+import pytest
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 
 from research.marketdata.schema import Bbo, Trade
 from research.marketdata.writer import BatchWriter
@@ -13,6 +15,8 @@ class FakeSession:
 
     def execute(self, stmt, rows):
         self._sink.maybe_fail()
+        if any(r.get("server_time") in self._sink.poison_times for r in rows):
+            raise IntegrityError("INSERT", {}, Exception("poison row"))
         self._pending.append((stmt.table.name, list(rows)))
 
     def commit(self):
@@ -31,7 +35,9 @@ class FakeSession:
 class FakeSink:
     """Callable session factory that records committed executes."""
 
-    def __init__(self, failures=0):
+    def __init__(self, failures=0, poison_times=(), error=OperationalError):
+        self.poison_times = set(poison_times)
+        self.error = error
         self.executes = []  # (table name, rows) committed
         self.commits = 0
         self.rollbacks = 0
@@ -40,7 +46,7 @@ class FakeSink:
     def maybe_fail(self):
         if self.failures_left > 0:
             self.failures_left -= 1
-            raise OperationalError("INSERT", {}, Exception("db down"))
+            raise self.error("INSERT", {}, Exception("db down"))
 
     def __call__(self):
         return FakeSession(self)
@@ -76,7 +82,13 @@ def test_batches_by_size_and_flushes_on_stop():
     assert all(s <= 5 for s in sizes)
     assert sum(sizes) == 12
     assert sorted(r["server_time"] for r in sink.rows("bbo")) == list(range(12))
-    assert writer.stats() == {"queued": 0, "written": {"bbo": 12}, "failed_attempts": 0}
+    assert writer.stats() == {
+        "queued": 0,
+        "written": {"bbo": 12},
+        "failed_attempts": 0,
+        "quarantined": 0,
+        "alive": False,
+    }
 
 
 def test_flushes_by_age_without_stop():
@@ -179,13 +191,147 @@ def test_rows_submitted_during_retry_sleep_are_flushed_on_stop():
     assert in_sleep.wait(10)
     writer.submit(Bbo.__table__, _bbo_row(2))
     writer.submit(Bbo.__table__, _bbo_row(3))
-    stopper = threading.Thread(target=writer.stop, kwargs={"timeout_s": 10})
+
+    stop_errors = []
+
+    def run_stop():
+        try:
+            writer.stop(timeout_s=10)
+        except BaseException as exc:  # captured and asserted below
+            stop_errors.append(exc)
+
+    stopper = threading.Thread(target=run_stop)
     stopper.start()
+    # Deterministic ordering: only release the retry sleep once stop() has
+    # been requested, so the sentinel is queued behind rows 2 and 3.
+    for _ in range(1000):
+        if writer._stop_requested:
+            break
+        threading.Event().wait(0.01)
+    assert writer._stop_requested
     release.set()
     stopper.join(10)
 
+    assert not stopper.is_alive()
+    assert stop_errors == []
     assert sorted(r["server_time"] for r in sink.rows("bbo")) == [1, 2, 3]
     assert writer.stats()["queued"] == 0
+
+
+@pytest.mark.parametrize("error", [OperationalError, InterfaceError])
+def test_transient_error_retries_same_batch(error):
+    sink = FakeSink(failures=1, error=error)
+    sleeps = []
+    writer = BatchWriter(
+        sink, max_batch_age_s=60, retry_delays_s=(1,), sleep=sleeps.append
+    )
+    for i in range(3):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    writer.start()
+    writer.stop(timeout_s=10)
+
+    assert sleeps == [1]
+    assert sorted(r["server_time"] for r in sink.rows("bbo")) == [0, 1, 2]
+    assert writer.stats()["quarantined"] == 0
+
+
+def test_session_construction_failure_is_transient():
+    calls = []
+    sink = FakeSink()
+
+    def factory():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("cannot connect")
+        return sink()
+
+    sleeps = []
+    writer = BatchWriter(
+        factory, max_batch_age_s=60, retry_delays_s=(1,), sleep=sleeps.append
+    )
+    writer.submit(Bbo.__table__, _bbo_row(1))
+    writer.start()
+    writer.stop(timeout_s=10)
+
+    assert sleeps == [1]
+    assert len(sink.rows("bbo")) == 1
+
+
+def test_poison_row_is_quarantined_and_rest_written(tmp_path):
+    sink = FakeSink(poison_times={3})
+    quarantine = tmp_path / "quarantine.jsonl"
+    writer = BatchWriter(
+        sink,
+        max_batch_rows=100,
+        max_batch_age_s=60,
+        sleep=lambda _d: pytest.fail("must not retry a non-transient error"),
+        quarantine_path=quarantine,
+    )
+    for i in range(8):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    writer.start()
+    writer.stop(timeout_s=10)
+
+    assert sorted(r["server_time"] for r in sink.rows("bbo")) == [0, 1, 2, 4, 5, 6, 7]
+    lines = quarantine.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    record = json.loads(lines[0])
+    assert record["table"] == "bbo"
+    assert record["row"] == _bbo_row(3)
+    assert "IntegrityError" in record["error"]
+    stats = writer.stats()
+    assert stats["quarantined"] == 1
+    assert stats["written"] == {"bbo": 7}
+    assert stats["failed_attempts"] == 0
+
+
+def test_poison_row_without_quarantine_path_is_logged(caplog):
+    sink = FakeSink(poison_times={1})
+    writer = BatchWriter(sink, max_batch_age_s=60)
+    writer.submit(Bbo.__table__, _bbo_row(0))
+    writer.submit(Bbo.__table__, _bbo_row(1))
+    writer.start()
+    with caplog.at_level("ERROR", logger="research.marketdata.writer"):
+        writer.stop(timeout_s=10)
+
+    assert [r["server_time"] for r in sink.rows("bbo")] == [0]
+    assert writer.stats()["quarantined"] == 1
+    assert any("'server_time': 1" in rec.getMessage() for rec in caplog.records)
+
+
+def test_stop_raises_if_writer_thread_died(caplog):
+    sink = FakeSink()
+    writer = BatchWriter(sink, max_batch_age_s=0.01)
+    writer.start()
+    writer.submit(Bbo.__table__, 5)  # not a dict: grouping blows up
+    with caplog.at_level("CRITICAL", logger="research.marketdata.writer"):
+        with pytest.raises(RuntimeError, match="unwritten"):
+            writer.stop(timeout_s=10)
+
+    stats = writer.stats()
+    assert stats["alive"] is False
+    assert stats["queued"] == 1
+
+
+def test_submit_after_stop_raises():
+    writer = BatchWriter(FakeSink())
+    writer.start()
+    writer.stop(timeout_s=10)
+    with pytest.raises(RuntimeError, match="after stop"):
+        writer.submit(Bbo.__table__, _bbo_row(1))
+
+
+def test_retry_log_includes_queue_depth(caplog):
+    sink = FakeSink(failures=1)
+    writer = BatchWriter(
+        sink, max_batch_age_s=60, retry_delays_s=(1,), sleep=lambda _d: None
+    )
+    writer.submit(Bbo.__table__, _bbo_row(1))
+    writer.start()
+    with caplog.at_level("ERROR", logger="research.marketdata.writer"):
+        writer.stop(timeout_s=10)
+
+    assert any("rows queued" in rec.getMessage() for rec in caplog.records)
 
 
 def test_idle_writer_writes_nothing_and_stops_cleanly():
