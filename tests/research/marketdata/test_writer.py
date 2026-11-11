@@ -342,3 +342,71 @@ def test_idle_writer_writes_nothing_and_stops_cleanly():
     writer.stop(timeout_s=10)
     assert sink.executes == []
     assert sink.commits == 0
+
+
+def _db_down_writer(tmp_path, spill=True):
+    """Writer whose database never comes back while `release` is unset."""
+    sink = FakeSink(failures=10**9)
+    release = threading.Event()
+    in_sleep = threading.Event()
+
+    def sleep(_delay):
+        in_sleep.set()
+        release.wait(10)
+        if release.is_set():
+            sink.failures_left = 0  # database back: let the daemon thread finish
+
+    writer = BatchWriter(
+        sink,
+        max_batch_rows=2,
+        max_batch_age_s=0.01,
+        retry_delays_s=(1,),
+        sleep=sleep,
+        spill_path=(tmp_path / "unwritten.jsonl") if spill else None,
+    )
+    return writer, sink, release, in_sleep
+
+
+def test_stop_timeout_spills_every_unwritten_row(tmp_path):
+    writer, sink, release, in_sleep = _db_down_writer(tmp_path)
+    writer.start()
+    for i in range(5):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    assert in_sleep.wait(10)  # first batch is being retried; the rest is queued
+    try:
+        with pytest.raises(TimeoutError, match="5 rows unwritten"):
+            writer.stop(timeout_s=0.2)
+        lines = (tmp_path / "unwritten.jsonl").read_text(encoding="utf-8").splitlines()
+        records = [json.loads(line) for line in lines]
+        assert {r["table"] for r in records} == {"bbo"}
+        assert sorted(r["row"]["server_time"] for r in records) == list(range(5))
+        assert records[0]["row"] == _bbo_row(records[0]["row"]["server_time"])
+    finally:
+        release.set()
+
+
+def test_stop_timeout_without_spill_path_logs_count(tmp_path, caplog):
+    writer, _sink, release, in_sleep = _db_down_writer(tmp_path, spill=False)
+    writer.start()
+    for i in range(3):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    assert in_sleep.wait(10)
+    try:
+        with caplog.at_level("ERROR", logger="research.marketdata.writer"):
+            with pytest.raises(TimeoutError):
+                writer.stop(timeout_s=0.2)
+        assert any("3 unwritten rows" in r.getMessage() for r in caplog.records)
+    finally:
+        release.set()
+
+
+def test_dead_thread_rows_are_spilled(tmp_path):
+    spill = tmp_path / "unwritten.jsonl"
+    writer = BatchWriter(FakeSink(), max_batch_age_s=60, spill_path=spill)
+    writer.submit(Bbo.__table__, _bbo_row(1))
+    writer.submit(Bbo.__table__, 5)  # not a dict: grouping blows up, thread dies
+    writer.start()
+    with pytest.raises(RuntimeError, match="died"):
+        writer.stop(timeout_s=10)
+    records = [json.loads(line) for line in spill.read_text(encoding="utf-8").splitlines()]
+    assert [r["row"] for r in records] == [_bbo_row(1), 5]

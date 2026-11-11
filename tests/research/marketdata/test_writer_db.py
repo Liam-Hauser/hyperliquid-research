@@ -115,3 +115,39 @@ def test_fk_violation_quarantined(md_session, md_session_factory, tmp_path):
     stats = writer.stats()
     assert stats["quarantined"] == 1
     assert stats["written"] == {"trades": 2}
+
+
+def test_reload_jsonl_reinserts_and_dedupes_trades(md_session, md_session_factory, tmp_path):
+    from research.marketdata.writer import reload_jsonl
+
+    coin_id = _make_asset(md_session)
+    writer = BatchWriter(md_session_factory, max_batch_age_s=0.05)
+    writer.start()
+    writer.submit(Trade.__table__, _trade_row(coin_id, tid=1))  # already in the DB
+    writer.stop(timeout_s=30)
+
+    bbo_row = {
+        "coin_id": coin_id, "connection_id": None, "server_time": 3_000, "local_recv_time": 3_001,
+        "bid_px": 1, "bid_sz": 2, "bid_n": 3, "ask_px": None, "ask_sz": None, "ask_n": None,
+    }
+    path = tmp_path / "unwritten.jsonl"
+    path.write_text(
+        "\n".join([
+            json.dumps({"table": "trades", "row": _trade_row(coin_id, tid=1)}),
+            json.dumps({"table": "trades", "row": _trade_row(coin_id, tid=2)}),
+            json.dumps({"table": "bbo", "row": bbo_row}),
+            json.dumps({"table": "trades", "row": _trade_row(coin_id, tid=3), "error": "x"}),
+            "",
+        ]),
+        encoding="utf-8",
+    )
+
+    assert reload_jsonl(path, md_session_factory) == 3  # tid 1 was already there
+    with md_session_factory() as fresh:
+        assert sorted(fresh.scalars(select(Trade.tid)).all()) == [1, 2, 3]
+        assert fresh.scalar(select(func.count()).select_from(Bbo)) == 1
+
+    trades_only = tmp_path / "trades_only.jsonl"
+    trades_only.write_text(path.read_text(encoding="utf-8").replace(
+        json.dumps({"table": "bbo", "row": bbo_row}) + "\n", ""), encoding="utf-8")
+    assert reload_jsonl(trades_only, md_session_factory) == 0  # deduped by PK

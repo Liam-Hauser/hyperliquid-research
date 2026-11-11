@@ -10,6 +10,15 @@ batch forever. A non-transient error (e.g. a foreign-key violation) isolates the
 offending rows by bisection, writes the good rows, and quarantines each bad row
 (JSON lines file and/or ERROR log) so a poison row can never stall the writer.
 
+Shutdown with the database down: if ``stop()`` times out (the thread is still
+retrying) or the thread died, every row not yet committed -- still queued or in
+the batch being retried -- is first written as JSON lines
+``{"table": name, "row": row}`` to ``spill_path`` (or, without one, counted in
+an ERROR log), and only then is the error raised. The daemon thread may still
+commit a spilled batch afterwards, so a spill file can contain rows that are
+already in the database; ``reload_jsonl`` re-inserts with ON CONFLICT DO
+NOTHING, so trades dedupe by primary key on reload (bbo rows would duplicate).
+
 Known limitation: if a commit succeeds server-side but the connection drops
 before the acknowledgement arrives, the retry re-inserts the batch. `trades`
 dedupes on its primary key, but `bbo` rows get a fresh identity id, so that
@@ -32,10 +41,13 @@ from sqlalchemy import Table
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 
+from research.marketdata.schema import MarketDataBase
+
 logger = logging.getLogger(__name__)
 
 _STOP = object()
 _QUEUE_WARN_INTERVAL_S = 60.0
+RELOAD_CHUNK_ROWS = 1000
 
 _Item = tuple[Table, dict[str, Any]]
 
@@ -58,6 +70,7 @@ class BatchWriter:
         warn_queue_rows: int = 200_000,
         sleep: Callable[[float], None] = time.sleep,
         quarantine_path: str | os.PathLike | None = None,
+        spill_path: str | os.PathLike | None = None,
     ) -> None:
         if not retry_delays_s:
             raise ValueError("retry_delays_s must not be empty")
@@ -68,6 +81,7 @@ class BatchWriter:
         self._warn_queue_rows = warn_queue_rows
         self._sleep = sleep
         self._quarantine_path = quarantine_path
+        self._spill_path = spill_path
 
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
@@ -77,7 +91,11 @@ class BatchWriter:
         self._quarantined = 0
         self._stop_requested = False
         self._died = False
-        self._in_flight = 0  # rows taken off the queue but not yet committed
+        # Rows taken off the queue but not yet committed (guarded by _lock; the
+        # writer thread appends to this list only while holding _lock).
+        self._in_flight: list[_Item] = []
+        self._spilled = False  # guarded by _lock; set once stop() spilled the backlog
+        self._spill_lock = threading.Lock()  # serialises appends to spill_path
         self._last_warn = float("-inf")
 
     def submit(self, table: Table, row: dict[str, Any]) -> None:
@@ -98,7 +116,8 @@ class BatchWriter:
         """Flush every row submitted before this call, then join the thread.
 
         Raises TimeoutError if the thread is still draining after timeout_s,
-        and RuntimeError if it died or left rows unwritten.
+        and RuntimeError if it died or left rows unwritten -- in both cases
+        only after the unwritten rows were spilled (see the module docstring).
         """
         if self._thread is None:
             return
@@ -106,21 +125,23 @@ class BatchWriter:
         self._queue.put(_STOP)
         self._thread.join(timeout_s)
         if self._thread.is_alive():
+            spilled = self._spill_remaining()
             raise TimeoutError(
                 f"BatchWriter did not drain within {timeout_s}s "
-                f"({self.stats()['queued']} rows still unwritten)"
+                f"({spilled} rows unwritten, spilled to {self._spill_path})"
             )
         queued = self.stats()["queued"]
         if self._died or queued:
+            spilled = self._spill_remaining()
             raise RuntimeError(
                 f"BatchWriter thread {'died' if self._died else 'exited'} with "
-                f"{queued} rows unwritten"
+                f"{spilled} rows unwritten (spilled to {self._spill_path})"
             )
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "queued": self._queue.qsize() + self._in_flight,
+                "queued": self._queue.qsize() + len(self._in_flight),
                 "written": dict(self._written),
                 "failed_attempts": self._failed_attempts,
                 "quarantined": self._quarantined,
@@ -159,8 +180,7 @@ class BatchWriter:
             if item is not None:
                 if not pending:
                     first_at = time.monotonic()
-                pending.append(item)
-                self._set_in_flight(len(pending))
+                self._take(pending, item)
             self._maybe_warn()
 
             if pending and (
@@ -169,7 +189,7 @@ class BatchWriter:
             ):
                 self._flush(pending)
                 pending = []
-                self._set_in_flight(0)
+                self._set_in_flight(pending)
 
     def _drain(self, pending: list[_Item]) -> None:
         """Final flush: everything still queued, in max_batch_rows chunks."""
@@ -179,11 +199,11 @@ class BatchWriter:
             except queue.Empty:
                 break
             if item is not _STOP:
-                pending.append(item)
-        self._set_in_flight(len(pending))
+                self._take(pending, item)
         for start in range(0, len(pending), self._max_batch_rows):
             self._flush(pending[start : start + self._max_batch_rows])
-        self._set_in_flight(0)
+            self._set_in_flight(pending[start + self._max_batch_rows :])
+        self._set_in_flight([])
 
     def _flush(self, batch: list[_Item]) -> None:
         """Write one batch; transient errors retry, poison rows are quarantined."""
@@ -294,9 +314,51 @@ class BatchWriter:
         except Exception:
             logger.exception("session close failed")
 
-    def _set_in_flight(self, n: int) -> None:
+    def _set_in_flight(self, rows: list[_Item]) -> None:
         with self._lock:
-            self._in_flight = n
+            self._in_flight = rows
+
+    def _take(self, pending: list[_Item], item: _Item) -> None:
+        """Writer thread: move one item into the in-flight batch, or -- if stop()
+        already spilled the backlog -- straight to the spill file."""
+        with self._lock:
+            late = self._spilled
+            if not late:
+                pending.append(item)
+                self._in_flight = pending
+        if late:
+            self._write_spill([item])
+
+    # -- spill (runs on the thread that called stop()) ---------------------
+
+    def _spill_remaining(self) -> int:
+        """Spill every uncommitted row (in flight + queued); returns the count."""
+        with self._lock:
+            self._spilled = True
+            rows = list(self._in_flight)  # copy: the writer thread may still retry it
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not _STOP:
+                    rows.append(item)
+        if rows:
+            self._write_spill(rows)
+        return len(rows)
+
+    def _write_spill(self, rows: list[_Item]) -> None:
+        if self._spill_path is not None:
+            try:
+                with self._spill_lock, open(self._spill_path, "a", encoding="utf-8") as f:
+                    for table, row in rows:
+                        f.write(json.dumps({"table": table.name, "row": row}, default=repr) + "\n")
+                    f.flush()
+                logger.error("spilled %d unwritten rows to %s", len(rows), self._spill_path)
+                return
+            except Exception:
+                logger.exception("could not write spill file %s", self._spill_path)
+        logger.error("%d unwritten rows lost (no spill file written)", len(rows))
 
     def _maybe_warn(self) -> None:
         queued = self._queue.qsize()
@@ -304,3 +366,34 @@ class BatchWriter:
         if queued > self._warn_queue_rows and now - self._last_warn >= _QUEUE_WARN_INTERVAL_S:
             self._last_warn = now
             logger.warning("writer queue backlog: %d rows waiting", queued)
+
+
+def reload_jsonl(path: str | os.PathLike, session_factory: Callable[[], Any]) -> int:
+    """Re-insert rows from a spill (``unwritten_*.jsonl``) or quarantine file.
+
+    Each line is ``{"table": name, "row": {...}}`` (extra keys such as
+    ``error`` are ignored). Inserts with ON CONFLICT DO NOTHING in one
+    transaction and returns the number of rows actually inserted (rows already
+    present -- e.g. trades with the same primary key -- are not counted).
+    """
+    tables = MarketDataBase.metadata.tables
+    groups: dict[tuple[str, tuple[str, ...]], list[dict[str, Any]]] = {}
+    with open(path, encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            name, row = record["table"], record["row"]
+            if name not in tables:
+                raise ValueError(f"{path}:{lineno}: unknown table {name!r}")
+            groups.setdefault((name, tuple(sorted(row))), []).append(row)
+    inserted = 0
+    with session_factory() as session:
+        for (name, _keys), rows in groups.items():
+            table = tables[name]
+            stmt = insert(table).on_conflict_do_nothing().returning(*table.primary_key.columns)
+            for start in range(0, len(rows), RELOAD_CHUNK_ROWS):
+                result = session.execute(stmt, rows[start : start + RELOAD_CHUNK_ROWS])
+                inserted += len(result.all())
+        session.commit()
+    return inserted
