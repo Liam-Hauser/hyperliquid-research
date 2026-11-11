@@ -25,6 +25,8 @@ class FakeDb:
         self.fail_flushes = fail_flushes
         self.down = False
         self.poison = set(poison)
+        self.transient_failures = 0
+        self.failed = threading.Event()
 
     def __call__(self):
         return _Session(self)
@@ -42,6 +44,8 @@ class _Session:
         with self.db.lock:
             if self.db.down or self.db.fail_flushes > 0:
                 self.db.fail_flushes = max(0, self.db.fail_flushes - 1)
+                self.db.transient_failures += 1
+                self.db.failed.set()
                 raise OperationalError("INSERT", {}, Exception("server closed the connection"))
         if any(r["server_time"] in self.db.poison for r in rows):
             raise DataError("INSERT", {}, Exception("bigint out of range"))
@@ -90,6 +94,7 @@ def test_db_outage_mid_run_with_concurrent_submits_writes_each_row_once_in_order
             if i == 1_000:
                 db.down = True
             if i == 2_000:
+                assert db.failed.wait(5)  # the outage must really have hit a flush
                 db.down = False
             if i % 200 == 0:
                 threading.Event().wait(0.002)
@@ -104,6 +109,7 @@ def test_db_outage_mid_run_with_concurrent_submits_writes_each_row_once_in_order
     stats = writer.stats()
     assert stats["written"] == {"bbo": n, "trades": n}
     assert stats["queued"] == 0 and stats["quarantined"] == 0
+    assert stats["failed_attempts"] > 0 and stats["failed_attempts"] == db.transient_failures
 
 
 def test_k_failed_flushes_then_ok():
