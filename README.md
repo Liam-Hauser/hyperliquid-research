@@ -135,13 +135,17 @@ are rejected by the database as malformed, `logs/quarantine_<same timestamp>.jso
 when the run shuts down, every row the writer could not commit is saved to `logs/unwritten_<same timestamp>.jsonl`
 (it may also contain rows that did get committed later; trades dedupe on reload, bbo rows would duplicate). A dead
 writer thread stops the run (`end_reason = 'error'`). `logs/` is git-ignored. Reload either file once the database
-is reachable (inserts with `ON CONFLICT DO NOTHING`, returns the number of rows inserted):
+is reachable (inserts with `ON CONFLICT DO NOTHING`, returns the number of rows inserted; rows the database
+still rejects, e.g. a foreign-key violation, are skipped and logged at ERROR with their count):
 
 ```python
+import os
+from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from research.marketdata.writer import reload_jsonl
-session_factory = sessionmaker(bind=create_engine(MARKET_DATA_DATABASE_URL))
+load_dotenv()
+session_factory = sessionmaker(bind=create_engine(os.environ["MARKET_DATA_DATABASE_URL"]))
 reload_jsonl("logs/unwritten_20261111T120000.jsonl", session_factory)
 ```
 

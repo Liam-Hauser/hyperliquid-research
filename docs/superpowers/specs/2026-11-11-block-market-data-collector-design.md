@@ -201,12 +201,10 @@ where noted.
 ## 10. Calls made after the builder check (author's calls, not user-decided)
 
 1. **Snapshot trades on (re)subscribe** are stored (deduped by the PK).
-   `mid_at_recv` / `best_bid_at_recv` / `best_ask_at_recv` are set only when
-   the trade's `server_time` is at or after the current connection's
-   subscribe time for that coin; otherwise they are null.
-   Ruling (final review): no clock comparison — the first `trades` message
-   received per (connection, coin) is the subscribe snapshot and its trades get
-   null `*_at_recv`; every later trade gets the latest BBO of that connection.
+   No clock comparison is used: the first `trades` message received per
+   (connection, coin) is the subscribe snapshot, and its trades get null
+   `mid_at_recv` / `best_bid_at_recv` / `best_ask_at_recv`; every later trade
+   gets the latest BBO received on that same connection.
 2. **BBO pushed on (re)subscribe** is stored as a row (it is the true book
    state and is what carry-forward needs after a gap). Consumers counting
    "BBO changes" exclude the first row per (connection, coin); the read
