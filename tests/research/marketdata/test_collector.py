@@ -46,9 +46,10 @@ class FakeWs:
     """Runs the scripted steps synchronously on the ws thread, then behaves like
     the real client: waits on stop and reports a 'shutdown' disconnect, or raises."""
 
-    def __init__(self, script, raise_after=None, **kwargs):
+    def __init__(self, script, raise_after=None, raise_after_stop=None, **kwargs):
         self.script = script
         self.raise_after = raise_after
+        self.raise_after_stop = raise_after_stop
         self.kwargs = kwargs
         self.on_message = kwargs["on_message"]
         self.on_connect = kwargs["on_connect"]
@@ -86,6 +87,8 @@ class FakeWs:
         if self.raise_after is not None:
             raise self.raise_after
         stop.wait()
+        if self.raise_after_stop is not None:
+            raise self.raise_after_stop
         if self.connected:
             self.disconnect("shutdown", "us")
 
@@ -168,8 +171,18 @@ class FakeSession:
         self.committed = True
 
 
-def make_collector(script, *, coins=("BTC",), raise_after=None, writer=None, asset_sync=None, **kwargs):
-    tracker = FakeTracker()
+def make_collector(
+    script,
+    *,
+    coins=("BTC",),
+    raise_after=None,
+    raise_after_stop=None,
+    tracker=None,
+    writer=None,
+    asset_sync=None,
+    **kwargs,
+):
+    tracker = tracker or FakeTracker()
     writer = writer or FakeWriter()
     sessions = []
     built = []
@@ -180,7 +193,7 @@ def make_collector(script, *, coins=("BTC",), raise_after=None, writer=None, ass
         return s
 
     def ws_factory(**kw):
-        ws = FakeWs(script, raise_after=raise_after, **kw)
+        ws = FakeWs(script, raise_after=raise_after, raise_after_stop=raise_after_stop, **kw)
         built.append(ws)
         return ws
 
@@ -484,19 +497,22 @@ def test_stop_ends_run_early():
     assert tracker.named("end_run")[0][3] == "shutdown"
 
 
-def test_failed_connection_close_at_shutdown_still_stops_writer():
+def test_failed_connection_close_at_shutdown_still_stops_writer(caplog):
     class FailingCloseTracker(FakeTracker):
         def close_connection(self, *args):
             raise ConnectionError("db down")
 
     script = [lambda ws: ws.connect(1_000)]
-    collector, _, writer, _, _ = make_collector(script, raise_after=KeyboardInterrupt(), duration_s=30)
-    tracker = collector._tracker = FailingCloseTracker()
-    with pytest.raises(ConnectionError):
+    collector, tracker, writer, _, _ = make_collector(
+        script, raise_after=KeyboardInterrupt(), duration_s=30, tracker=FailingCloseTracker()
+    )
+    with caplog.at_level(logging.ERROR, logger="research.marketdata.collector"):
         collector.run()
 
     assert writer.stop_calls == 1
+    assert len(tracker.named("end_activities")) == 1
     assert tracker.named("end_run")[0][3] == "error"
+    assert any("could not close connection rows [101]" in r.getMessage() for r in caplog.records)
 
 
 def test_ctrl_c_during_startup_is_a_clean_shutdown():
@@ -504,9 +520,135 @@ def test_ctrl_c_during_startup_is_a_clean_shutdown():
         def start_activity(self, run_id, coin_id, at_ms):
             raise KeyboardInterrupt
 
-    collector, _, writer, built, _ = make_collector([])
-    tracker = collector._tracker = InterruptingTracker()
+    collector, tracker, writer, built, _ = make_collector([], tracker=InterruptingTracker())
     assert collector.run() == 7
 
     assert built == [] and not writer.started and writer.stop_calls == 0
     assert tracker.named("end_run")[0][3] == "shutdown"
+
+
+def test_open_connection_retried_until_success():
+    class FlakyOpenTracker(FakeTracker):
+        failures = 2
+
+        def open_connection(self, run_id, init_ms):
+            if self.failures:
+                self.failures -= 1
+                raise ConnectionError("db down")
+            return super().open_connection(run_id, init_ms)
+
+    waits = []
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(bbo_msg("BTC", 1_100), 1_110),
+        lambda ws: ws.message(trade_msg("BTC", 1_200), 1_210),
+    ]
+    collector, tracker, writer, _, _ = make_collector(
+        script, tracker=FlakyOpenTracker(), db_retry_wait=waits.append
+    )
+    collector.run()
+
+    assert waits == [1, 2]
+    (conn_id,) = [c[3] for c in tracker.named("open_connection")]
+    assert len(writer.rows) == 2
+    assert all(row["connection_id"] == conn_id for _, row in writer.rows)
+    assert len(tracker.named("add_subscription")) == 2
+
+
+def test_stop_during_open_retries_shuts_down_cleanly():
+    class DeadOpenTracker(FakeTracker):
+        def open_connection(self, run_id, init_ms):
+            raise ConnectionError("db down")
+
+    holder = {}
+
+    def wait(seconds):
+        holder["collector"].stop()
+
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(bbo_msg("BTC", 1_100), 1_110),
+    ]
+    collector, tracker, writer, _, _ = make_collector(
+        script, tracker=DeadOpenTracker(), db_retry_wait=wait, duration_s=30
+    )
+    holder["collector"] = collector
+    assert collector.run() == 7
+
+    assert writer.rows == []  # never stored with connection_id None
+    assert collector._dropped_unattributed == 1
+    assert tracker.named("add_subscription") == [] and tracker.named("close_connection") == []
+    assert writer.stop_calls == 1
+    assert tracker.named("end_run")[0][3] == "shutdown"
+
+
+def test_failed_close_retried_on_next_connect():
+    class CloseFailsOnceTracker(FakeTracker):
+        failed = False
+
+        def close_connection(self, connection_id, info, ended_ms, num_packets, num_trades):
+            if not self.failed:
+                self.failed = True
+                raise ConnectionError("db down")
+            super().close_connection(connection_id, info, ended_ms, num_packets, num_trades)
+
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(bbo_msg("BTC", 1_100), 1_234),
+        lambda ws: ws.disconnect("timeout", "network"),
+        lambda ws: ws.connect(2_000),
+    ]
+    collector, tracker, _, _, _ = make_collector(script, tracker=CloseFailsOnceTracker())
+    collector.run()
+
+    first, second = [c[3] for c in tracker.named("open_connection")]
+    closes = tracker.named("close_connection")
+    assert closes[0] == ("close_connection", first, "timeout", 1_234, 1, 0)
+    assert closes[1][1] == second and closes[1][2] == "shutdown"
+    order = [c[:2] if c[0] == "close_connection" else (c[0], c[-1]) for c in tracker.calls]
+    assert order.index(("close_connection", first)) < order.index(("open_connection", second))
+
+
+def test_keyboard_interrupt_in_writer_stop_still_closes_run():
+    script = [lambda ws: ws.connect(1_000)]
+    writer = FakeWriter(stop_exc=KeyboardInterrupt())
+    collector, tracker, writer, _, _ = make_collector(script, writer=writer)
+    with pytest.raises(KeyboardInterrupt):
+        collector.run()
+
+    assert writer.stop_calls == 1
+    assert len(tracker.named("end_activities")) == 1
+    assert tracker.named("end_run") == [("end_run", 7, 5_000, "error")]
+
+
+def test_ctrl_c_on_main_thread_wait_is_a_clean_shutdown():
+    main = threading.current_thread()
+
+    class InterruptingEvent(threading.Event):
+        def wait(self, timeout=None):
+            if threading.current_thread() is main and timeout is not None:
+                raise KeyboardInterrupt
+            return super().wait(timeout)
+
+    script = [lambda ws: ws.connect(1_000)]
+    collector, tracker, writer, built, _ = make_collector(script, duration_s=30)
+    collector._stop = InterruptingEvent()
+    assert collector.run() == 7
+
+    assert built[0].stop_event.is_set()
+    assert writer.stop_calls == 1
+    assert len(tracker.named("close_connection")) == 1
+    assert tracker.named("end_run")[0][3] == "shutdown"
+
+
+def test_ws_error_during_shutdown_ends_run_with_error():
+    script = [lambda ws: ws.connect(1_000)]
+    collector, tracker, writer, _, _ = make_collector(
+        script, raise_after_stop=RuntimeError("late boom"), duration_s=0.05
+    )
+    with pytest.raises(RuntimeError, match="late boom"):
+        collector.run()
+
+    assert writer.stop_calls == 1
+    assert len(tracker.named("close_connection")) == 1  # closed by the collector fallback
+    assert tracker.named("end_run")[0][3] == "error"

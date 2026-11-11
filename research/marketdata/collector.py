@@ -36,9 +36,14 @@ logger = logging.getLogger(__name__)
 
 WS_JOIN_TIMEOUT_S = 30.0
 WRITER_STOP_TIMEOUT_S = 60.0
+# Bookkeeping-write retry delays; the last one repeats until success or stop.
+DB_RETRY_DELAYS_S = (1, 2, 5, 10, 30)
+UNATTRIBUTED_LOG_INTERVAL_S = 60.0
 
 _BBO_TABLE = Bbo.__table__
 _TRADE_TABLE = Trade.__table__
+
+_PendingClose = tuple[int, DisconnectInfo, int, int, int]
 
 
 def _epoch_ms() -> int:
@@ -53,6 +58,15 @@ class MarketDataCollector:
     whose ``server_time`` is at or after the trades subscription time (the
     replayed snapshot trades get None). ``mid_at_recv = (bid_px + ask_px) // 2``,
     i.e. floored at the 10**8 fixed-point scale, and only when both sides exist.
+
+    No unattributed rows: ``open_connection`` / ``add_subscription`` are retried
+    (``DB_RETRY_DELAYS_S``, waiting with ``db_retry_wait``, default ``stop.wait``)
+    until they succeed or stop is set. The ws client only subscribes after
+    ``on_connect`` returns, so a DB outage at connect time shows up as a data
+    gap. A record arriving with no recorded connection is dropped and counted
+    (``dropped_unattributed`` in the status line), never stored with a NULL
+    connection_id. A failed ``close_connection`` is queued with its original
+    ended_ms and retried on the next connect and once more at shutdown.
     """
 
     def __init__(
@@ -71,6 +85,7 @@ class MarketDataCollector:
         status_every_s: float = 60,
         clock_ms: Callable[[], int] = _epoch_ms,
         quarantine_path: Any = None,
+        db_retry_wait: Callable[[float], Any] | None = None,
     ) -> None:
         unknown = [c for c in channels if c not in DATA_CHANNELS]
         if unknown:
@@ -98,6 +113,7 @@ class MarketDataCollector:
         self._stale_warn_ms = stale_warn_s * 1000
         self._status_every_s = status_every_s
         self._clock_ms = clock_ms
+        self._db_retry_wait = db_retry_wait
 
         self._stop = threading.Event()
         self._started = False
@@ -108,13 +124,16 @@ class MarketDataCollector:
         self._coin_ids: dict[str, int] = {}
         # Per-connection state; touched only on the ws thread except where noted.
         self._conn_lock = threading.Lock()
-        self._connection_id: int | None = None  # read by the status log
+        self._connection_id: int | None = None  # read by the status log / shutdown
         self._num_packets = 0
         self._num_trades = 0
         self._sub_time: dict[tuple[str, str], int] = {}
         self._latest_bbo: dict[str, BboRecord] = {}
         self._last_msg_ms: dict[tuple[str, str], int] = {}  # read by the status tick
         self._unknown_coins_logged: set[str] = set()
+        self._pending_closes: list[_PendingClose] = []  # guarded by _conn_lock
+        self._dropped_unattributed = 0  # read by the status log
+        self._last_unattributed_log = float("-inf")
 
     # -- public ------------------------------------------------------------
 
@@ -135,14 +154,14 @@ class MarketDataCollector:
             session.commit()
 
         notes = f"coins={','.join(self._coins)} channels={','.join(self._channels)}"
-        run_id = self._tracker.start_run(now, notes, git_hash())
-        self._run_id = run_id
-        logger.info("run %d started: %s", run_id, notes)
-
+        run_id: int | None = None
         failed = False
         writer_started = False
         ws_thread: threading.Thread | None = None
         try:
+            run_id = self._tracker.start_run(now, notes, git_hash())
+            self._run_id = run_id
+            logger.info("run %d started: %s", run_id, notes)
             for coin in self._coins:
                 self._tracker.start_activity(run_id, self._coin_ids[coin], now)
             self._writer.start()
@@ -167,12 +186,15 @@ class MarketDataCollector:
             if self._ws_exc is not None and not isinstance(self._ws_exc, KeyboardInterrupt):
                 raise self._ws_exc
         except KeyboardInterrupt:
+            if run_id is None:
+                raise  # no run row yet: nothing to close
             logger.info("interrupted during startup; shutting down")
         except BaseException:
             failed = True
             raise
         finally:
-            self._shutdown(run_id, failed, writer_started, ws_thread)
+            if run_id is not None:
+                self._shutdown(run_id, failed, writer_started, ws_thread)
         return run_id
 
     # -- main thread ---------------------------------------------------------
@@ -222,10 +244,12 @@ class MarketDataCollector:
             for table in (_BBO_TABLE.name, _TRADE_TABLE.name)
         )
         logger.info(
-            "status: %s queued=%d quarantined=%d reconnects=%d connection_id=%s",
+            "status: %s queued=%d quarantined=%d dropped_unattributed=%d "
+            "reconnects=%d connection_id=%s",
             rates,
             stats["queued"],
             stats["quarantined"],
+            self._dropped_unattributed,
             self._ws.reconnect_count,
             self._connection_id,
         )
@@ -243,72 +267,122 @@ class MarketDataCollector:
         writer_started: bool,
         ws_thread: threading.Thread | None,
     ) -> None:
-        """Close innermost to outermost; every step runs exactly once, even if an earlier one fails.
+        """Close innermost to outermost; every step runs exactly once.
 
-        ``failed``: an exception is already propagating out of ``run()``; it is
-        not masked by a later shutdown failure (which is only logged).
+        Each step catches BaseException (a second Ctrl+C included): the first
+        failure is remembered, the run ends 'error', the remaining steps still
+        run, and the failure is re-raised at the end -- unless ``failed`` (an
+        exception is already propagating out of ``run()``, which is not masked).
         """
         self._stop.set()
         reason = "error" if failed else "shutdown"
         first_exc: BaseException | None = None
 
-        if ws_thread is not None:
-            ws_thread.join(WS_JOIN_TIMEOUT_S)
-            if ws_thread.is_alive():
-                logger.error("websocket thread did not exit within %g s", WS_JOIN_TIMEOUT_S)
-        # Normally the ws thread's own shutdown path closed the connection; if it
-        # crashed or hung, close it here so no connection row is left open.
-        if self._connection_id is not None:
+        def step(name: str, fn: Callable[[], Any]) -> None:
+            nonlocal reason, first_exc
             try:
-                self._close_connection(
-                    DisconnectInfo("shutdown", "us", "closed by collector shutdown", None)
-                )
-            except Exception as exc:
-                logger.exception("closing the connection row failed")
-                reason = "error"
-                first_exc = exc
-
-        if writer_started:
-            try:
-                self._writer.stop(WRITER_STOP_TIMEOUT_S)
-            except Exception as exc:
-                logger.exception("writer did not shut down cleanly")
+                fn()
+            except BaseException as exc:  # noqa: BLE001 - finish shutdown, re-raise below
+                logger.exception("shutdown step '%s' failed", name)
                 reason = "error"
                 first_exc = first_exc or exc
 
-        end_ms = self._clock_ms()
-        try:
-            self._tracker.end_activities(run_id, end_ms)
-        except Exception as exc:
-            logger.exception("end_activities failed")
+        if ws_thread is not None:
+            step("join websocket thread", lambda: self._join_ws(ws_thread))
+        # The ws thread may have failed after run() stopped waiting on it.
+        ws_exc = self._ws_exc
+        if not failed and ws_exc is not None and not isinstance(ws_exc, KeyboardInterrupt):
             reason = "error"
-            first_exc = first_exc or exc
-        try:
-            self._tracker.end_run(run_id, end_ms, reason)
-        except Exception as exc:
-            logger.exception("end_run failed")
-            first_exc = first_exc or exc
+            first_exc = first_exc or ws_exc
+
+        def close_connections() -> None:
+            nonlocal reason
+            if not self._close_remaining_connections():
+                reason = "error"  # logged, not raised: the collected data is intact
+
+        step("close connections", close_connections)
+        if writer_started:
+            step("stop writer", lambda: self._writer.stop(WRITER_STOP_TIMEOUT_S))
+        end_ms = self._clock_ms()
+        step("end activities", lambda: self._tracker.end_activities(run_id, end_ms))
+        step("end run", lambda: self._tracker.end_run(run_id, end_ms, reason))
         logger.info("run %d ended: %s", run_id, reason)
 
         if first_exc is not None and not failed:
             raise first_exc
 
+    @staticmethod
+    def _join_ws(ws_thread: threading.Thread) -> None:
+        ws_thread.join(WS_JOIN_TIMEOUT_S)
+        if ws_thread.is_alive():
+            logger.error("websocket thread did not exit within %g s", WS_JOIN_TIMEOUT_S)
+
+    def _close_remaining_connections(self) -> bool:
+        """Last retry of failed closes, then close a connection the ws thread left open.
+
+        Returns False (after logging ERROR naming the ids) if any row stays open.
+        """
+        self._retry_pending_closes()
+        # Normally the ws thread's own shutdown path closed the connection; if it
+        # crashed or hung, close it here so no connection row is left open.
+        if self._connection_id is not None:
+            self._close_connection(
+                DisconnectInfo("shutdown", "us", "closed by collector shutdown", None)
+            )
+        with self._conn_lock:
+            unclosed = [pending[0] for pending in self._pending_closes]
+        if unclosed:
+            logger.error("could not close connection rows %s", unclosed)
+            return False
+        return True
+
     # -- ws thread callbacks ---------------------------------------------------
 
+    def _retry_db(self, name: str, fn: Callable[[], Any]) -> Any:
+        """Call fn until it succeeds; None if stop is set first."""
+        wait = self._db_retry_wait or self._stop.wait
+        attempt = 0
+        while True:
+            try:
+                return fn()
+            except Exception:
+                delay = DB_RETRY_DELAYS_S[min(attempt, len(DB_RETRY_DELAYS_S) - 1)]
+                attempt += 1
+                logger.exception("%s failed (attempt %d); retrying in %ss", name, attempt, delay)
+            if self._stop.is_set():
+                return None
+            wait(delay)
+            if self._stop.is_set():
+                return None
+
     def _on_connect(self, ms: int) -> None:
-        connection_id = self._tracker.open_connection(self._run_id, ms)
+        # Reset per-connection state whether or not the open below succeeds.
         with self._conn_lock:
-            self._connection_id = connection_id
+            self._connection_id = None
             self._num_packets = 0
             self._num_trades = 0
             self._sub_time.clear()
             self._latest_bbo.clear()
+        self._retry_pending_closes()
+        connection_id = self._retry_db(
+            "open_connection", lambda: self._tracker.open_connection(self._run_id, ms)
+        )
+        if connection_id is None:
+            logger.warning("stopped before the connection row could be recorded")
+            return
+        with self._conn_lock:
+            self._connection_id = connection_id
 
     def _on_subscribed(self, channel: str, coin: str, ms: int) -> None:
         self._sub_time[(channel, coin)] = ms
-        if self._connection_id is None:
+        connection_id = self._connection_id
+        if connection_id is None:
             return
-        self._tracker.add_subscription(self._connection_id, self._coin_ids[coin], channel, ms)
+        coin_id = self._coin_ids[coin]
+        self._retry_db(
+            "add_subscription",
+            lambda: self._tracker.add_subscription(connection_id, coin_id, channel, ms),
+        )
 
     def _on_message(self, msg: dict, recv_ms: int) -> None:
         self._num_packets += 1
@@ -324,6 +398,9 @@ class MarketDataCollector:
                     self._unknown_coins_logged.add(record.coin)
                     logger.warning("dropping messages for unrequested coin %s", record.coin)
                 continue
+            if self._connection_id is None:
+                self._drop_unattributed()
+                continue
             if isinstance(record, BboRecord):
                 self._last_msg_ms[("bbo", record.coin)] = recv_ms
                 self._latest_bbo[record.coin] = record
@@ -333,20 +410,59 @@ class MarketDataCollector:
                 self._num_trades += 1
                 self._writer.submit(_TRADE_TABLE, self._trade_row(record, coin_id, recv_ms))
 
+    def _drop_unattributed(self) -> None:
+        self._dropped_unattributed += 1
+        now = time.monotonic()
+        if now - self._last_unattributed_log >= UNATTRIBUTED_LOG_INTERVAL_S:
+            self._last_unattributed_log = now
+            logger.error(
+                "dropping records with no recorded connection (%d so far)",
+                self._dropped_unattributed,
+            )
+
     def _on_disconnect(self, info: DisconnectInfo) -> None:
         self._close_connection(info)
 
     def _close_connection(self, info: DisconnectInfo) -> None:
-        """Close the current connection row once (ws thread, or main thread at shutdown)."""
+        """Close the current connection row (ws thread, or main thread at shutdown).
+
+        ``_connection_id`` is released only once the close succeeded or was
+        queued in ``_pending_closes`` (original ended_ms and counters kept), so
+        the id is never lost and the row is never closed twice.
+        """
         with self._conn_lock:
             connection_id = self._connection_id
             if connection_id is None:
                 return
-            self._connection_id = None
             self._latest_bbo.clear()
             num_packets, num_trades = self._num_packets, self._num_trades
         ended_ms = info.last_packet_ms or self._clock_ms()
-        self._tracker.close_connection(connection_id, info, ended_ms, num_packets, num_trades)
+        try:
+            self._tracker.close_connection(connection_id, info, ended_ms, num_packets, num_trades)
+        except Exception:
+            logger.exception("close_connection(%d) failed; will retry", connection_id)
+            with self._conn_lock:
+                self._pending_closes.append(
+                    (connection_id, info, ended_ms, num_packets, num_trades)
+                )
+        with self._conn_lock:
+            if self._connection_id == connection_id:
+                self._connection_id = None
+
+    def _retry_pending_closes(self) -> None:
+        """One attempt at each previously failed close; failures stay queued."""
+        with self._conn_lock:
+            pending, self._pending_closes = self._pending_closes, []
+        still: list[_PendingClose] = []
+        for item in pending:
+            try:
+                self._tracker.close_connection(*item)
+            except Exception:
+                logger.exception("retry of close_connection(%d) failed", item[0])
+                still.append(item)
+        if still:
+            with self._conn_lock:
+                self._pending_closes[:0] = still
 
     # -- rows ------------------------------------------------------------------
 
