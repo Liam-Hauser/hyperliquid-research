@@ -34,6 +34,10 @@ class FakeSocket:
         self.script = list(script)
         self.sent: list[dict] = []
         self.closed = False
+        self.timeouts: list[float] = []
+
+    def settimeout(self, timeout: float) -> None:
+        self.timeouts.append(timeout)
 
     def recv(self):
         if not self.script:
@@ -121,7 +125,8 @@ def test_subscribes_after_connect_and_resubscribes_after_drop():
     client.run(stop)
 
     expected_subs = [sub_msg("bbo", "BTC"), sub_msg("trades", "BTC")]
-    assert factory.calls == [(WS_URL, 0.5), (WS_URL, 0.5)]
+    assert factory.calls == [(WS_URL, 10.0), (WS_URL, 10.0)]  # default connect timeout
+    assert sock1.timeouts == [0.5] and sock2.timeouts == [0.5]  # then recv poll
     assert sock1.sent == expected_subs
     assert sock2.sent == expected_subs
     assert [(ch, coin) for ch, coin, _ in rec.subscribed] == [
@@ -402,3 +407,17 @@ def test_undecodable_packet_is_logged_not_fatal(bad, caplog):
         client.run(stop)
     assert [m for m, _ in rec.messages] == [json.loads(BBO_RAW)]
     assert [d.reason for d in rec.disconnects] == ["shutdown"]
+
+
+def test_connect_timeout_separate_from_recv_poll():
+    stop = threading.Event()
+    rec = Recorder()
+    sock = FakeSocket([stop_then_timeout(stop)])
+    factory = FakeFactory([sock])
+    client = make_client(factory, FakeClock(), rec, recv_poll_s=0.25, connect_timeout_s=3.0)
+    client.subscribe("bbo", "BTC")
+
+    client.run(stop)
+
+    assert factory.calls == [(WS_URL, 3.0)]
+    assert sock.timeouts == [0.25]

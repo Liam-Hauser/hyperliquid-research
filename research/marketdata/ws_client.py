@@ -73,6 +73,7 @@ class HyperliquidWsClient:
         ping_interval_s: float = 20.0,
         pong_timeout_s: float = 30.0,
         recv_poll_s: float = 1.0,
+        connect_timeout_s: float = 10.0,
         backoff_initial_s: float = 1.0,
         backoff_max_s: float = 60.0,
         socket_factory: Callable[..., Any] = websocket.create_connection,
@@ -87,6 +88,7 @@ class HyperliquidWsClient:
         self._ping_interval_ms = ping_interval_s * 1000
         self._pong_timeout_ms = pong_timeout_s * 1000
         self._recv_poll_s = recv_poll_s
+        self._connect_timeout_s = connect_timeout_s
         self._backoff_initial_s = backoff_initial_s
         self._backoff_max_s = backoff_max_s
         self._socket_factory = socket_factory
@@ -134,10 +136,17 @@ class HyperliquidWsClient:
 
     def _serve_one_connection(self, stop: threading.Event) -> tuple[DisconnectInfo, int] | None:
         """Run one connection to completion; None if it could not be opened."""
+        # The handshake gets its own (longer) timeout; recv then polls every recv_poll_s.
         try:
-            sock = self._socket_factory(self._url, timeout=self._recv_poll_s)
+            sock = self._socket_factory(self._url, timeout=self._connect_timeout_s)
         except Exception as exc:  # noqa: BLE001 - any connect failure is retried
             logger.warning("websocket connect to %s failed: %r", self._url, exc)
+            return None
+        try:
+            sock.settimeout(self._recv_poll_s)
+        except Exception as exc:  # noqa: BLE001 - treat like a failed connect
+            logger.warning("websocket settimeout failed: %r", exc)
+            self._close(sock)
             return None
 
         connected_ms = self._clock_ms()
