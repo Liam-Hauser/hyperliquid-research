@@ -121,15 +121,27 @@ def test_out_of_order_server_time_stored_as_received():
     assert [r["server_time"] for r in writer.of(Trade.__table__)] == times
 
 
-@pytest.mark.xfail(strict=True, reason="open question: trades for a coin on a channel that was not "
-                   "requested (--channels bbo) are stored although coverage() shows no trades "
-                   "subscription; should they be dropped?")
-def test_message_on_unrequested_channel_is_dropped():
-    """A trades message arriving on a bbo-only run is dropped, not stored outside coverage."""
-    script = [lambda ws: ws.connect(1_000), lambda ws: ws.message(trade_msg("BTC", 1_100), 1_100)]
-    collector, _tracker, writer = make_collector(scripted(script), channels=("bbo",), duration_s=0.05)
-    collector.run()
-    assert writer.of(Trade.__table__) == []
+@pytest.mark.parametrize("requested, other_table", [(("bbo",), Trade.__table__), (("trades",), Bbo.__table__)])
+def test_message_on_unrequested_channel_is_dropped(caplog, requested, other_table):
+    """Messages on a channel that was not requested are dropped (stored data always matches
+    coverage()), logged once per (channel, coin), and do not count as trades or feed staleness."""
+    script = [lambda ws: ws.connect(1_000)]
+    for i in range(3):
+        script += [lambda ws, i=i: ws.message(trade_msg("BTC", 1_100 + i, tid=i), 1_100 + i),
+                   lambda ws, i=i: ws.message(trade_msg("ETH", 1_100 + i, tid=i), 1_100 + i),
+                   lambda ws, i=i: ws.message(bbo_msg("BTC", 1_200 + i), 1_200 + i),
+                   lambda ws, i=i: ws.message(bbo_msg("ETH", 1_200 + i), 1_200 + i)]
+    collector, tracker, writer = make_collector(scripted(script), coins=("BTC", "ETH"), channels=requested,
+                                                duration_s=0.05)
+    with caplog.at_level(logging.WARNING, logger="research.marketdata.collector"):
+        collector.run()
+    assert writer.of(other_table) == []
+    assert len(writer.rows) == 6
+    dropped = [r.getMessage() for r in caplog.records if "unrequested channel" in r.getMessage()]
+    assert len(dropped) == 2 and any("BTC" in m for m in dropped) and any("ETH" in m for m in dropped)
+    assert set(collector._last_msg_ms) == {(requested[0], "BTC"), (requested[0], "ETH")}
+    expected_trades = 6 if requested == ("trades",) else 0
+    assert tracker.named("close_connection")[0][5] == expected_trades
 
 
 def test_unknown_coin_logged_once_across_reconnects(caplog):

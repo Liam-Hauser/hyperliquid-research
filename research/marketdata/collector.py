@@ -88,7 +88,8 @@ class MarketDataCollector:
     Closing takes ownership of the connection id atomically (it is cleared
     before the DB call), so a hung ws-thread close and the shutdown fallback
     can never both close the same row. Duplicate ``coins`` are dropped,
-    order preserved.
+    order preserved. Records on a channel that was not requested are dropped
+    (logged once per (channel, coin)), so stored data always matches coverage().
     """
 
     def __init__(
@@ -156,6 +157,7 @@ class MarketDataCollector:
         self._latest_bbo: dict[str, BboRecord] = {}
         self._last_msg_ms: dict[tuple[str, str], int] = {}  # read by the status tick
         self._unknown_coins_logged: set[str] = set()
+        self._unrequested_logged: set[tuple[str, str]] = set()  # (channel, coin)
         self._pending_closes: list[_PendingClose] = []  # guarded by _conn_lock
         self._dropped_unattributed = 0  # read by the status log
         self._last_unattributed_log = float("-inf")
@@ -441,6 +443,15 @@ class MarketDataCollector:
                 if record.coin not in self._unknown_coins_logged:
                     self._unknown_coins_logged.add(record.coin)
                     logger.warning("dropping messages for unrequested coin %s", record.coin)
+                continue
+            channel = "bbo" if isinstance(record, BboRecord) else "trades"
+            if channel not in self._channels:
+                # Never store data outside coverage(): no subscription row backs it.
+                if (channel, record.coin) not in self._unrequested_logged:
+                    self._unrequested_logged.add((channel, record.coin))
+                    logger.warning(
+                        "dropping %s messages for %s: unrequested channel", channel, record.coin
+                    )
                 continue
             if connection_id is None:
                 self._drop_unattributed()
