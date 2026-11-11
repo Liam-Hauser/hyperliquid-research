@@ -128,6 +128,23 @@ def test_non_integer_bbo_time_is_rejected(value):
         parse_message(msg)
 
 
+@pytest.mark.parametrize("value", [3.7, "3", True, False, None, float("nan"), -1])
+def test_non_integer_or_negative_bbo_n_is_rejected(value):
+    """A bbo level's order count n that is fractional, a string, a bool, null, NaN or negative raises."""
+    msg = bbo_msg("BTC", 1)
+    msg["data"]["bbo"][1]["n"] = value
+    with pytest.raises((ValueError, TypeError)):
+        parse_message(msg)
+
+
+def test_integral_float_bbo_n_is_accepted():
+    """n = 3.0 is exact and accepted as int 3."""
+    msg = bbo_msg("BTC", 1)
+    msg["data"]["bbo"][0]["n"] = 3.0
+    (rec,) = parse_message(msg)
+    assert rec.bid_n == 3 and isinstance(rec.bid_n, int)
+
+
 @pytest.mark.parametrize("coin", ["xyz:BIRD", "kPEPE", "ÉTH"])
 def test_unusual_coin_names_pass_through_unchanged(coin):
     """HIP-3 style, lowercase-prefixed and unicode coin names are kept byte-for-byte."""

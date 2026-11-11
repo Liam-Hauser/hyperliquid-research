@@ -44,7 +44,7 @@ class TradeRecord:
 
 
 def _integer(value: Any, what: str) -> int:
-    """tid / time must be JSON integers: bools, strings and fractional or
+    """tid / time / n must be JSON integers: bools, strings and fractional or
     non-finite numbers are rejected (never truncated); an integral float is exact."""
     if isinstance(value, bool):
         raise TypeError(f"{what} must be an integer, got {value!r}")
@@ -69,7 +69,7 @@ def _parse_level(level: dict[str, Any] | None) -> tuple[int | None, int | None, 
     return (
         _non_negative(to_fixed(level["px"], PX_SCALE), "px"),
         _non_negative(to_fixed(level["sz"], SZ_SCALE), "sz"),
-        _non_negative(int(level["n"]), "n"),
+        _non_negative(_integer(level["n"], "n"), "n"),
     )
 
 
