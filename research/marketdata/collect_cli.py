@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import os
 import sys
 import time
@@ -31,6 +32,8 @@ DB_URL_ENV = "MARKET_DATA_DATABASE_URL"
 DENIED_DATABASES = frozenset({
     "mm_test", "mm_test_pytest", "research_test", "perp_pairs", "perp_pairs_test", "hl_general_test",
 })
+# Sanity cap on --hours: one week.
+MAX_HOURS = 168.0
 LOG_FORMAT = "%(asctime)sZ %(levelname)s %(name)s [%(threadName)s] %(message)s"
 
 logger = logging.getLogger(__name__)
@@ -54,13 +57,16 @@ def _channel_list(value: str) -> list[str]:
     return channels
 
 
-def _positive_float(value: str) -> float:
+def _hours(value: str) -> float:
     try:
         number = float(value)
     except ValueError:
         raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
-    if not number > 0:
-        raise argparse.ArgumentTypeError(f"must be > 0, got {value}")
+    if not math.isfinite(number) or not number > 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number > 0, got {value}")
+    if number > MAX_HOURS:
+        raise argparse.ArgumentTypeError(
+            f"must be at most {MAX_HOURS:g} (one week), got {value}; start a new run instead")
     return number
 
 
@@ -69,7 +75,8 @@ def add_collect_parser(subparsers) -> None:
         "collect", help="collect block-level BBO + trades into MARKET_DATA_DATABASE_URL (hl_general)")
     p.add_argument("--coins", required=True, type=_coin_list,
                    help="comma-separated native perp names, exact and case-sensitive (e.g. BTC,ETH,kPEPE)")
-    p.add_argument("--hours", required=True, type=_positive_float, help="how long to collect (hours, > 0)")
+    p.add_argument("--hours", required=True, type=_hours,
+                   help=f"how long to collect (hours, > 0, at most {MAX_HOURS:g})")
     p.add_argument("--channels", default=list(DATA_CHANNELS), type=_channel_list,
                    help=f"comma-separated subset of {','.join(DATA_CHANNELS)} (default: all)")
 

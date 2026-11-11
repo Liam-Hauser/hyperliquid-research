@@ -104,7 +104,7 @@ Set two variables in `.env` (see `.env.example`):
   rows from the market-data tables after each test; they refuse to run if it equals the main URL).
 
 **Collecting.** Coin names are exact and case-sensitive (`kPEPE`, not `KPEPE`); an unknown or delisted coin
-fails before any websocket or run row is created.
+fails before any websocket or run row is created. `--hours` must be finite, > 0 and at most 168 (one week).
 
 ```
 python -m research.cli collect --coins BTC,ETH,SOL --hours 24
