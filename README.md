@@ -112,6 +112,14 @@ python -m research.cli collect --coins BTC --hours 0.5 --channels bbo
 ```
 
 Ctrl+C stops cleanly (buffered rows are flushed and every open row is closed). The run id is printed at the end.
+On Windows Ctrl+C can take up to ~60 s to take effect: press it **once** and wait -- a second press aborts whichever
+shutdown step is running (the remaining steps still run, but the run ends `error`).
+
+`local_recv_time` is the host's wall clock, so sync it before a run (from an Administrator prompt):
+
+```
+w32tm /resync
+```
 
 For a multi-hour run, stop Windows from sleeping, and restore your setting afterwards (the value is minutes,
 `0` = never; note your current value in Power Options first):
@@ -123,7 +131,21 @@ powercfg /change standby-timeout-ac 30
 ```
 
 **Logs.** Each run writes `logs/collect_<UTC yyyymmddTHHMMSS>.log` (also echoed to the console) and, if any rows
-are rejected by the database as malformed, `logs/quarantine_<same timestamp>.jsonl`. `logs/` is git-ignored.
+are rejected by the database as malformed, `logs/quarantine_<same timestamp>.jsonl`. If the database is still down
+when the run shuts down, every row the writer could not commit is saved to `logs/unwritten_<same timestamp>.jsonl`
+(it may also contain rows that did get committed later; trades dedupe on reload, bbo rows would duplicate). A dead
+writer thread stops the run (`end_reason = 'error'`). `logs/` is git-ignored. Reload either file once the database
+is reachable (inserts with `ON CONFLICT DO NOTHING`, returns the number of rows inserted):
+
+```python
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from research.marketdata.writer import reload_jsonl
+session_factory = sessionmaker(bind=create_engine(MARKET_DATA_DATABASE_URL))
+reload_jsonl("logs/unwritten_20261111T120000.jsonl", session_factory)
+```
+
+A quarantined row was rejected for a reason (e.g. a foreign-key violation), so fix the cause before reloading it.
 
 **Reading data back.**
 
@@ -135,10 +157,21 @@ cov = coverage(session, run_id)          # one row per subscription: connection,
 ```
 
 BBO rows are **change-only**: a row is stored only when the best bid/offer changes, so a quiet market has gaps
-between rows -- carry the last row forward (e.g. `bbo.set_index("server_time").reindex(grid, method="ffill")`) to
-get the book at a given time. Each new websocket connection also begins with a subscribe snapshot that is not a
+between rows -- carry the last row forward to get the book at a given time; several rows can share a `server_time`
+(same block, or a reconnect snapshot), so keep the last one first:
+`bbo.drop_duplicates("server_time", keep="last").set_index("server_time").reindex(grid, method="ffill")`.
+Each new websocket connection also begins with a subscribe snapshot that is not a
 change; pass `exclude_subscribe_snapshots=True` to `bbo_frame` when counting changes. Use `coverage` to see which
 time ranges were actually being recorded (reconnects leave gaps).
+
+Caveats for estimators:
+
+- `trades.mid_at_recv` / `best_bid_at_recv` / `best_ask_at_recv` are the **latest BBO received when the trade
+  arrived**, which may already be post-trade. For a pre-trade mid use the `bbo` table: the last row with
+  `server_time < trade.server_time`. Trades from a connection's subscribe snapshot have these columns NULL.
+- After a reconnect the exchange replays ~30 recent trades, some with `server_time` inside the gap; they are stored.
+  Drop gap windows (outside `coverage()`) from your sample rather than treating them as thin trading.
+- `connections.num_trades` counts trade records received on that connection, replayed duplicates included.
 
 ## Personal trade history (fills, orders, funding, ledger)
 
