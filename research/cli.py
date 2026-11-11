@@ -16,6 +16,7 @@ from research.engine.ledger import PortfolioLedger
 from research.engine.simulation import SimulationEngine
 from research.ideas.base import Idea
 from research.ideas.simple_quoter import SimpleQuoterIdea
+from research.marketdata.collect_cli import add_collect_parser, run_collect
 from research.reporting.report import write_report
 from research.timeutil import parse_date_ms as _parse_date_ms
 
@@ -70,6 +71,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     _add_quoter_config_flags(sweep_parser, sweep=True)
 
     add_screen_parser(subparsers)
+    add_collect_parser(subparsers)
 
     return parser
 
@@ -116,6 +118,10 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "screen":
         # Dispatched BEFORE any session factory exists: `--source api` must never touch a database.
         run_screen(args)
+        return
+    if args.command == "collect":
+        # Also before the reference session factory: collect uses MARKET_DATA_DATABASE_URL, not REFERENCE_DATABASE_URL.
+        run_collect(args)
         return
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     # Created once and reused across every session this invocation opens --

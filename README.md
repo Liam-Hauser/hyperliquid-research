@@ -74,6 +74,72 @@ python -m research.cli sweep --idea simple_quoter --dex para --ticker BIRD --sta
 
 `run` and `sweep` write their output to `run_output/<timestamp>/`.
 
+## Block-level market data collector (BBO + trades)
+
+`python -m research.cli collect` records Hyperliquid's block-level best bid/offer and trades for
+native perps into the `hl_general` database (tables `assets`, `runs`, `run_asset_activity`,
+`connections`, `connection_subscriptions`, `bbo`, `trades`). It is read-only against Hyperliquid
+(public websocket, no key). Design: `docs/superpowers/specs/2026-11-11-block-market-data-collector-design.md`.
+
+**One-time database setup.** This repo never creates or alters these tables; they come from the
+Alembic chain in `market_making_hyperliquid/python_src/database`. Create both databases, then migrate each:
+
+```
+createdb hl_general
+createdb hl_general_test
+cd <path-to>/market_making_hyperliquid/python_src/database
+python -m alembic -x db_url=<hl_general URL> upgrade head
+python -m alembic -x db_url=<hl_general_test URL> upgrade head
+```
+
+If the password in a URL is percent-encoded, double every `%` to `%%` in the URL you hand to
+alembic's `-x db_url=` (its config parser treats `%` specially); the URLs in `.env` stay single-`%`.
+
+Set two variables in `.env` (see `.env.example`):
+
+- `MARKET_DATA_DATABASE_URL` -- the real collection database (`hl_general`). `collect` refuses to start
+  without it, and refuses a database on the deny-list (`mm_test`, `mm_test_pytest`, `research_test`,
+  `perp_pairs`, `perp_pairs_test`, `hl_general_test`).
+- `MARKET_DATA_TEST_DATABASE_URL` -- `hl_general_test`, used only by the integration tests (they delete all
+  rows from the market-data tables after each test; they refuse to run if it equals the main URL).
+
+**Collecting.** Coin names are exact and case-sensitive (`kPEPE`, not `KPEPE`); an unknown or delisted coin
+fails before any websocket or run row is created.
+
+```
+python -m research.cli collect --coins BTC,ETH,SOL --hours 24
+python -m research.cli collect --coins BTC --hours 0.5 --channels bbo
+```
+
+Ctrl+C stops cleanly (buffered rows are flushed and every open row is closed). The run id is printed at the end.
+
+For a multi-hour run, stop Windows from sleeping, and restore your setting afterwards (the value is minutes,
+`0` = never; note your current value in Power Options first):
+
+```
+powercfg /change standby-timeout-ac 0
+# ... after the run, restore your previous value, e.g.
+powercfg /change standby-timeout-ac 30
+```
+
+**Logs.** Each run writes `logs/collect_<UTC yyyymmddTHHMMSS>.log` (also echoed to the console) and, if any rows
+are rejected by the database as malformed, `logs/quarantine_<same timestamp>.jsonl`. `logs/` is git-ignored.
+
+**Reading data back.**
+
+```python
+from research.marketdata.read import bbo_frame, trades_frame, coverage
+bbo = bbo_frame(session, "BTC", start_ms, end_ms)
+trades = trades_frame(session, "BTC", start_ms, end_ms)
+cov = coverage(session, run_id)          # one row per subscription: connection, start_ms, end_ms
+```
+
+BBO rows are **change-only**: a row is stored only when the best bid/offer changes, so a quiet market has gaps
+between rows -- carry the last row forward (e.g. `bbo.set_index("server_time").reindex(grid, method="ffill")`) to
+get the book at a given time. Each new websocket connection also begins with a subscribe snapshot that is not a
+change; pass `exclude_subscribe_snapshots=True` to `bbo_frame` when counting changes. Use `coverage` to see which
+time ranges were actually being recorded (reconnects leave gaps).
+
 ## Personal trade history (fills, orders, funding, ledger)
 
 `scripts/fetch_hl_data.py` downloads your own account history from Hyperliquid's
@@ -107,8 +173,23 @@ Run the offline tests without touching any database:
 
 ## Running the test suite
 
+From a fresh cmd window, in the repo root:
+
+```
+.venv\Scripts\python -m pip install -r requirements-dev.txt
+```
+
 ```
 ./.venv/Scripts/python -m pytest tests --ignore=tests/research/data/test_backfill.py --ignore=tests/research/data/test_repository.py --ignore=tests/research/test_golden_path.py -q
 ```
 
 A bare `pytest -q` also runs the database integration tests (`test_backfill.py`, `test_repository.py`, `test_golden_path.py`) against the database named by `RESEARCH_TEST_DATABASE_URL` in `.env`; run those only deliberately, against `research_test`.
+
+The market-data integration tests (`tests/research/marketdata/`) need `MARKET_DATA_TEST_DATABASE_URL` (`hl_general_test`,
+migrated as above) and skip without it. Tests marked `live` call the public Hyperliquid API/websocket (read-only,
+no database) and are skipped unless you opt in:
+
+```
+set RUN_LIVE_TESTS=1
+.venv\Scripts\python -m pytest tests -m live -q
+```

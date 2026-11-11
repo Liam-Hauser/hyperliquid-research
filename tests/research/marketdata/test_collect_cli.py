@@ -1,0 +1,117 @@
+"""Tests for the `collect` CLI wiring (arg parsing, env/deny-list guards, logging); no database or network."""
+import logging
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from research.cli import main
+
+DB_URL = "postgresql://u:p@localhost:5432/hl_general"
+
+
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch, tmp_path):
+    """Run in a temp cwd (logs/ lands there) and leave the root logger as found."""
+    monkeypatch.chdir(tmp_path)
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    yield
+    for h in list(root.handlers):
+        if h not in handlers:
+            root.removeHandler(h)
+            h.close()
+    root.setLevel(level)
+
+
+def test_collect_parses_args(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient") as client_cls:
+        collector_cls.return_value.run.return_value = 7
+        main(["collect", "--coins", "BTC,ETH", "--hours", "0.01"])
+
+    args, kwargs = collector_cls.call_args
+    assert args[0] == ["BTC", "ETH"]
+    assert args[1] == ["bbo", "trades"]
+    assert kwargs["duration_s"] == 36.0
+    assert args[3] is client_cls.return_value
+    client_cls.assert_called_once_with(max_retries=5, min_interval_s=0.2)
+    collector_cls.return_value.run.assert_called_once_with()
+    assert "7" in capsys.readouterr().out
+
+    quarantine = Path(kwargs["quarantine_path"])
+    assert quarantine.parent == Path("logs")
+    assert quarantine.name.startswith("quarantine_") and quarantine.suffix == ".jsonl"
+    assert len(list(Path("logs").glob("collect_*.log"))) == 1
+
+
+def test_collect_keeps_coin_case_and_custom_channels(monkeypatch):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
+        collector_cls.return_value.run.return_value = 1
+        main(["collect", "--coins", "kPEPE", "--hours", "1", "--channels", "trades"])
+    args, kwargs = collector_cls.call_args
+    assert args[0] == ["kPEPE"]
+    assert args[1] == ["trades"]
+    assert kwargs["duration_s"] == 3600.0
+
+
+def test_collect_logs_to_file_with_utc_format(monkeypatch):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
+        collector_cls.return_value.run.side_effect = lambda: (logging.getLogger("x").info("hello-log") or 3)
+        main(["collect", "--coins", "BTC", "--hours", "1"])
+    (log_file,) = Path("logs").glob("collect_*.log")
+    text = log_file.read_text()
+    assert "hello-log" in text
+    assert "Z" in text.splitlines()[0] or "+0000" in text.splitlines()[0]
+
+
+def test_collect_requires_db_url(monkeypatch):
+    monkeypatch.delenv("MARKET_DATA_DATABASE_URL", raising=False)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls:
+        with pytest.raises(SystemExit) as exc:
+            main(["collect", "--coins", "BTC", "--hours", "1"])
+    assert exc.value.code not in (0, None)
+    assert "MARKET_DATA_DATABASE_URL" in str(exc.value.code)
+    collector_cls.assert_not_called()
+
+
+@pytest.mark.parametrize("db", ["mm_test", "mm_test_pytest", "research_test", "perp_pairs",
+                                "perp_pairs_test", "hl_general_test"])
+def test_collect_rejects_denied_db(monkeypatch, db):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", f"postgresql://u:p@localhost:5432/{db}")
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls:
+        with pytest.raises(SystemExit) as exc:
+            main(["collect", "--coins", "BTC", "--hours", "1"])
+    assert exc.value.code not in (0, None)
+    assert db in str(exc.value.code)
+    collector_cls.assert_not_called()
+
+
+def test_collect_rejects_bad_channel(monkeypatch, capsys):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls:
+        with pytest.raises(SystemExit) as exc:
+            main(["collect", "--coins", "BTC", "--hours", "1", "--channels", "bbo,l2Book"])
+    assert exc.value.code == 2
+    assert "l2Book" in capsys.readouterr().err
+    collector_cls.assert_not_called()
+
+
+@pytest.mark.parametrize("hours", ["0", "-1", "abc"])
+def test_collect_rejects_bad_hours(monkeypatch, hours):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with pytest.raises(SystemExit) as exc:
+        main(["collect", "--coins", "BTC", "--hours", hours])
+    assert exc.value.code == 2
+
+
+def test_collect_rejects_empty_coins(monkeypatch):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with pytest.raises(SystemExit) as exc:
+        main(["collect", "--coins", ",", "--hours", "1"])
+    assert exc.value.code == 2
