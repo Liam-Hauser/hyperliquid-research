@@ -121,8 +121,9 @@ class BatchWriter:
         """
         if self._thread is None:
             return
-        self._stop_requested = True
-        self._queue.put(_STOP)
+        if not self._stop_requested:  # a second stop() must not queue a second sentinel
+            self._stop_requested = True
+            self._queue.put(_STOP)
         self._thread.join(timeout_s)
         if self._thread.is_alive():
             spilled = self._spill_remaining()
