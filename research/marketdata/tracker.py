@@ -4,10 +4,16 @@ Single responsibility: write the lifecycle rows (runs, connections,
 connection_subscriptions, run_asset_activity) following market_making_hyperliquid's
 "Collection Guide" -- start outermost to innermost, close innermost to outermost.
 Each method opens its own short session and commits.
+
+Closing is idempotent: every close/end UPDATE only touches rows whose end
+column is still NULL, so a second close never overwrites the first one's
+values. ``close_connection`` / ``end_run`` return False (and log a WARNING)
+when there was nothing left to close.
 """
 
 from __future__ import annotations
 
+import logging
 import subprocess
 
 from sqlalchemy import update
@@ -24,6 +30,8 @@ from research.marketdata.ws_client import DisconnectInfo
 NOTES_MAX_CHARS = 256
 DETAIL_MAX_CHARS = 128
 GIT_TIMEOUT_S = 5
+
+logger = logging.getLogger(__name__)
 
 
 def git_hash(repo_dir: str | None = None) -> str | None:
@@ -84,7 +92,8 @@ class CollectionTracker:
         ended_ms: int,
         num_packets: int,
         num_trades: int,
-    ) -> None:
+    ) -> bool:
+        """Close the connection and its open subscriptions; False if it was already closed."""
         detail = None if info.detail is None else info.detail[:DETAIL_MAX_CHARS]
         with self._session_factory() as session:
             session.execute(
@@ -95,9 +104,9 @@ class CollectionTracker:
                 )
                 .values(unsubscribed_at=ended_ms)
             )
-            session.execute(
+            result = session.execute(
                 update(Connection)
-                .where(Connection.id == connection_id)
+                .where(Connection.id == connection_id, Connection.ended_time.is_(None))
                 .values(
                     ended_time=ended_ms,
                     end_reason=info.reason,
@@ -108,6 +117,10 @@ class CollectionTracker:
                 )
             )
             session.commit()
+        if result.rowcount == 0:
+            logger.warning("connection %d was already closed (or does not exist); left as is", connection_id)
+            return False
+        return True
 
     def start_activity(self, run_id: int, coin_id: int, at_ms: int) -> None:
         with self._session_factory() as session:
@@ -127,9 +140,16 @@ class CollectionTracker:
             )
             session.commit()
 
-    def end_run(self, run_id: int, ended_ms: int, reason: str) -> None:
+    def end_run(self, run_id: int, ended_ms: int, reason: str) -> bool:
+        """End the run; False if it was already ended."""
         with self._session_factory() as session:
-            session.execute(
-                update(Run).where(Run.id == run_id).values(ended_time=ended_ms, end_reason=reason)
+            result = session.execute(
+                update(Run)
+                .where(Run.id == run_id, Run.ended_time.is_(None))
+                .values(ended_time=ended_ms, end_reason=reason)
             )
             session.commit()
+        if result.rowcount == 0:
+            logger.warning("run %d was already ended (or does not exist); left as is", run_id)
+            return False
+        return True
