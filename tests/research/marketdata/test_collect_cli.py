@@ -115,3 +115,43 @@ def test_collect_rejects_empty_coins(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         main(["collect", "--coins", ",", "--hours", "1"])
     assert exc.value.code == 2
+
+
+def test_collect_passes_spill_path_with_same_stamp(monkeypatch):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
+        collector_cls.return_value.run.return_value = 1
+        main(["collect", "--coins", "BTC", "--hours", "1"])
+    _args, kwargs = collector_cls.call_args
+    spill, quarantine = Path(kwargs["spill_path"]), Path(kwargs["quarantine_path"])
+    assert spill.parent == Path("logs") and spill.suffix == ".jsonl"
+    assert spill.name.startswith("unwritten_")
+    assert spill.name.removeprefix("unwritten_") == quarantine.name.removeprefix("quarantine_")
+
+
+@pytest.mark.parametrize("where", ["construct", "run"])
+def test_collect_crash_is_logged_to_file(monkeypatch, where):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
+        if where == "construct":
+            collector_cls.side_effect = ValueError("unknown coins: NOPE")
+        else:
+            collector_cls.return_value.run.side_effect = ValueError("unknown coins: NOPE")
+        with pytest.raises(ValueError, match="NOPE"):
+            main(["collect", "--coins", "NOPE", "--hours", "1"])
+    (log_file,) = Path("logs").glob("collect_*.log")
+    text = log_file.read_text(encoding="utf-8")
+    assert "collect failed" in text
+    assert "ValueError: unknown coins: NOPE" in text  # traceback included
+
+
+def test_collect_dedupes_coins_preserving_order(monkeypatch):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
+        collector_cls.return_value.run.return_value = 1
+        main(["collect", "--coins", "ETH,BTC,ETH, BTC,SOL", "--hours", "1"])
+    args, _kwargs = collector_cls.call_args
+    assert args[0] == ["ETH", "BTC", "SOL"]

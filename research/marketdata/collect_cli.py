@@ -1,7 +1,7 @@
 """`python -m research.cli collect ...` : argument parsing, safety guards and wiring for one collection run.
 
 Single responsibility: turn CLI arguments plus MARKET_DATA_DATABASE_URL into a configured
-`MarketDataCollector` (session factory, market client, logging, quarantine file) and run it.
+`MarketDataCollector` (session factory, market client, logging, quarantine and spill files) and run it.
 All collection logic lives in `research.marketdata.collector`."""
 
 from __future__ import annotations
@@ -33,9 +33,11 @@ DENIED_DATABASES = frozenset({
 })
 LOG_FORMAT = "%(asctime)sZ %(levelname)s %(name)s [%(threadName)s] %(message)s"
 
+logger = logging.getLogger(__name__)
+
 
 def _coin_list(value: str) -> list[str]:
-    coins = [c.strip() for c in value.split(",") if c.strip()]
+    coins = list(dict.fromkeys(c.strip() for c in value.split(",") if c.strip()))  # dedupe, keep order
     if not coins:
         raise argparse.ArgumentTypeError("expected a comma-separated list of coins, e.g. BTC,ETH")
     return coins
@@ -111,8 +113,12 @@ def run_collect(args, log_dir: str | Path = "logs") -> int:
             HyperliquidMarketClient(max_retries=5, min_interval_s=0.2),
             duration_s=args.hours * 3600,
             quarantine_path=log_dir / f"quarantine_{stamp}.jsonl",
+            spill_path=log_dir / f"unwritten_{stamp}.jsonl",
         )
         run_id = collector.run()
+    except BaseException:
+        logger.exception("collect failed")  # startup or top-level crash lands in the log file too
+        raise
     finally:
         root = logging.getLogger()
         for handler in handlers:
