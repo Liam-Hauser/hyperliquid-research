@@ -380,6 +380,11 @@ def reload_jsonl(path: str | os.PathLike, session_factory: Callable[[], Any]) ->
     ``error`` are ignored). Inserts with ON CONFLICT DO NOTHING in one
     transaction and returns the number of rows actually inserted (rows already
     present -- e.g. trades with the same primary key -- are not counted).
+
+    A row the database rejects non-transiently (e.g. a foreign-key violation)
+    is isolated by bisection inside savepoints, skipped and logged at ERROR
+    (with a final ERROR giving the skipped count), so one bad row never fails
+    the whole reload. Transient (connection) errors still raise.
     """
     tables = MarketDataBase.metadata.tables
     groups: dict[tuple[str, tuple[str, ...]], list[dict[str, Any]]] = {}
@@ -392,13 +397,34 @@ def reload_jsonl(path: str | os.PathLike, session_factory: Callable[[], Any]) ->
             if name not in tables:
                 raise ValueError(f"{path}:{lineno}: unknown table {name!r}")
             groups.setdefault((name, tuple(sorted(row))), []).append(row)
-    inserted = 0
+    inserted = skipped = 0
     with session_factory() as session:
         for (name, _keys), rows in groups.items():
             table = tables[name]
-            stmt = insert(table).on_conflict_do_nothing().returning(*table.primary_key.columns)
             for start in range(0, len(rows), RELOAD_CHUNK_ROWS):
-                result = session.execute(stmt, rows[start : start + RELOAD_CHUNK_ROWS])
-                inserted += len(result.all())
+                ok, bad = _reload_rows(session, table, rows[start : start + RELOAD_CHUNK_ROWS])
+                inserted += ok
+                skipped += bad
         session.commit()
+    if skipped:
+        logger.error("reload of %s skipped %d bad row(s); inserted %d", path, skipped, inserted)
     return inserted
+
+
+def _reload_rows(session: Any, table: Table, rows: list[dict[str, Any]]) -> tuple[int, int]:
+    """Insert rows in a savepoint; on a non-transient error bisect down to the
+    bad rows and skip them. Returns (inserted, skipped)."""
+    stmt = insert(table).on_conflict_do_nothing().returning(*table.primary_key.columns)
+    try:
+        with session.begin_nested():
+            return len(session.execute(stmt, rows).all()), 0
+    except DBAPIError as exc:
+        if _is_transient(exc):
+            raise
+        if len(rows) == 1:
+            logger.error("reload: skipping bad %s row %r", table.name, rows[0], exc_info=exc)
+            return 0, 1
+    mid = len(rows) // 2
+    first = _reload_rows(session, table, rows[:mid])
+    second = _reload_rows(session, table, rows[mid:])
+    return first[0] + second[0], first[1] + second[1]
