@@ -44,7 +44,7 @@ def _coin_list(value: str) -> list[str]:
 
 
 def _channel_list(value: str) -> list[str]:
-    channels = [c.strip() for c in value.split(",") if c.strip()]
+    channels = list(dict.fromkeys(c.strip() for c in value.split(",") if c.strip()))  # dedupe, keep order
     if not channels:
         raise argparse.ArgumentTypeError("expected a comma-separated list of channels")
     bad = [c for c in channels if c not in DATA_CHANNELS]

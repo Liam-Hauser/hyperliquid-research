@@ -90,6 +90,15 @@ def test_unknown_or_empty_channels_rejected(monkeypatch, capsys, channels, bad):
         assert bad in capsys.readouterr().err
 
 
+def test_duplicate_channels_deduplicated(monkeypatch):
+    """--channels bbo,trades,bbo is passed on as [bbo, trades] (like --coins, order kept)."""
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    args, _kw = _collect(["--coins", "BTC", "--hours", "1", "--channels", "bbo,trades,bbo, trades"])
+    assert args[1] == ["bbo", "trades"]
+    args, _kw = _collect(["--coins", "BTC", "--hours", "1", "--channels", "bbo,,bbo,"])
+    assert args[1] == ["bbo"]
+
+
 @pytest.mark.parametrize("url", [
     *(f"postgresql://u:p@localhost:5432/{db}" for db in
       ("mm_test", "mm_test_pytest", "research_test", "perp_pairs", "perp_pairs_test", "hl_general_test")),
