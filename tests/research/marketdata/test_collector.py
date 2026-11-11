@@ -130,11 +130,12 @@ class FakeTracker:
 
 
 class FakeWriter:
-    def __init__(self, stop_exc=None):
+    def __init__(self, stop_exc=None, alive=True):
         self.rows = []
         self.started = False
         self.stop_calls = 0
         self.stop_exc = stop_exc
+        self.alive = alive
 
     def submit(self, table, row):
         self.rows.append((table, row))
@@ -151,7 +152,7 @@ class FakeWriter:
         written = {}
         for table, _ in self.rows:
             written[table.name] = written.get(table.name, 0) + 1
-        return {"queued": 0, "written": written, "failed_attempts": 0, "quarantined": 0, "alive": True}
+        return {"queued": 0, "written": written, "failed_attempts": 0, "quarantined": 0, "alive": self.alive}
 
     def of(self, table):
         return [row for t, row in self.rows if t is table]
@@ -219,6 +220,7 @@ def make_collector(
 def test_message_routing():
     script = [
         lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(trade_msg("BTC", 900, tid=99), 1_005),  # subscribe snapshot
         lambda ws: ws.message(bbo_msg("BTC", 1_500, bid="100.0", ask="100.00000003"), 1_510),
         lambda ws: ws.message(trade_msg("BTC", 1_600), 1_610),
     ]
@@ -239,7 +241,7 @@ def test_message_routing():
         "ask_sz": 150_000_000,
         "ask_n": 3,
     }
-    (trade,) = writer.of(Trade.__table__)
+    _snapshot, trade = writer.of(Trade.__table__)
     assert trade == {
         "coin_id": 11,
         "connection_id": conn_id,
@@ -257,16 +259,17 @@ def test_message_routing():
         "best_ask_at_recv": 100 * PX + 3,
     }
     (close,) = tracker.named("close_connection")
-    assert close[1] == conn_id and close[4:] == (2, 1)  # packets, trades
+    assert close[1] == conn_id and close[4:] == (3, 2)  # packets, trades
 
 
 def test_snapshot_trade_gets_null_at_recv():
     script = [
         lambda ws: ws.connect(1_000),
         lambda ws: ws.message(bbo_msg("BTC", 1_100), 1_110),
-        # replayed snapshot trade from before the subscription
-        lambda ws: ws.message(trade_msg("BTC", 900, tid=5), 1_120),
-        lambda ws: ws.message(trade_msg("BTC", 1_200, tid=6), 1_210),
+        # first trades message of the connection = subscribe snapshot, whatever its times
+        lambda ws: ws.message(trade_msg("BTC", 1_150, tid=5), 1_120),
+        # a later message is live even if the exchange clock is behind ours
+        lambda ws: ws.message(trade_msg("BTC", 900, tid=6), 1_210),
     ]
     collector, _, writer, _, _ = make_collector(script)
     collector.run()
@@ -276,31 +279,60 @@ def test_snapshot_trade_gets_null_at_recv():
     assert new["best_bid_at_recv"] == 100 * PX
 
 
+def test_snapshot_detection_is_per_connection_and_coin():
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(bbo_msg("BTC", 1_100), 1_110),
+        lambda ws: ws.message(bbo_msg("ETH", 1_100), 1_111),
+        lambda ws: ws.message(trade_msg("BTC", 1_200, tid=1), 1_210),  # BTC snapshot
+        lambda ws: ws.message(trade_msg("ETH", 1_200, tid=2), 1_211),  # ETH snapshot
+        lambda ws: ws.message(trade_msg("BTC", 1_300, tid=3), 1_310),  # live
+        lambda ws: ws.disconnect(),
+        lambda ws: ws.connect(2_000),
+        lambda ws: ws.message(bbo_msg("BTC", 2_100), 2_110),
+        lambda ws: ws.message(trade_msg("BTC", 1_300, tid=3), 2_120),  # snapshot again
+        lambda ws: ws.message(trade_msg("BTC", 2_200, tid=4), 2_210),  # live
+    ]
+    collector, _, writer, _, _ = make_collector(script, coins=("BTC", "ETH"))
+    collector.run()
+
+    annotated = {(r["tid"], r["local_recv_time"]): r["best_bid_at_recv"] for r in writer.of(Trade.__table__)}
+    assert annotated == {
+        (1, 1_210): None,
+        (2, 1_211): None,
+        (3, 1_310): 100 * PX,
+        (3, 2_120): None,
+        (4, 2_210): 100 * PX,
+    }
+
+
 def test_trade_not_annotated_with_previous_connections_book():
     script = [
         lambda ws: ws.connect(1_000),
         lambda ws: ws.message(bbo_msg("BTC", 1_100), 1_110),
         lambda ws: ws.disconnect(),
         lambda ws: ws.connect(2_000),
+        lambda ws: ws.message(trade_msg("BTC", 1_900, tid=99), 2_005),  # subscribe snapshot
         lambda ws: ws.message(trade_msg("BTC", 2_100), 2_110),
     ]
     collector, _, writer, _, _ = make_collector(script)
     collector.run()
 
-    (trade,) = writer.of(Trade.__table__)
+    _snapshot, trade = writer.of(Trade.__table__)
     assert trade["mid_at_recv"] is None and trade["best_bid_at_recv"] is None
 
 
 def test_one_sided_book_has_no_mid():
     script = [
         lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(trade_msg("BTC", 900, tid=99), 1_005),  # subscribe snapshot
         lambda ws: ws.message(bbo_msg("BTC", 1_100, ask=None), 1_110),
         lambda ws: ws.message(trade_msg("BTC", 1_200), 1_210),
     ]
     collector, _, writer, _, _ = make_collector(script)
     collector.run()
 
-    (trade,) = writer.of(Trade.__table__)
+    _snapshot, trade = writer.of(Trade.__table__)
     assert trade["mid_at_recv"] is None
     assert trade["best_bid_at_recv"] == 100 * PX
     assert trade["best_ask_at_recv"] is None
@@ -652,3 +684,97 @@ def test_ws_error_during_shutdown_ends_run_with_error():
     assert writer.stop_calls == 1
     assert len(tracker.named("close_connection")) == 1  # closed by the collector fallback
     assert tracker.named("end_run")[0][3] == "error"
+
+
+def test_dead_writer_stops_run_with_error(monkeypatch, caplog):
+    import research.marketdata.collector as collector_mod
+
+    monkeypatch.setattr(collector_mod, "WRITER_CHECK_INTERVAL_S", 0.02)
+    script = [lambda ws: ws.connect(1_000)]
+    collector, tracker, writer, _, _ = make_collector(
+        script, writer=FakeWriter(alive=False), duration_s=30, status_every_s=3600
+    )
+    timer = threading.Timer(10, collector.stop)  # safety net: never hang the suite
+    timer.start()
+    try:
+        with caplog.at_level(logging.ERROR, logger="research.marketdata.collector"):
+            collector.run()
+    finally:
+        timer.cancel()
+
+    assert any("writer" in r.getMessage() and r.levelno == logging.ERROR for r in caplog.records)
+    assert writer.stop_calls == 1
+    assert tracker.named("end_run")[0][3] == "error"
+
+
+def test_dead_writer_detected_on_status_tick(caplog):
+    script = [lambda ws: ws.connect(1_000)]
+    collector, tracker, _, _, _ = make_collector(
+        script, writer=FakeWriter(alive=False), duration_s=30, status_every_s=0.02
+    )
+    timer = threading.Timer(10, collector.stop)
+    timer.start()
+    try:
+        collector.run()
+    finally:
+        timer.cancel()
+    assert tracker.named("end_run")[0][3] == "error"
+
+
+def test_duplicate_coins_are_deduplicated_in_order():
+    collector, tracker, _, built, _ = make_collector([], coins=("ETH", "BTC", "ETH"))
+    collector.run()
+
+    assert tracker.named("start_run")[0][2] == "coins=ETH,BTC channels=bbo,trades"
+    assert [c[2] for c in tracker.named("start_activity")] == [22, 11]
+    assert built[0].subscriptions == [("bbo", "ETH"), ("bbo", "BTC"), ("trades", "ETH"), ("trades", "BTC")]
+
+
+def test_spill_path_passed_to_default_writer(tmp_path):
+    collector = MarketDataCollector(
+        ["BTC"], ["bbo"], FakeSession, object(), duration_s=1,
+        tracker=FakeTracker(), spill_path=tmp_path / "unwritten.jsonl",
+    )
+    assert collector._writer._spill_path == tmp_path / "unwritten.jsonl"
+
+
+def test_one_message_uses_one_connection_id():
+    holder = {}
+
+    class SwitchingWriter(FakeWriter):
+        def submit(self, table, row):
+            super().submit(table, row)
+            holder["collector"]._connection_id = 999  # e.g. a concurrent close/reopen
+
+    msg = trade_msg("BTC", 1_200, tid=1)
+    msg["data"].append({**msg["data"][0], "tid": 2})
+    script = [lambda ws: ws.connect(1_000), lambda ws: ws.message(msg, 1_210)]
+    collector, tracker, writer, _, _ = make_collector(script, writer=SwitchingWriter())
+    holder["collector"] = collector
+    collector.run()
+
+    (conn_id,) = [c[3] for c in tracker.named("open_connection")]
+    assert [row["connection_id"] for row in writer.of(Trade.__table__)] == [conn_id, conn_id]
+
+
+def test_hung_ws_close_cannot_be_double_closed(monkeypatch):
+    import research.marketdata.collector as collector_mod
+
+    monkeypatch.setattr(collector_mod, "WS_JOIN_TIMEOUT_S", 0.1)
+    entered, release = threading.Event(), threading.Event()
+
+    class HangingCloseTracker(FakeTracker):
+        def close_connection(self, *args):
+            super().close_connection(*args)
+            entered.set()
+            release.wait(10)  # the ws thread hangs inside the DB call
+
+    script = [lambda ws: ws.connect(1_000)]
+    collector, tracker, _, _, _ = make_collector(script, tracker=HangingCloseTracker(), duration_s=0.05)
+    try:
+        collector.run()  # join times out; the fallback close must not run again
+    finally:
+        release.set()
+
+    assert entered.is_set()
+    assert len(tracker.named("close_connection")) == 1

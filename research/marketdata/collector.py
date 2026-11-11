@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 
 WS_JOIN_TIMEOUT_S = 30.0
 WRITER_STOP_TIMEOUT_S = 60.0
+# The main thread checks that the writer thread is alive at least this often.
+WRITER_CHECK_INTERVAL_S = 5.0
 # Bookkeeping-write retry delays; the last one repeats until success or stop.
 DB_RETRY_DELAYS_S = (1, 2, 5, 10, 30)
 UNATTRIBUTED_LOG_INTERVAL_S = 60.0
@@ -54,10 +56,26 @@ class MarketDataCollector:
     """Collect ``channels`` for ``coins`` for ``duration_s`` seconds.
 
     Trade annotation: ``best_bid_at_recv`` / ``best_ask_at_recv`` are the latest
-    bbo of the same coin received on the *same connection*, and only for trades
-    whose ``server_time`` is at or after the trades subscription time (the
-    replayed snapshot trades get None). ``mid_at_recv = (bid_px + ask_px) // 2``,
-    i.e. floored at the 10**8 fixed-point scale, and only when both sides exist.
+    bbo of the same coin received on the *same connection* when the trade
+    arrived -- it may already reflect the trade (post-trade); for a pre-trade
+    mid use the bbo table (last row with server_time < trade.server_time).
+    The first ``trades`` message per (connection, coin) is the subscribe
+    snapshot (~30 replayed recent trades): its trades get None. This uses
+    message order only, never a comparison of exchange and local clocks.
+    ``mid_at_recv = (bid_px + ask_px) // 2``, i.e. floored at the 10**8
+    fixed-point scale, and only when both sides exist.
+
+    Reconnects: each new connection replays ~30 recent trades, some with
+    server_time inside the gap; they are stored (deduped by primary key), so
+    estimators must drop gap windows from ``coverage()`` rather than treat them
+    as thin. ``connections.num_trades`` counts trade records received on the
+    connection, replayed duplicates included.
+
+    Writer health: the main thread checks ``writer.stats()["alive"]`` on every
+    status tick and at least every ``WRITER_CHECK_INTERVAL_S``; a dead writer
+    is logged at ERROR, stops the run, and the run ends 'error'. Rows the
+    writer could not commit at shutdown are spilled to ``spill_path``
+    (reload with ``research.marketdata.writer.reload_jsonl``).
 
     No unattributed rows: ``open_connection`` / ``add_subscription`` are retried
     (``DB_RETRY_DELAYS_S``, waiting with ``db_retry_wait``, default ``stop.wait``)
@@ -67,6 +85,10 @@ class MarketDataCollector:
     (``dropped_unattributed`` in the status line), never stored with a NULL
     connection_id. A failed ``close_connection`` is queued with its original
     ended_ms and retried on the next connect and once more at shutdown.
+    Closing takes ownership of the connection id atomically (it is cleared
+    before the DB call), so a hung ws-thread close and the shutdown fallback
+    can never both close the same row. Duplicate ``coins`` are dropped,
+    order preserved.
     """
 
     def __init__(
@@ -85,6 +107,7 @@ class MarketDataCollector:
         status_every_s: float = 60,
         clock_ms: Callable[[], int] = _epoch_ms,
         quarantine_path: Any = None,
+        spill_path: Any = None,
         db_retry_wait: Callable[[float], Any] | None = None,
     ) -> None:
         unknown = [c for c in channels if c not in DATA_CHANNELS]
@@ -97,7 +120,7 @@ class MarketDataCollector:
             raise ValueError("no coins given")
         if not channels:
             raise ValueError("no channels given")
-        self._coins = list(coins)
+        self._coins = list(dict.fromkeys(coins))
         self._channels = list(channels)
         self._session_factory = session_factory
         self._market_client = market_client
@@ -107,7 +130,9 @@ class MarketDataCollector:
         self._writer = (
             writer
             if writer is not None
-            else BatchWriter(session_factory, quarantine_path=quarantine_path)
+            else BatchWriter(
+                session_factory, quarantine_path=quarantine_path, spill_path=spill_path
+            )
         )
         self._asset_sync = asset_sync
         self._stale_warn_ms = stale_warn_s * 1000
@@ -127,13 +152,14 @@ class MarketDataCollector:
         self._connection_id: int | None = None  # read by the status log / shutdown
         self._num_packets = 0
         self._num_trades = 0
-        self._sub_time: dict[tuple[str, str], int] = {}
+        self._trades_seen: set[str] = set()  # coins with a trades message on this connection
         self._latest_bbo: dict[str, BboRecord] = {}
         self._last_msg_ms: dict[tuple[str, str], int] = {}  # read by the status tick
         self._unknown_coins_logged: set[str] = set()
         self._pending_closes: list[_PendingClose] = []  # guarded by _conn_lock
         self._dropped_unattributed = 0  # read by the status log
         self._last_unattributed_log = float("-inf")
+        self._writer_dead = False
 
     # -- public ------------------------------------------------------------
 
@@ -223,20 +249,37 @@ class MarketDataCollector:
                 if now >= deadline:
                     logger.info("duration of %g s elapsed; shutting down", self._duration_s)
                     break
-                if self._stop.wait(min(deadline, next_status) - now):
+                wake = min(deadline, next_status, now + WRITER_CHECK_INTERVAL_S)
+                if self._stop.wait(wake - now):
                     break
                 if time.monotonic() >= next_status:
                     last_tick = self._log_status(last_tick)
                     next_status += self._status_every_s
+                elif not self._check_writer(self._writer.stats()):
+                    break
         except KeyboardInterrupt:
             logger.info("interrupted; shutting down")
         finally:
             self._stop.set()
 
+    def _check_writer(self, stats: dict[str, Any]) -> bool:
+        """False (after logging ERROR and setting stop) if the writer thread died."""
+        if stats["alive"]:
+            return True
+        if not self._writer_dead:
+            self._writer_dead = True
+            logger.error(
+                "batch writer thread is not alive (%d rows unwritten); stopping the run",
+                stats["queued"],
+            )
+        self._stop.set()
+        return False
+
     def _log_status(self, last_tick: tuple[float, dict[str, int]]) -> tuple[float, dict[str, int]]:
         then, written_before = last_tick
         now = time.monotonic()
         stats = self._writer.stats()
+        self._check_writer(stats)
         written = dict(stats["written"])
         elapsed = max(now - then, 1e-9)
         rates = " ".join(
@@ -275,7 +318,7 @@ class MarketDataCollector:
         exception is already propagating out of ``run()``, which is not masked).
         """
         self._stop.set()
-        reason = "error" if failed else "shutdown"
+        reason = "error" if failed or self._writer_dead else "shutdown"
         first_exc: BaseException | None = None
 
         def step(name: str, fn: Callable[[], Any]) -> None:
@@ -324,11 +367,11 @@ class MarketDataCollector:
         """
         self._retry_pending_closes()
         # Normally the ws thread's own shutdown path closed the connection; if it
-        # crashed or hung, close it here so no connection row is left open.
-        if self._connection_id is not None:
-            self._close_connection(
-                DisconnectInfo("shutdown", "us", "closed by collector shutdown", None)
-            )
+        # crashed or hung before closing, close it here so no row is left open
+        # (a no-op if the ws thread already took ownership of the close).
+        self._close_connection(
+            DisconnectInfo("shutdown", "us", "closed by collector shutdown", None)
+        )
         with self._conn_lock:
             unclosed = [pending[0] for pending in self._pending_closes]
         if unclosed:
@@ -361,7 +404,7 @@ class MarketDataCollector:
             self._connection_id = None
             self._num_packets = 0
             self._num_trades = 0
-            self._sub_time.clear()
+            self._trades_seen.clear()
             self._latest_bbo.clear()
         self._retry_pending_closes()
         connection_id = self._retry_db(
@@ -374,7 +417,6 @@ class MarketDataCollector:
             self._connection_id = connection_id
 
     def _on_subscribed(self, channel: str, coin: str, ms: int) -> None:
-        self._sub_time[(channel, coin)] = ms
         connection_id = self._connection_id
         if connection_id is None:
             return
@@ -391,6 +433,8 @@ class MarketDataCollector:
         except HyperliquidWsError as exc:
             logger.error("exchange error message: %s", exc)
             return
+        connection_id = self._connection_id  # one id for the whole message
+        snapshot_coins: set[str] = set()
         for record in records:
             coin_id = self._coin_ids.get(record.coin)
             if coin_id is None:
@@ -398,17 +442,26 @@ class MarketDataCollector:
                     self._unknown_coins_logged.add(record.coin)
                     logger.warning("dropping messages for unrequested coin %s", record.coin)
                 continue
-            if self._connection_id is None:
+            if connection_id is None:
                 self._drop_unattributed()
                 continue
             if isinstance(record, BboRecord):
                 self._last_msg_ms[("bbo", record.coin)] = recv_ms
                 self._latest_bbo[record.coin] = record
-                self._writer.submit(_BBO_TABLE, self._bbo_row(record, coin_id, recv_ms))
+                self._writer.submit(
+                    _BBO_TABLE, self._bbo_row(record, coin_id, connection_id, recv_ms)
+                )
             elif isinstance(record, TradeRecord):
                 self._last_msg_ms[("trades", record.coin)] = recv_ms
                 self._num_trades += 1
-                self._writer.submit(_TRADE_TABLE, self._trade_row(record, coin_id, recv_ms))
+                # The first trades message per (connection, coin) is the subscribe snapshot.
+                if record.coin not in self._trades_seen:
+                    self._trades_seen.add(record.coin)
+                    snapshot_coins.add(record.coin)
+                row = self._trade_row(
+                    record, coin_id, connection_id, recv_ms, record.coin in snapshot_coins
+                )
+                self._writer.submit(_TRADE_TABLE, row)
 
     def _drop_unattributed(self) -> None:
         self._dropped_unattributed += 1
@@ -426,14 +479,17 @@ class MarketDataCollector:
     def _close_connection(self, info: DisconnectInfo) -> None:
         """Close the current connection row (ws thread, or main thread at shutdown).
 
-        ``_connection_id`` is released only once the close succeeded or was
-        queued in ``_pending_closes`` (original ended_ms and counters kept), so
-        the id is never lost and the row is never closed twice.
+        Ownership is taken atomically: under the lock the id is read and
+        ``_connection_id`` cleared *before* the DB call, so exactly one caller
+        closes a given row. If the close fails it is queued in
+        ``_pending_closes`` (original ended_ms and counters kept), so the id is
+        never lost.
         """
         with self._conn_lock:
             connection_id = self._connection_id
             if connection_id is None:
                 return
+            self._connection_id = None
             self._latest_bbo.clear()
             num_packets, num_trades = self._num_packets, self._num_trades
         ended_ms = info.last_packet_ms or self._clock_ms()
@@ -445,9 +501,6 @@ class MarketDataCollector:
                 self._pending_closes.append(
                     (connection_id, info, ended_ms, num_packets, num_trades)
                 )
-        with self._conn_lock:
-            if self._connection_id == connection_id:
-                self._connection_id = None
 
     def _retry_pending_closes(self) -> None:
         """One attempt at each previously failed close; failures stay queued."""
@@ -466,10 +519,13 @@ class MarketDataCollector:
 
     # -- rows ------------------------------------------------------------------
 
-    def _bbo_row(self, rec: BboRecord, coin_id: int, recv_ms: int) -> dict[str, Any]:
+    @staticmethod
+    def _bbo_row(
+        rec: BboRecord, coin_id: int, connection_id: int, recv_ms: int
+    ) -> dict[str, Any]:
         return {
             "coin_id": coin_id,
-            "connection_id": self._connection_id,
+            "connection_id": connection_id,
             "server_time": rec.server_time,
             "local_recv_time": recv_ms,
             "bid_px": rec.bid_px,
@@ -480,17 +536,23 @@ class MarketDataCollector:
             "ask_n": rec.ask_n,
         }
 
-    def _trade_row(self, rec: TradeRecord, coin_id: int, recv_ms: int) -> dict[str, Any]:
+    def _trade_row(
+        self,
+        rec: TradeRecord,
+        coin_id: int,
+        connection_id: int,
+        recv_ms: int,
+        is_snapshot: bool,
+    ) -> dict[str, Any]:
         best_bid = best_ask = mid = None
         book = self._latest_bbo.get(rec.coin)
-        sub_ms = self._sub_time.get(("trades", rec.coin))
-        if book is not None and sub_ms is not None and rec.server_time >= sub_ms:
+        if book is not None and not is_snapshot:
             best_bid, best_ask = book.bid_px, book.ask_px
             if best_bid is not None and best_ask is not None:
                 mid = (best_bid + best_ask) // 2
         return {
             "coin_id": coin_id,
-            "connection_id": self._connection_id,
+            "connection_id": connection_id,
             "tid": rec.tid,
             "server_time": rec.server_time,
             "local_recv_time": recv_ms,
