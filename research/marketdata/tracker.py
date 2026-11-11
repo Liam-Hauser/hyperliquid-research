@@ -1,0 +1,135 @@
+"""Run/connection bookkeeping for the market-data collector.
+
+Single responsibility: write the lifecycle rows (runs, connections,
+connection_subscriptions, run_asset_activity) following market_making_hyperliquid's
+"Collection Guide" -- start outermost to innermost, close innermost to outermost.
+Each method opens its own short session and commits.
+"""
+
+from __future__ import annotations
+
+import subprocess
+
+from sqlalchemy import update
+from sqlalchemy.orm import Session, sessionmaker
+
+from research.marketdata.schema import (
+    Connection,
+    ConnectionSubscription,
+    Run,
+    RunAssetActivity,
+)
+from research.marketdata.ws_client import DisconnectInfo
+
+NOTES_MAX_CHARS = 256
+DETAIL_MAX_CHARS = 128
+GIT_TIMEOUT_S = 5
+
+
+def git_hash(repo_dir: str | None = None) -> str | None:
+    """`git rev-parse HEAD` in repo_dir (default cwd); None on any failure."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_S,
+            check=True,
+        )
+    except Exception:
+        return None
+    return result.stdout.strip() or None
+
+
+class CollectionTracker:
+    def __init__(self, session_factory: sessionmaker[Session]) -> None:
+        self._session_factory = session_factory
+
+    def start_run(self, init_ms: int, notes: str | None, git_hash: str | None) -> int:
+        run = Run(
+            kind="collector",
+            init_time=init_ms,
+            git_hash=git_hash,
+            notes=None if notes is None else notes[:NOTES_MAX_CHARS],
+        )
+        with self._session_factory() as session:
+            session.add(run)
+            session.commit()
+            return run.id
+
+    def open_connection(self, run_id: int, init_ms: int) -> int:
+        conn = Connection(run_id=run_id, init_time=init_ms)
+        with self._session_factory() as session:
+            session.add(conn)
+            session.commit()
+            return conn.id
+
+    def add_subscription(self, connection_id: int, coin_id: int, channel: str, at_ms: int) -> int:
+        sub = ConnectionSubscription(
+            connection_id=connection_id,
+            coin_id=coin_id,
+            channel=channel,
+            subscribed_at=at_ms,
+        )
+        with self._session_factory() as session:
+            session.add(sub)
+            session.commit()
+            return sub.id
+
+    def close_connection(
+        self,
+        connection_id: int,
+        info: DisconnectInfo,
+        ended_ms: int,
+        num_packets: int,
+        num_trades: int,
+    ) -> None:
+        detail = None if info.detail is None else info.detail[:DETAIL_MAX_CHARS]
+        with self._session_factory() as session:
+            session.execute(
+                update(ConnectionSubscription)
+                .where(
+                    ConnectionSubscription.connection_id == connection_id,
+                    ConnectionSubscription.unsubscribed_at.is_(None),
+                )
+                .values(unsubscribed_at=ended_ms)
+            )
+            session.execute(
+                update(Connection)
+                .where(Connection.id == connection_id)
+                .values(
+                    ended_time=ended_ms,
+                    end_reason=info.reason,
+                    ended_by=info.initiator,
+                    end_detail=detail,
+                    num_packets=num_packets,
+                    num_trades=num_trades,
+                )
+            )
+            session.commit()
+
+    def start_activity(self, run_id: int, coin_id: int, at_ms: int) -> None:
+        with self._session_factory() as session:
+            session.add(
+                RunAssetActivity(
+                    run_id=run_id, coin_id=coin_id, activity="collecting", started_at=at_ms
+                )
+            )
+            session.commit()
+
+    def end_activities(self, run_id: int, at_ms: int) -> None:
+        with self._session_factory() as session:
+            session.execute(
+                update(RunAssetActivity)
+                .where(RunAssetActivity.run_id == run_id, RunAssetActivity.ended_at.is_(None))
+                .values(ended_at=at_ms)
+            )
+            session.commit()
+
+    def end_run(self, run_id: int, ended_ms: int, reason: str) -> None:
+        with self._session_factory() as session:
+            session.execute(
+                update(Run).where(Run.id == run_id).values(ended_time=ended_ms, end_reason=reason)
+            )
+            session.commit()
