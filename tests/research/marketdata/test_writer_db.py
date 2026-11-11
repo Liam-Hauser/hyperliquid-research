@@ -1,0 +1,92 @@
+from sqlalchemy import func, select
+
+from research.marketdata.schema import Asset, Bbo, Trade
+from research.marketdata.writer import BatchWriter
+
+
+def _make_asset(session) -> int:
+    asset = Asset(
+        name="BTC",
+        asset_type="perpetual",
+        asset_index=0,
+        sz_decimals=5,
+        first_seen_at=0,
+    )
+    session.add(asset)
+    session.commit()
+    return asset.id
+
+
+def _trade_row(coin_id, tid=1):
+    return {
+        "coin_id": coin_id,
+        "connection_id": None,
+        "tid": tid,
+        "server_time": 1_000,
+        "local_recv_time": 1_001,
+        "side": "B",
+        "px": 7_374_800_000_000,
+        "sz": 40_000,
+        "hash": "0x46",
+        "buyer": "0xaca2",
+        "seller": "0xedbb",
+        "mid_at_recv": None,
+        "best_bid_at_recv": None,
+        "best_ask_at_recv": None,
+    }
+
+
+def test_trade_dedupe(md_session, md_session_factory):
+    coin_id = _make_asset(md_session)
+    writer = BatchWriter(md_session_factory, max_batch_age_s=0.05)
+    writer.start()
+    writer.submit(Trade.__table__, _trade_row(coin_id))
+    writer.submit(Trade.__table__, _trade_row(coin_id))
+    writer.stop(timeout_s=30)
+
+    with md_session_factory() as fresh:
+        count = fresh.scalar(select(func.count()).select_from(Trade))
+    assert count == 1
+
+
+def test_trade_dedupe_across_flushes(md_session, md_session_factory):
+    coin_id = _make_asset(md_session)
+    writer = BatchWriter(md_session_factory, max_batch_rows=1, max_batch_age_s=0.05)
+    writer.start()
+    writer.submit(Trade.__table__, _trade_row(coin_id))
+    writer.submit(Trade.__table__, _trade_row(coin_id))
+    writer.stop(timeout_s=30)
+
+    with md_session_factory() as fresh:
+        count = fresh.scalar(select(func.count()).select_from(Trade))
+    assert count == 1
+
+
+def test_bbo_rows_written(md_session, md_session_factory):
+    coin_id = _make_asset(md_session)
+    writer = BatchWriter(md_session_factory, max_batch_age_s=0.05)
+    writer.start()
+    for i in range(3):
+        writer.submit(
+            Bbo.__table__,
+            {
+                "coin_id": coin_id,
+                "connection_id": None,
+                "server_time": 2_000 + i,
+                "local_recv_time": 2_001 + i,
+                "bid_px": 7_374_800_000_000,
+                "bid_sz": 1_185_114_000,
+                "bid_n": 39,
+                "ask_px": None,
+                "ask_sz": None,
+                "ask_n": None,
+            },
+        )
+    writer.stop(timeout_s=30)
+
+    with md_session_factory() as fresh:
+        rows = fresh.execute(select(Bbo).order_by(Bbo.server_time)).scalars().all()
+        assert [r.server_time for r in rows] == [2_000, 2_001, 2_002]
+        assert rows[0].coin_id == coin_id
+        assert rows[0].bid_px == 7_374_800_000_000
+        assert rows[0].ask_px is None
