@@ -43,6 +43,18 @@ class TradeRecord:
     seller: str | None
 
 
+def _integer(value: Any, what: str) -> int:
+    """tid / time must be JSON integers: bools, strings and fractional or
+    non-finite numbers are rejected (never truncated); an integral float is exact."""
+    if isinstance(value, bool):
+        raise TypeError(f"{what} must be an integer, got {value!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    raise ValueError(f"{what} must be an integer, got {value!r}")
+
+
 def _non_negative(value: int, what: str) -> int:
     """Prices, sizes and order counts are never negative on the wire; reject garbage."""
     if value < 0:
@@ -67,7 +79,7 @@ def _parse_bbo(data: dict[str, Any]) -> BboRecord:
     ask_px, ask_sz, ask_n = _parse_level(ask)
     return BboRecord(
         coin=data["coin"],
-        server_time=int(data["time"]),
+        server_time=_integer(data["time"], "time"),
         bid_px=bid_px,
         bid_sz=bid_sz,
         bid_n=bid_n,
@@ -81,8 +93,8 @@ def _parse_trade(trade: dict[str, Any]) -> TradeRecord:
     users = trade.get("users") or []
     return TradeRecord(
         coin=trade["coin"],
-        tid=int(trade["tid"]),
-        server_time=int(trade["time"]),
+        tid=_integer(trade["tid"], "tid"),
+        server_time=_integer(trade["time"], "time"),
         side=trade["side"],
         px=_non_negative(to_fixed(trade["px"], PX_SCALE), "px"),
         sz=_non_negative(to_fixed(trade["sz"], SZ_SCALE), "sz"),

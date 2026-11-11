@@ -63,6 +63,8 @@ BAD_MESSAGES = {
     "trade sz negative": {"channel": "trades", "data": [trade("BTC", 1, 1, sz="-0.25")]},
     "trade px NaN": _trade_px("NaN"),
     "trade tid not a number": {"channel": "trades", "data": [{**trade("BTC", 1, 1), "tid": "abc"}]},
+    "trade tid fractional": {"channel": "trades", "data": [{**trade("BTC", 1, 1), "tid": 1.5}]},
+    "trade time is a bool": {"channel": "trades", "data": [{**trade("BTC", 1, 1), "time": True}]},
     "trade missing tid": {"channel": "trades", "data": [{k: v for k, v in trade("BTC", 1, 1).items() if k != "tid"}]},
     "second trade in message is bad": {
         "channel": "trades", "data": [trade("BTC", 1, 1), {**trade("BTC", 1, 2), "px": "NaN"}]},
@@ -98,23 +100,32 @@ def test_empty_trades_list_yields_nothing():
     assert parse_message({"channel": "trades", "data": []}) == []
 
 
-def test_tid_as_numeric_string_and_huge_values():
-    """A tid sent as a numeric string is parsed to int; tid/time beyond 2^63 stay exact Python ints
-    (the database then rejects them as poison, see test_scn_writer_db)."""
-    msg = {"channel": "trades", "data": [{**trade("BTC", 2**70, 1), "tid": "1110184806898327"}]}
-    (rec,) = parse_message(msg)
-    assert rec.tid == 1110184806898327 and isinstance(rec.tid, int)
+def test_huge_tid_and_time_stay_exact_ints():
+    """tid/time beyond 2^63 stay exact Python ints (the database then rejects them as poison, see
+    test_scn_writer_db); an integral float such as 5.0 is accepted as 5."""
     big = {"channel": "trades", "data": [trade("BTC", 2**64, 2**64)]}
     (rec,) = parse_message(big)
     assert (rec.tid, rec.server_time) == (2**64, 2**64)
+    (rec,) = parse_message({"channel": "trades", "data": [{**trade("BTC", 7.0, 1), "tid": 5.0}]})
+    assert (rec.tid, rec.server_time) == (5, 7) and isinstance(rec.tid, int) and isinstance(rec.server_time, int)
 
 
-@pytest.mark.xfail(strict=True, reason="open question: should a non-integral tid/time (1.5) be "
-                   "rejected? int() currently truncates it silently")
-def test_fractional_tid_is_rejected():
-    """A tid/time sent as a JSON float with a fraction should not be silently truncated."""
+@pytest.mark.parametrize("field", ["tid", "time"])
+@pytest.mark.parametrize("value", [1.5, True, False, "123", "abc", None, float("nan"), float("inf")])
+def test_non_integer_tid_or_time_is_rejected(field, value):
+    """A tid/time that is fractional, a bool, a string, null or non-finite raises (the collector
+    drops and logs the message) instead of being truncated or coerced."""
     with pytest.raises((ValueError, TypeError)):
-        parse_message({"channel": "trades", "data": [{**trade("BTC", 1, 1), "tid": 1.5}]})
+        parse_message({"channel": "trades", "data": [{**trade("BTC", 1, 1), field: value}]})
+
+
+@pytest.mark.parametrize("value", [1.5, True, "123"])
+def test_non_integer_bbo_time_is_rejected(value):
+    """A bbo time that is fractional, a bool or a string raises."""
+    msg = bbo_msg("BTC", 1)
+    msg["data"]["time"] = value
+    with pytest.raises((ValueError, TypeError)):
+        parse_message(msg)
 
 
 @pytest.mark.parametrize("coin", ["xyz:BIRD", "kPEPE", "ÉTH"])
