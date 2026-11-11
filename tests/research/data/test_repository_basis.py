@@ -79,3 +79,4 @@ def test_aligned_pair_series_returns_only_bars_both_coins_have_in_the_half_open_
         assert repository.aligned_pair_series(s, 4, 3, 0, 3 * H) == [(H, 21.0, 11.0, 4.0, 2.0),
                                                                      (2 * H, 22.0, 12.0, 5.0, 3.0)]
         assert repository.aligned_pair_series(s, 3, 4, 0, 3 * H, interval="4h") == [(H, 99.0, 98.0, 9.0, 8.0)]
+    engine.dispose()  # close the pooled sqlite connection now, not at GC time (ResourceWarning under -W error)
