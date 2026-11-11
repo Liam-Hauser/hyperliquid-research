@@ -43,14 +43,21 @@ class TradeRecord:
     seller: str | None
 
 
+def _non_negative(value: int, what: str) -> int:
+    """Prices, sizes and order counts are never negative on the wire; reject garbage."""
+    if value < 0:
+        raise ValueError(f"negative {what}: {value}")
+    return value
+
+
 def _parse_level(level: dict[str, Any] | None) -> tuple[int | None, int | None, int | None]:
     """Return (px, sz, n) for one bbo side; a null side yields all None."""
     if level is None:
         return None, None, None
     return (
-        to_fixed(level["px"], PX_SCALE),
-        to_fixed(level["sz"], SZ_SCALE),
-        int(level["n"]),
+        _non_negative(to_fixed(level["px"], PX_SCALE), "px"),
+        _non_negative(to_fixed(level["sz"], SZ_SCALE), "sz"),
+        _non_negative(int(level["n"]), "n"),
     )
 
 
@@ -77,8 +84,8 @@ def _parse_trade(trade: dict[str, Any]) -> TradeRecord:
         tid=int(trade["tid"]),
         server_time=int(trade["time"]),
         side=trade["side"],
-        px=to_fixed(trade["px"], PX_SCALE),
-        sz=to_fixed(trade["sz"], SZ_SCALE),
+        px=_non_negative(to_fixed(trade["px"], PX_SCALE), "px"),
+        sz=_non_negative(to_fixed(trade["sz"], SZ_SCALE), "sz"),
         hash=trade.get("hash"),
         buyer=users[0] if len(users) > 0 else None,
         seller=users[1] if len(users) > 1 else None,
