@@ -1,0 +1,102 @@
+"""Pure parsers for Hyperliquid websocket messages (bbo and trades channels).
+
+Turns decoded websocket JSON into typed records with prices and sizes already
+converted to fixed-point integers. No I/O, no database access.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from research.marketdata.units import PX_SCALE, SZ_SCALE, to_fixed
+
+DATA_CHANNELS = ("bbo", "trades")
+
+
+class HyperliquidWsError(Exception):
+    """Raised when the websocket reports an error channel message."""
+
+
+@dataclass(frozen=True)
+class BboRecord:
+    coin: str
+    server_time: int
+    bid_px: int | None
+    bid_sz: int | None
+    bid_n: int | None
+    ask_px: int | None
+    ask_sz: int | None
+    ask_n: int | None
+
+
+@dataclass(frozen=True)
+class TradeRecord:
+    coin: str
+    tid: int
+    server_time: int
+    side: str
+    px: int
+    sz: int
+    hash: str | None
+    buyer: str | None
+    seller: str | None
+
+
+def _parse_level(level: dict[str, Any] | None) -> tuple[int | None, int | None, int | None]:
+    """Return (px, sz, n) for one bbo side; a null side yields all None."""
+    if level is None:
+        return None, None, None
+    return (
+        to_fixed(level["px"], PX_SCALE),
+        to_fixed(level["sz"], SZ_SCALE),
+        int(level["n"]),
+    )
+
+
+def _parse_bbo(data: dict[str, Any]) -> BboRecord:
+    bid, ask = data["bbo"]
+    bid_px, bid_sz, bid_n = _parse_level(bid)
+    ask_px, ask_sz, ask_n = _parse_level(ask)
+    return BboRecord(
+        coin=data["coin"],
+        server_time=int(data["time"]),
+        bid_px=bid_px,
+        bid_sz=bid_sz,
+        bid_n=bid_n,
+        ask_px=ask_px,
+        ask_sz=ask_sz,
+        ask_n=ask_n,
+    )
+
+
+def _parse_trade(trade: dict[str, Any]) -> TradeRecord:
+    users = trade.get("users") or []
+    return TradeRecord(
+        coin=trade["coin"],
+        tid=int(trade["tid"]),
+        server_time=int(trade["time"]),
+        side=trade["side"],
+        px=to_fixed(trade["px"], PX_SCALE),
+        sz=to_fixed(trade["sz"], SZ_SCALE),
+        hash=trade.get("hash"),
+        buyer=users[0] if len(users) > 0 else None,
+        seller=users[1] if len(users) > 1 else None,
+    )
+
+
+def parse_message(msg: dict[str, Any]) -> list[BboRecord | TradeRecord]:
+    """Parse one decoded websocket message into records.
+
+    bbo -> one BboRecord; trades -> one TradeRecord per element; error ->
+    raises HyperliquidWsError; any other channel (subscriptionResponse, pong,
+    ...) -> [].
+    """
+    channel = msg.get("channel")
+    if channel == "bbo":
+        return [_parse_bbo(msg["data"])]
+    if channel == "trades":
+        return [_parse_trade(t) for t in msg["data"]]
+    if channel == "error":
+        raise HyperliquidWsError(str(msg.get("data")))
+    return []
