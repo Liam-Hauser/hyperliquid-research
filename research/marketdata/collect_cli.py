@@ -82,6 +82,8 @@ def _database_url() -> str:
         database = make_url(url).database
     except ArgumentError:
         raise SystemExit(f"{DB_URL_ENV} is not a valid database URL") from None
+    if not database:
+        raise SystemExit(f"{DB_URL_ENV} names no database; it must end in /hl_general (see README)")
     if database in DENIED_DATABASES:
         raise SystemExit(f"refusing to collect into database {database!r} ({DB_URL_ENV}); "
                          f"it is on the deny-list {sorted(DENIED_DATABASES)}")
