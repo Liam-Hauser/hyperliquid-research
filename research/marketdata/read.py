@@ -6,11 +6,14 @@ become NaN (including nullable integer columns such as connection_id and bid_n).
 from __future__ import annotations
 
 import pandas as pd
-from sqlalchemy import String, select, tuple_
+from sqlalchemy import String, func, select, tuple_
 from sqlalchemy.orm import Session
 
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Trade
 from research.marketdata.units import PX_SCALE, SZ_SCALE
+
+# server_time (exchange clock) vs Connection.init_time (our clock) tolerance.
+_CLOCK_SKEW_MS = 60_000
 
 # column -> (dtype, fixed-point scale or None)
 _BBO_COLUMNS: dict[str, tuple[str, int | None]] = {
@@ -80,16 +83,41 @@ def bbo_frame(
 
     With ``exclude_subscribe_snapshots`` the first row ever stored for each
     connection_id (the subscribe snapshot, spec section 10.2) is dropped; it is
-    identified over the coin's whole history, not just the window. Rows with a
-    NULL connection_id are always kept."""
+    identified from the connection's start, not just the window. Rows with a
+    NULL connection_id are always kept. connection_id is float64 (NaN if NULL)."""
     coin_id = _coin_id(session, coin)
     query = select(Bbo.id, *(getattr(Bbo, name) for name in _BBO_COLUMNS)).where(
         Bbo.coin_id == coin_id, Bbo.server_time >= start_ms, Bbo.server_time < end_ms
     )
     if exclude_subscribe_snapshots:
+        # Bound the first-row search so its cost follows the window, not the
+        # coin's whole history: only connections seen in the window can have a
+        # snapshot there, a connection's first row precedes end_ms, and it
+        # cannot precede the earliest such connection's start (minus a
+        # clock-skew margin between server_time and our local init_time).
+        window_conns = (
+            select(Bbo.connection_id)
+            .where(
+                Bbo.coin_id == coin_id,
+                Bbo.server_time >= start_ms,
+                Bbo.server_time < end_ms,
+                Bbo.connection_id.is_not(None),
+            )
+            .distinct()
+        )
+        earliest_init = (
+            select(func.min(Connection.init_time))
+            .where(Connection.id.in_(window_conns))
+            .scalar_subquery()
+        )
         first_rows = (
             select(Bbo.id, Bbo.server_time)
-            .where(Bbo.coin_id == coin_id, Bbo.connection_id.is_not(None))
+            .where(
+                Bbo.coin_id == coin_id,
+                Bbo.connection_id.in_(window_conns),
+                Bbo.server_time < end_ms,
+                Bbo.server_time >= earliest_init - _CLOCK_SKEW_MS,
+            )
             .distinct(Bbo.connection_id)
             .order_by(Bbo.connection_id, Bbo.server_time, Bbo.id)
         )
@@ -104,7 +132,7 @@ def bbo_frame(
 
 def trades_frame(session: Session, coin: str, start_ms: int, end_ms: int) -> pd.DataFrame:
     """Trades for native perp `coin` with ``start_ms <= server_time < end_ms``,
-    sorted by (server_time, tid)."""
+    sorted by (server_time, tid). connection_id is float64 (NaN if NULL)."""
     coin_id = _coin_id(session, coin)
     query = (
         select(*(getattr(Trade, name) for name in _TRADES_COLUMNS))

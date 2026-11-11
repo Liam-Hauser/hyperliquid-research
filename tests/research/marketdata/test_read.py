@@ -326,3 +326,53 @@ def test_coverage_empty_run(md_session):
 
     assert list(df.columns) == COVERAGE_COLUMNS
     assert len(df) == 0
+
+
+def test_bbo_frame_snapshot_exclusion_with_window_far_after_connection_start(md_session):
+    coin_id = _asset(md_session)
+    _, (old_conn, new_conn) = _run_conn(md_session, n_conns=2)
+    md_session.get(Connection, old_conn).init_time = 1_000
+    md_session.get(Connection, new_conn).init_time = 600_000
+    side = dict(bid=(100, 1, 1), ask=(101, 1, 1))
+    md_session.add_all(
+        [
+            # old_conn: snapshot and an update long before the window, more inside it.
+            _bbo(coin_id, old_conn, 1_000, **side),
+            _bbo(coin_id, old_conn, 100_000, **side),
+            _bbo(coin_id, old_conn, 500_000, **side),
+            _bbo(coin_id, old_conn, 700_000, **side),
+            # new_conn: starts inside the window, so its first row IS a snapshot.
+            _bbo(coin_id, new_conn, 600_100, **side),
+            _bbo(coin_id, new_conn, 600_200, **side),
+            # past the window end
+            _bbo(coin_id, new_conn, 2_000_000, **side),
+        ]
+    )
+    md_session.commit()
+
+    df = bbo_frame(md_session, "BTC", 400_000, 1_000_000, exclude_subscribe_snapshots=True)
+
+    assert df["server_time"].tolist() == [500_000, 600_200, 700_000]
+    unfiltered = bbo_frame(md_session, "BTC", 400_000, 1_000_000)
+    assert unfiltered["server_time"].tolist() == [500_000, 600_100, 600_200, 700_000]
+
+
+def test_coverage_omits_subscriptions_without_a_coin(md_session):
+    btc = _asset(md_session)
+    run_id, (conn,) = _run_conn(md_session)
+    md_session.add_all(
+        [
+            ConnectionSubscription(
+                connection_id=conn, coin_id=btc, channel="bbo", subscribed_at=1_000
+            ),
+            ConnectionSubscription(
+                connection_id=conn, coin_id=None, channel="userEvents", subscribed_at=1_001
+            ),
+        ]
+    )
+    md_session.commit()
+
+    df = coverage(md_session, run_id)
+
+    assert df["coin"].tolist() == ["BTC"]
+    assert df["channel"].tolist() == ["bbo"]
