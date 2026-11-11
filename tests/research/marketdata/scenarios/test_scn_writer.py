@@ -212,3 +212,28 @@ def test_stop_before_start_is_a_noop_and_submit_after_raises():
     with pytest.raises(RuntimeError):
         writer.submit(BBO, bbo_row(1))
 
+
+def test_thread_exits_after_timeout_spill_once_db_recovers(tmp_path):
+    """stop() times out while the DB is down (rows spilled); when the DB comes back the
+    daemon thread finishes its batch and EXITS within a bounded time (no idle-forever thread)."""
+    db = FakeDb()
+    db.down = True
+    release = threading.Event()
+    in_sleep = threading.Event()
+
+    def sleep(_d):
+        in_sleep.set()
+        release.wait(5)
+
+    writer = BatchWriter(db, max_batch_rows=2, max_batch_age_s=0.01, retry_delays_s=(1,), sleep=sleep,
+                         spill_path=tmp_path / "unwritten.jsonl")
+    writer.start()
+    for i in range(5):
+        writer.submit(BBO, bbo_row(i))
+    assert in_sleep.wait(5)
+    with pytest.raises(TimeoutError):
+        writer.stop(timeout_s=0.1)
+    db.down = False
+    release.set()
+    writer._thread.join(2)
+    assert not writer._thread.is_alive()

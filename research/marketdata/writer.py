@@ -166,6 +166,10 @@ class BatchWriter:
         pending: list[_Item] = []
         first_at = 0.0
         while True:
+            if self._spilled:
+                # stop() timed out and spilled every uncommitted row -- the _STOP
+                # sentinel included -- so nothing is left to do: exit, don't idle.
+                return
             if pending:
                 timeout = max(0.0, first_at + self._max_batch_age_s - time.monotonic())
             else:
