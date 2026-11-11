@@ -100,6 +100,13 @@ class HyperliquidMarketClient:
         """Index 0 is always null (the native dex's placeholder); builder dexes follow."""
         return self._post({"type": "perpDexs"})
 
+    def meta(self, dex: str | None = None) -> dict:
+        """Universe metadata for one dex; `dex` is omitted from the payload for the native perp dex."""
+        payload: dict = {"type": "meta"}
+        if dex is not None:
+            payload["dex"] = dex
+        return self._post(payload)
+
     def meta_and_asset_ctxs(self, dex: str) -> list:
         """[meta, assetCtxs] for one dex. meta["universe"][i] lines up with
         assetCtxs[i]; delisted markets stay in the universe and may lack an

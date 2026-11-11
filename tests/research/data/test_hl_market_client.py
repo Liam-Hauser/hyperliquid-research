@@ -64,3 +64,13 @@ def test_fetch_candles_posts_correct_payload():
     assert request_body["type"] == "candleSnapshot"
     assert request_body["req"]["coin"] == "para:BIRD"
     assert request_body["req"]["interval"] == "1h"
+
+
+def test_meta_payload():
+    client = HyperliquidMarketClient()
+    with requests_mock.Mocker() as m:
+        m.post(BASE_URL, json={"universe": []})
+        assert client.meta() == {"universe": []}
+        client.meta("xyz")
+    assert m.request_history[0].json() == {"type": "meta"}
+    assert m.request_history[1].json() == {"type": "meta", "dex": "xyz"}
