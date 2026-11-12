@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 
 from research.marketdata.schema import Bbo, Trade
-from research.marketdata.writer import BatchWriter
+from research.marketdata.writer import _STOP, BatchWriter
 
 
 class FakeSession:
@@ -88,6 +88,7 @@ def test_batches_by_size_and_flushes_on_stop():
         "failed_attempts": 0,
         "quarantined": 0,
         "alive": False,
+        "spilled": 0,
     }
 
 
@@ -459,3 +460,166 @@ def test_backlog_beyond_max_batch_rows_flushes_back_to_back():
 def test_default_batch_age_is_two_seconds():
     import inspect
     assert inspect.signature(BatchWriter).parameters["max_batch_age_s"].default == 2.0
+
+
+# -- queue cap during database outages ----------------------------------------
+
+
+def _spilled_times(path):
+    if not path.exists():
+        return []
+    return [json.loads(line)["row"]["server_time"]
+            for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _cap_errors(caplog):
+    return [r for r in caplog.records
+            if r.levelname == "ERROR" and "over the cap" in r.getMessage()]
+
+
+def test_queue_over_the_cap_spills_oldest_rows_during_an_outage(tmp_path, caplog):
+    spill = tmp_path / "unwritten.jsonl"
+    sink = FakeSink(failures=4)
+    observed = []
+    feed = iter(range(10, 50))  # rows 0-9 are queued before start; 40 more arrive mid-outage
+
+    def sleep(_delay):
+        # Runs on the writer thread between attempts: record the backlog, then
+        # let the producer add 10 rows while the database is still down.
+        observed.append(writer.stats()["queued"])
+        for i in [next(feed, None) for _ in range(10)]:
+            if i is not None:
+                writer.submit(Bbo.__table__, _bbo_row(i))
+
+    writer = BatchWriter(sink, max_batch_rows=5, max_batch_age_s=0.01, retry_delays_s=(0.01,),
+                         sleep=sleep, spill_path=spill, max_queue_rows=10)
+    for i in range(10):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    with caplog.at_level("ERROR", logger="research.marketdata.writer"):
+        writer.start()
+        for _ in range(500):  # wait until the first outage is over and its rows are settled
+            if writer.stats()["queued"] == 0 and not sink.failures_left:
+                break
+            threading.Event().wait(0.01)
+        assert len(_cap_errors(caplog)) == 1  # one ERROR for the whole first outage
+        first_outage = list(observed)
+        # A second outage is a new episode: one more ERROR.
+        sink.failures_left = 3
+        for i in range(50, 80):
+            writer.submit(Bbo.__table__, _bbo_row(i))
+        writer.stop(timeout_s=10)
+
+    written = [r["server_time"] for r in sink.rows("bbo")]
+    spilled = _spilled_times(spill)
+    stats = writer.stats()
+    assert stats["spilled"] == len(spilled) > 0
+    assert sum(stats["written"].values()) == len(written)
+    assert sorted(written + spilled) == list(range(80))  # every row exactly once
+    assert len(first_outage) >= 4 and max(first_outage) <= 10 + 5  # never above cap + one batch
+    assert len(_cap_errors(caplog)) == 2
+    assert stats["queued"] == 0
+
+
+def test_stop_during_an_over_cap_outage_keeps_the_sentinel(tmp_path):
+    spill = tmp_path / "unwritten.jsonl"
+    sink = FakeSink(failures=10**9)
+    in_sleep = threading.Event()
+    release = threading.Event()
+    sleeps = []
+
+    def sleep(_delay):
+        sleeps.append(_delay)
+        if len(sleeps) == 1:
+            in_sleep.set()
+            assert release.wait(10)
+        elif len(sleeps) == 3:
+            sink.failures_left = 0  # database back after the capped attempt
+
+    writer = BatchWriter(sink, max_batch_rows=5, max_batch_age_s=0.01, retry_delays_s=(0.01,),
+                         sleep=sleep, spill_path=spill, max_queue_rows=10)
+    for i in range(5):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    writer.start()
+    assert in_sleep.wait(10)  # batch 0-4 is being retried
+    for i in range(5, 25):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+
+    stop_errors = []
+
+    def run_stop():
+        try:
+            writer.stop(timeout_s=10)
+        except BaseException as exc:  # asserted below
+            stop_errors.append(exc)
+
+    stopper = threading.Thread(target=run_stop)
+    stopper.start()
+    for _ in range(1000):
+        if writer._stop_requested:
+            break
+        threading.Event().wait(0.01)
+    assert writer._stop_requested
+    # Rows racing stop() can land behind the sentinel; the cap then takes the
+    # sentinel too and must put it back.
+    for i in range(25, 40):
+        writer._queue.put((Bbo.__table__, _bbo_row(i)))
+    release.set()
+    stopper.join(10)
+
+    assert not stopper.is_alive()
+    assert stop_errors == []
+    assert not writer.stats()["alive"]
+    written = [r["server_time"] for r in sink.rows("bbo")]
+    spilled = _spilled_times(spill)
+    assert writer.stats()["spilled"] == len(spilled) > 0
+    assert sorted(written + spilled) == list(range(40))  # all written or spilled, exactly once
+    assert writer.stats()["queued"] == 0
+    assert writer._queue.qsize() == 0
+
+
+def test_cap_and_stop_timeout_spill_each_row_once(tmp_path):
+    """stop() times out while the cap is active: every row is in the spill file
+    exactly once (the in-flight batch may also reach the DB later -- documented)."""
+    spill = tmp_path / "unwritten.jsonl"
+    sink = FakeSink(failures=10**9)
+    in_sleep = threading.Event()
+    release = threading.Event()
+
+    def sleep(_delay):
+        in_sleep.set()
+        release.wait(10)
+        if release.is_set():
+            sink.failures_left = 0  # database back: let the daemon thread finish
+
+    writer = BatchWriter(sink, max_batch_rows=5, max_batch_age_s=0.01, retry_delays_s=(0.01,),
+                         sleep=sleep, spill_path=spill, max_queue_rows=10)
+    for i in range(30):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    writer.start()
+    assert in_sleep.wait(10)  # first failure already capped the backlog
+    capped = writer.stats()["spilled"]
+    assert capped > 0
+    try:
+        with pytest.raises(TimeoutError, match=f"{30 - capped} rows unwritten"):
+            writer.stop(timeout_s=0.2)
+        assert sorted(_spilled_times(spill)) == list(range(30))
+    finally:
+        release.set()
+
+
+def test_no_spill_path_means_no_cap():
+    sink = FakeSink(failures=3)
+    observed = []
+
+    def sleep(_delay):
+        observed.append(writer._queue.qsize() + len(writer._in_flight))
+
+    writer = BatchWriter(sink, max_batch_rows=5, max_batch_age_s=0.01, retry_delays_s=(0.01,),
+                         sleep=sleep, max_queue_rows=10)
+    for i in range(50):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    writer.start()
+    writer.stop(timeout_s=10)
+    assert sorted(r["server_time"] for r in sink.rows("bbo")) == list(range(50))
+    assert writer.stats()["spilled"] == 0
+    assert len(observed) == 3 and min(observed) >= 50  # nothing was taken off the queue

@@ -19,6 +19,14 @@ commit a spilled batch afterwards, so a spill file can contain rows that are
 already in the database; ``reload_jsonl`` re-inserts with ON CONFLICT DO
 NOTHING, so trades dedupe by primary key on reload (bbo rows would duplicate).
 
+Queue cap during a long outage: with a ``spill_path``, whenever a transient
+failure leaves more than ``max_queue_rows`` rows queued, the writer thread moves
+the oldest queued rows (down to half the cap) to the spill file before its next
+retry, so memory stays bounded for weeks-long outages. The batch being retried
+is never spilled, and a spilled row is never written to the database by this
+writer, so each row ends up in exactly one place (reload the file with
+``reload_jsonl``). Without a ``spill_path`` there is no cap: nothing is dropped.
+
 Known limitation: if a commit succeeds server-side but the connection drops
 before the acknowledgement arrives, the retry re-inserts the batch. `trades`
 dedupes on its primary key, but `bbo` rows get a fresh identity id, so that
@@ -116,6 +124,7 @@ class BatchWriter:
         sleep: Callable[[float], None] = time.sleep,
         quarantine_path: str | os.PathLike | None = None,
         spill_path: str | os.PathLike | None = None,
+        max_queue_rows: int = 1_000_000,
     ) -> None:
         if not retry_delays_s:
             raise ValueError("retry_delays_s must not be empty")
@@ -127,6 +136,7 @@ class BatchWriter:
         self._sleep = sleep
         self._quarantine_path = quarantine_path
         self._spill_path = spill_path
+        self._max_queue_rows = max_queue_rows
 
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
@@ -143,6 +153,9 @@ class BatchWriter:
         self._spilled = False  # guarded by _lock; set once stop() spilled the backlog
         self._spill_lock = threading.Lock()  # serialises appends to spill_path
         self._last_warn = float("-inf")
+        self._cap_spilled = 0  # guarded by _lock; rows moved to spill_path by the queue cap
+        self._cap_moving = 0  # guarded by _lock; rows taken by the cap, not yet in the file
+        self._cap_logged = False  # writer thread only; the cap ERROR was logged this outage
 
     def submit(self, table: Table, row: dict[str, Any]) -> None:
         """Thread-safe and non-blocking (the queue is unbounded)."""
@@ -189,11 +202,12 @@ class BatchWriter:
     def stats(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "queued": self._queue.qsize() + len(self._in_flight),
+                "queued": self._queue.qsize() + len(self._in_flight) + self._cap_moving,
                 "written": dict(self._written),
                 "failed_attempts": self._failed_attempts,
                 "quarantined": self._quarantined,
                 "alive": self._thread is not None and self._thread.is_alive(),
+                "spilled": self._cap_spilled,
             }
 
     # -- writer thread ---------------------------------------------------
@@ -326,9 +340,11 @@ class BatchWriter:
                     self._queue.qsize(),
                     delay,
                 )
+                self._cap_queue()
                 self._sleep(delay)
                 continue
             self._close(session)
+            self._cap_logged = False  # a write succeeded: the outage episode is over
             return None
 
     def _record_written(
@@ -388,6 +404,60 @@ class BatchWriter:
         if late:
             self._write_spill([item])
 
+    def _cap_queue(self) -> None:
+        """Writer thread, between retries: spill the oldest queued rows while the
+        queue is over max_queue_rows. Each item leaves the queue exactly once
+        (SimpleQueue.get), so a row taken here is never also taken by
+        _spill_remaining or the writer loop; a taken _STOP is put back."""
+        if self._spill_path is None or self._queue.qsize() <= self._max_queue_rows:
+            return
+        target = self._max_queue_rows // 2
+        rows: list[_Item] = []
+        stop_taken = False
+        with self._lock:
+            if self._spilled:  # stop() already spilled the backlog
+                return
+            while self._queue.qsize() > target:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is _STOP:
+                    stop_taken = True
+                else:
+                    rows.append(item)
+            self._cap_moving = len(rows)  # still counted as queued until on disk
+        written = False
+        try:
+            if rows:
+                self._append_spill(rows)
+            written = True
+        except Exception:
+            logger.exception("could not write spill file %s; keeping %d rows queued",
+                             self._spill_path, len(rows))
+        with self._lock:
+            self._cap_moving = 0
+            if written:
+                self._cap_spilled += len(rows)
+            else:
+                for item in rows:  # never drop: back into the queue (order is irrelevant)
+                    self._queue.put(item)
+            if stop_taken:  # after the rows, so stop() still flushes everything
+                self._queue.put(_STOP)
+        if not written or not rows:
+            return
+        if not self._cap_logged:
+            self._cap_logged = True
+            logger.error(
+                "writer queue over the cap (%d rows) during a database outage; spilled the "
+                "oldest %d rows to %s (reload with reload_jsonl); further spills this outage "
+                "are logged at WARNING",
+                self._max_queue_rows, len(rows), self._spill_path,
+            )
+        else:
+            logger.warning("writer queue over the cap: spilled %d more rows to %s",
+                           len(rows), self._spill_path)
+
     # -- spill (runs on the thread that called stop()) ---------------------
 
     def _spill_remaining(self) -> int:
@@ -406,13 +476,17 @@ class BatchWriter:
             self._write_spill(rows)
         return len(rows)
 
+    def _append_spill(self, rows: list[_Item]) -> None:
+        """Append rows to spill_path as JSON lines; raises on failure."""
+        with self._spill_lock, open(self._spill_path, "a", encoding="utf-8") as f:
+            for table, row in rows:
+                f.write(json.dumps({"table": table.name, "row": row}, default=repr) + "\n")
+            f.flush()
+
     def _write_spill(self, rows: list[_Item]) -> None:
         if self._spill_path is not None:
             try:
-                with self._spill_lock, open(self._spill_path, "a", encoding="utf-8") as f:
-                    for table, row in rows:
-                        f.write(json.dumps({"table": table.name, "row": row}, default=repr) + "\n")
-                    f.flush()
+                self._append_spill(rows)
                 logger.error("spilled %d unwritten rows to %s", len(rows), self._spill_path)
                 return
             except Exception:
