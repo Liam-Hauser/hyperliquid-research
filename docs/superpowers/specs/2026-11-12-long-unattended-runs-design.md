@@ -73,16 +73,8 @@ STOP file), and optional **read-only** access from the main laptop over the LAN 
 pg_hba for the home subnet with scram, Windows Firewall rule for 5432 on the Private profile, a
 read-only role) — never exposing Postgres to the internet.
 
-**R11 Phone notifications from anywhere (iPhone).** `collect --notify-url URL` (and the supervisor's
-`-NotifyUrl`) posts short plain-text messages to an ntfy topic URL (e.g. `https://ntfy.sh/<long random
-topic>`; the free ntfy iPhone app subscribes to it; only outbound HTTPS, no ports opened). Messages:
-run started (coins, until), run ended (reason, totals), supervisor restart (exit code), websocket down
-for more than 2 minutes and when it recovers, ERROR-level log events (at most one per 15 minutes, with a
-count of suppressed ones), disk-guard warn/stop, writer spilling, and a heartbeat **every hour** (default, the user's
-choice; `--notify-every-hours`) with uptime, coin count, rows written, reconnects, errors, disk free. Sending
-runs on its own thread with a short timeout and a bounded queue: a slow or unreachable ntfy never
-affects collection, and failures are logged once. Messages contain no personal data or secrets. The
-setup guide covers creating the topic and installing the app.
+**R11 (removed 2026-11-12).** Phone push notifications (ntfy) were dropped: the user does not use phone
+notifications. Phone check-in is R14 instead.
 
 **R12 Secure, fast remote operation.** The server is reachable only over **Tailscale** (WireGuard
 mesh; no router port forwarding, nothing exposed to the internet). Remote shell is **OpenSSH Server**
@@ -100,6 +92,38 @@ writes the dashboard snapshot (the same data the in-process dashboard shows) eve
 It marks the view red ("STALE") when the file is older than 10 s, and it never writes anything the
 collector reads. Writing the file must cost the collector negligible CPU (< 0.1 % of one core at 300
 coins).
+
+**R14 Phone/browser status page, private to Tailscale.** `research.cli status-page [--host H]
+[--port 8787] [--status-file logs/status.json]` serves a small read-only HTML page (auto-refresh every
+10 s) and `/status.json` built from the R13 status file: state, uptime, until, coins, rows written,
+rates, reconnects/outages, errors, disk free, collector CPU/memory, the coin table. Python standard
+library only. It binds only to loopback or a Tailscale address (100.64.0.0/10) and refuses anything
+else; it reads only the status file (no database, no writes). It runs as its own process (its own
+scheduled task), so it can never affect collection. The website the server also hosts (unrelated) is not touched.
+
+**R15 Resource use is measured on the server and recorded.** `scripts/measure_collector.ps1` runs a
+10-minute collection with the real coin count and reports collector and Postgres CPU (% of one core and
+of the machine), memory, disk write rate and free disk, next to total machine load (which includes the
+website). The collector's per-minute status line also records its own CPU % and memory, so weeks of
+logs are a resource history.
+
+**R16 Collection has priority.** Data collection matters more than the co-hosted website. The
+supervisor starts the collector at Normal priority by default and accepts `-Priority AboveNormal`; it
+never lowers the collector and never changes other processes. The guide shows how the user can lower
+the website's priority if needed.
+
+**R17 Setup is done by a Claude agent.** As much of the server setup as possible is performed by a
+Claude agent working on the server. The setup document (R9) is therefore an **agent runbook**: every
+step has the exact command, a check command with its expected result, and what to do on failure; steps
+are idempotent so the agent can resume. Steps only a human can do are marked `HUMAN STEP` and kept to
+a minimum (BIOS power setting, Tailscale browser login, choosing/typing passwords, UAC approvals,
+providing the SSH public key); the agent stops there and tells the user exactly what to do. Agent
+rules: never expose a port to the internet, never touch the co-hosted website/tunnel,
+never print or commit secrets, ask before rebooting, run tests only against `hl_general_test`.
+`scripts/doctor.ps1` verifies the whole setup (versions, services, databases + TimescaleDB, SSH and
+firewall rules, Tailscale, scheduled tasks, free disk, status-file freshness) with a PASS/FAIL line per
+check and a non-zero exit code on any FAIL; it is the agent's definition of done and a later health
+check.
 
 **R10 Delivery.** Everything merged to `main` and pushed, with the full test suite green.
 
