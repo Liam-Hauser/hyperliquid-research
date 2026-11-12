@@ -1,6 +1,7 @@
-"""Export one finished collection run to portable files for someone without our database.
+"""Export one finished collection run, or any time range across runs, to portable files for someone
+without our database.
 
-    export/run_<id>/
+    export/run_<id>/     (or export/<start>_<end>/ for a range)
       bbo.parquet       every stored best-bid/offer change of the run (+ is_snapshot flag)
       trades.parquet    every trade received on the run's connections
       coverage.csv      when each (coin, channel) was actually being collected -> gaps
@@ -9,7 +10,10 @@
 
 Prices and sizes are float64 in normal units (stored as exact 1e-8 fixed point; the float is the
 nearest double). Times are epoch milliseconds, UTC. Rows are read in chunks, so memory stays flat
-however large the run is. The run must have ended (an active run would export a moving target).
+however large the run is. Every run involved must have ended (an active run would export a moving
+target). A range ``[start, end)`` takes the rows whose ``server_time`` lies in it from every
+connection of every run that overlaps it; ``coverage.csv`` is clipped to it, so the time between two
+runs shows up as a gap.
 """
 
 from __future__ import annotations
@@ -35,7 +39,7 @@ _SELECTION_LINE = re.compile(r"\]\s{3}(\S+)\s+(native|hip3)\s+\$([\d,]+)\s*$")
 
 @dataclass(frozen=True)
 class ExportSummary:
-    run_id: int
+    run_ids: list[int]
     out_dir: Path
     coins: int
     bbo_rows: int
@@ -101,15 +105,71 @@ def _scaled(values: list[int | None], scale: int):
 EXPORT_FILES = ("bbo.parquet", "trades.parquet", "coverage.csv", "coins.csv", "README.md")
 
 
+@dataclass(frozen=True)
+class _Scope:
+    """What one export covers: runs, their connections, optional ``[start_ms, end_ms)`` bounds."""
+    runs: dict[int, Run]
+    conns: dict[int, Connection]
+    start_ms: int | None            # None: the whole run, unclipped (a run export)
+    end_ms: int | None
+    label: str                      # "run 7" / "runs 7, 9 in the range", for messages
+    selection_run_id: int           # the run whose log holds the volume-at-selection block
+
+
+def _connection_end(conn: Connection, run: Run) -> int:
+    return conn.ended_time if conn.ended_time is not None else run.ended_time
+
+
 def export_run(session_factory, run_id: int, out_dir: str | Path, **kwargs) -> ExportSummary:
     """Write the run's data to ``out_dir`` (created; existing export files are overwritten).
 
     ``coins`` limits the export to those coins; ``stablecoins`` maps dex prefix -> stablecoin
     ("" = native), as from ``inventory.load_stablecoins`` (unknown coins get a blank).
     If anything fails, the export's files are removed: never a half export that looks complete."""
-    out = Path(out_dir)
+    def scope(session) -> _Scope:
+        run = session.get(Run, run_id)
+        if run is None:
+            raise ValueError(f"run {run_id} does not exist")
+        if run.ended_time is None:
+            raise ValueError(f"run {run_id} is still running (or crashed without closing); export it after it ends")
+        conns = {c.id: c for c in session.scalars(select(Connection).where(Connection.run_id == run_id))}
+        return _Scope({run.id: run}, conns, None, None, f"run {run_id}", run_id)
+    return _guarded(session_factory, scope, Path(out_dir), **kwargs)
+
+
+def export_range(session_factory, start_ms: int, end_ms: int, out_dir: str | Path, **kwargs) -> ExportSummary:
+    """Write every row with ``start_ms <= server_time < end_ms`` of every run overlapping that range.
+
+    Refused (ValueError) when ``end_ms <= start_ms``, when no connection overlaps the range, or when an
+    overlapping run is still active. ``selection_file`` (a campaign's selection CSV) supplies the 24 h
+    volume at selection; without it the earliest run's log is read. Other options as `export_run`."""
+    if end_ms <= start_ms:
+        raise ValueError(f"the end ({_utc(end_ms)}) must be after the start ({_utc(start_ms)})")
+
+    def scope(session) -> _Scope:
+        runs = {r.id: r for r in session.scalars(
+            select(Run).where(Run.init_time < end_ms, Run.ended_time.is_(None) | (Run.ended_time > start_ms))
+            .order_by(Run.init_time, Run.id))}
+        for run in runs.values():
+            if run.ended_time is None:
+                raise ValueError(f"run {run.id} is still running (or crashed without closing) and overlaps "
+                                 f"the range; export a range that ends before it started, or after it ends")
+        conns = {c.id: c for c in session.scalars(
+            select(Connection).where(Connection.run_id.in_(list(runs) or [-1])).order_by(Connection.id))
+            if c.init_time < end_ms and _connection_end(c, runs[c.run_id]) > start_ms}
+        if not conns:
+            raise ValueError(f"no collected data between {_utc(start_ms)} and {_utc(end_ms)} UTC "
+                             f"(no run has a connection in that range)")
+        used = {c.run_id for c in conns.values()}
+        runs = {i: r for i, r in runs.items() if i in used}       # still ordered by start time
+        return _Scope(runs, conns, start_ms, end_ms, f"runs {', '.join(map(str, runs))} in the range",
+                      next(iter(runs)))
+    return _guarded(session_factory, scope, Path(out_dir), **kwargs)
+
+
+def _guarded(session_factory, scope_fn, out: Path, **kwargs) -> ExportSummary:
     try:
-        return _export_run(session_factory, run_id, out, **kwargs)
+        return _export(session_factory, scope_fn, out, **kwargs)
     except BaseException:
         for name in EXPORT_FILES:
             try:
@@ -119,20 +179,22 @@ def export_run(session_factory, run_id: int, out_dir: str | Path, **kwargs) -> E
         raise
 
 
-def _export_run(session_factory, run_id: int, out: Path, *, coins: list[str] | None = None,
-                log_dir: str | Path = "logs", stablecoins: dict[str, str] | None = None,
-                chunk_rows: int = CHUNK_ROWS, make_zip: bool = False,
-                progress: Callable[[str], None] = lambda _msg: None) -> ExportSummary:
+def _selection_volumes(scope: _Scope, selection_file, log_dir) -> dict[str, float]:
+    if selection_file is not None:
+        from research.marketdata.selection import read_selection
+        return {r.coin: r.day_ntl_vlm for r in read_selection(selection_file) if r.day_ntl_vlm is not None}
+    return selection_from_logs(scope.selection_run_id, log_dir)
+
+
+def _export(session_factory, scope_fn, out: Path, *, selection_file: str | Path | None = None,
+            coins: list[str] | None = None, log_dir: str | Path = "logs",
+            stablecoins: dict[str, str] | None = None, chunk_rows: int = CHUNK_ROWS, make_zip: bool = False,
+            progress: Callable[[str], None] = lambda _msg: None) -> ExportSummary:
     import pyarrow as pa
 
-    out.mkdir(parents=True, exist_ok=True)
     with session_factory() as session:
-        run = session.get(Run, run_id)
-        if run is None:
-            raise ValueError(f"run {run_id} does not exist")
-        if run.ended_time is None:
-            raise ValueError(f"run {run_id} is still running (or crashed without closing); export it after it ends")
-        conns = {c.id: c for c in session.scalars(select(Connection).where(Connection.run_id == run_id))}
+        scope = scope_fn(session)
+        runs, conns, lo_ms, hi_ms = scope.runs, scope.conns, scope.start_ms, scope.end_ms
         subs = session.execute(
             select(Asset.id, Asset.name, Asset.asset_type, Asset.sz_decimals, ConnectionSubscription.channel,
                    ConnectionSubscription.connection_id, ConnectionSubscription.subscribed_at,
@@ -141,29 +203,42 @@ def _export_run(session_factory, run_id: int, out: Path, *, coins: list[str] | N
             .where(ConnectionSubscription.connection_id.in_(list(conns) or [-1]))
             .order_by(Asset.name, ConnectionSubscription.subscribed_at)
         ).all()
-    assets = {s.id: (s.name, s.asset_type, s.sz_decimals) for s in subs}
+    out.mkdir(parents=True, exist_ok=True)
+
+    def collecting(s) -> tuple[int, int] | None:
+        """The subscription's collecting interval, clipped to the range; None if outside it."""
+        conn = conns[s.connection_id]
+        begin = s.subscribed_at
+        end = s.unsubscribed_at if s.unsubscribed_at is not None else _connection_end(conn, runs[conn.run_id])
+        if lo_ms is not None:
+            begin, end = max(begin, lo_ms), min(end, hi_ms)
+            if end <= begin:
+                return None
+        return begin, end
+
+    kept = [(s, iv) for s in subs if (iv := collecting(s)) is not None]
+    assets = {s.id: (s.name, s.asset_type, s.sz_decimals) for s, _ in kept}
     if coins is not None:
         wanted = set(coins)
         missing = wanted - {a[0] for a in assets.values()}
         if missing:
-            raise ValueError(f"not in run {run_id}: {', '.join(sorted(missing))}")
+            raise ValueError(f"not in {scope.label}: {', '.join(sorted(missing))}")
         assets = {k: v for k, v in assets.items() if v[0] in wanted}
     coin_ids = list(assets)
     conn_ids = list(conns)
     name_of = {k: v[0] for k, v in assets.items()}
+    in_range = (lambda col: [col >= lo_ms, col < hi_ms]) if lo_ms is not None else (lambda col: [])
 
     # -- coverage.csv ----------------------------------------------------------------------------
     intervals: dict[str, list[tuple[int, int]]] = {}
     with open(out / "coverage.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["coin", "channel", "connection_id", "start_ms", "end_ms", "start_utc", "end_utc"])
-        for s in subs:
+        for s, (begin, end) in kept:
             if s.id not in assets:
                 continue
-            conn = conns[s.connection_id]
-            end = s.unsubscribed_at if s.unsubscribed_at is not None else (conn.ended_time or run.ended_time)
-            w.writerow([s.name, s.channel, s.connection_id, s.subscribed_at, end, _utc(s.subscribed_at), _utc(end)])
-            intervals.setdefault(s.name, []).append((s.subscribed_at, end))
+            w.writerow([s.name, s.channel, s.connection_id, begin, end, _utc(begin), _utc(end)])
+            intervals.setdefault(s.name, []).append((begin, end))
 
     counts = {"bbo": {}, "trades": {}}
     bounds: dict[str, list[int]] = {}
@@ -196,7 +271,8 @@ def _export_run(session_factory, run_id: int, out: Path, *, coins: list[str] | N
             {"conns": conn_ids or [-1], "coins": coin_ids or [-1]}).scalars())
         query = (select(Bbo.id, Bbo.coin_id, Bbo.server_time, Bbo.local_recv_time, Bbo.connection_id,
                         Bbo.bid_px, Bbo.bid_sz, Bbo.bid_n, Bbo.ask_px, Bbo.ask_sz, Bbo.ask_n)
-                 .where(Bbo.connection_id.in_(conn_ids or [-1]), Bbo.coin_id.in_(coin_ids or [-1]))
+                 .where(Bbo.connection_id.in_(conn_ids or [-1]), Bbo.coin_id.in_(coin_ids or [-1]),
+                        *in_range(Bbo.server_time))
                  .order_by(Bbo.coin_id, Bbo.server_time, Bbo.id))
         writer = _parquet_writer(out / "bbo.parquet", bbo_schema)
         try:
@@ -228,7 +304,8 @@ def _export_run(session_factory, run_id: int, out: Path, *, coins: list[str] | N
         query = (select(Trade.coin_id, Trade.tid, Trade.server_time, Trade.local_recv_time, Trade.connection_id,
                         Trade.side, Trade.px, Trade.sz, Trade.hash, Trade.buyer, Trade.seller,
                         Trade.mid_at_recv, Trade.best_bid_at_recv, Trade.best_ask_at_recv)
-                 .where(Trade.connection_id.in_(conn_ids or [-1]), Trade.coin_id.in_(coin_ids or [-1]))
+                 .where(Trade.connection_id.in_(conn_ids or [-1]), Trade.coin_id.in_(coin_ids or [-1]),
+                        *in_range(Trade.server_time))
                  .order_by(Trade.coin_id, Trade.server_time, Trade.tid))
         writer = _parquet_writer(out / "trades.parquet", trade_schema)
         try:
@@ -251,7 +328,7 @@ def _export_run(session_factory, run_id: int, out: Path, *, coins: list[str] | N
             writer.close()
 
     # -- coins.csv -------------------------------------------------------------------------------
-    picked = selection_from_logs(run_id, log_dir)
+    picked = _selection_volumes(scope, selection_file, log_dir)
     stable = stablecoins or {}
     with open(out / "coins.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
@@ -267,22 +344,40 @@ def _export_run(session_factory, run_id: int, out: Path, *, coins: list[str] | N
                         round(sum(e - s for s, e in merged) / 60_000, 1), max(0, len(merged) - 1),
                         "" if name not in picked else f"{picked[name]:.0f}"])
 
-    summary = ExportSummary(run_id, out, len(assets), sum(counts["bbo"].values()), sum(counts["trades"].values()))
-    (out / "README.md").write_text(_readme(run, summary, conns), encoding="utf-8")
+    summary = ExportSummary(list(runs), out, len(assets), sum(counts["bbo"].values()),
+                            sum(counts["trades"].values()))
+    (out / "README.md").write_text(_readme(scope, summary), encoding="utf-8")
     if make_zip:
         archive = Path(shutil.make_archive(str(out), "zip", root_dir=out.parent, base_dir=out.name))
         summary = ExportSummary(**{**summary.__dict__, "zip_path": archive})
     return summary
 
 
-def _readme(run: Run, s: ExportSummary, conns: dict[int, Connection]) -> str:
-    reconnects = max(0, len(conns) - 1)
-    return f"""# Hyperliquid market data — run {s.run_id}
+def _readme(scope: _Scope, s: ExportSummary) -> str:
+    runs, conns = list(scope.runs.values()), scope.conns
+    if scope.start_ms is None:
+        run = runs[0]
+        title = f"run {run.id}"
+        span = (f"from {_utc(run.init_time)} to {_utc(run.ended_time)} UTC "
+                f"({(run.ended_time - run.init_time) / 3_600_000:.2f} h)")
+        reconnects = max(0, len(conns) - 1)
+        notes = f"Run notes: `{run.notes or ''}`"
+    else:
+        ids = ", ".join(str(r.id) for r in runs)
+        title = f"runs {ids}, {_utc(scope.start_ms)} to {_utc(scope.end_ms)} UTC"
+        span = (f"from {_utc(scope.start_ms)} to {_utc(scope.end_ms)} UTC "
+                f"({(scope.end_ms - scope.start_ms) / 3_600_000:.2f} h, end excluded), taken from "
+                f"{len(runs)} run(s): {ids}")
+        reconnects = max(0, len(conns) - len(runs))
+        notes = "Run notes: " + "; ".join(f"run {r.id} `{r.notes or ''}`" for r in runs)
+        if len(runs) > 1:
+            notes += ("\n\nThe collector was restarted between runs: the time between one run's end and the "
+                      "next run's start is a **gap** (see `coverage.csv`; `gaps` in `coins.csv` counts it).")
+    return f"""# Hyperliquid market data — {title}
 
-Collected from Hyperliquid's public websocket (`bbo` and `trades` channels) from
-{_utc(run.init_time)} to {_utc(run.ended_time)} UTC ({(run.ended_time - run.init_time) / 3_600_000:.2f} h),
+Collected from Hyperliquid's public websocket (`bbo` and `trades` channels) {span},
 {s.coins} coins, {s.bbo_rows:,} best-bid/offer rows, {s.trade_rows:,} trades, {reconnects} reconnect(s).
-Run notes: `{run.notes or ''}`
+{notes}
 
 ## Files
 

@@ -175,6 +175,17 @@ intervals/gaps, `coins.csv` with per-coin counts and the 24 h volume at selectio
 coins. Expect ~12-15 bytes per bbo row (6 h of the ~200 sub-$1M perps: ~85 MB). Opens with
 `pandas.read_parquet`, polars or DuckDB. The run must have ended.
 
+A campaign spans several runs (every restart is a new run), so export by time instead:
+
+```
+python -m research.cli export --start 2026-11-12T10:00 --end 2026-11-26T10:00 --selection-file selection.csv
+```
+
+Times are UTC unless they carry an offset; `[start, end)` takes the rows from every run overlapping it into
+`export/<start>_<end>/`, `coverage.csv` is clipped to the range and the time between runs counts as a gap
+(`gaps` in `coins.csv`). Every run in the range must have ended; the volumes come from `--selection-file`,
+else from the earliest run's log.
+
 **Resource use** (measured 2026-11-12 on this laptop):
 
 | load | collector CPU (one core) | notes |
