@@ -7,3 +7,6 @@ logs/
 venv/
 data/trades/
 screen_output/
+
+# research.cli export output
+export/

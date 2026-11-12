@@ -162,6 +162,19 @@ times the pair's live mid). **Stored prices are never converted**; to convert hi
 its pair's `bbo_frame`. Stablecoin pairs are always listed last. (As of 2026-11-12 every market on those dexes is
 delisted, so today all live perps are USDC-priced.)
 
+**Sharing a run.** Export one finished run to portable files (Parquet + CSV + a README explaining how to
+read them), e.g. to send to someone without this database:
+
+```
+python -m research.cli export --run 17 --zip
+```
+
+This writes `export/run_17/` (`bbo.parquet`, `trades.parquet`, `coverage.csv` with the collection
+intervals/gaps, `coins.csv` with per-coin counts and the 24 h volume at selection, `README.md`) and
+`export/run_17.zip`. Prices/sizes are floats in normal units, times epoch ms UTC; `--coins A,B` limits the
+coins. Expect ~12-15 bytes per bbo row (6 h of the ~200 sub-$1M perps: ~85 MB). Opens with
+`pandas.read_parquet`, polars or DuckDB. The run must have ended.
+
 **Resource use** (measured 2026-11-12 on this laptop):
 
 | load | collector CPU (one core) | notes |

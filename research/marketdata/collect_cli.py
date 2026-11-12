@@ -137,6 +137,43 @@ def add_collect_parser(subparsers) -> None:
                    help=f"comma-separated subset of {','.join(DATA_CHANNELS)} (default: all)")
 
 
+def add_export_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "export", help="write one finished run to Parquet/CSV files with a README (to share the data)")
+    p.add_argument("--run", type=int, required=True, help="run id (see the data overview or the run's log)")
+    p.add_argument("--out", default=None, help="output folder (default: export/run_<id>)")
+    p.add_argument("--coins", type=_coin_list, default=None, help="only these coins (default: all in the run)")
+    p.add_argument("--zip", action="store_true", help="also pack the folder into one .zip next to it")
+
+
+def run_export(args) -> None:
+    """Read-only export of a finished run (see research.marketdata.export)."""
+    from research.marketdata.export import export_run
+    from research.marketdata.inventory import load_stablecoins
+    url = os.environ.get(DB_URL_ENV)
+    if not url:
+        raise SystemExit(f"{DB_URL_ENV} is not set; point it at the hl_general database (see README)")
+    session_factory = sessionmaker(bind=create_engine(url, pool_pre_ping=True), expire_on_commit=False)
+    try:
+        stablecoins = load_stablecoins(HyperliquidMarketClient(max_retries=2, min_interval_s=0.2))
+    except Exception as exc:  # noqa: BLE001 - only fills the stablecoin column
+        print(f"(stablecoin lookup failed: {exc}; that column stays blank)", file=sys.stderr)
+        stablecoins = {}
+    out = args.out or f"export/run_{args.run}"
+    try:
+        summary = export_run(session_factory, args.run, out, coins=args.coins, stablecoins=stablecoins,
+                             make_zip=args.zip,
+                             progress=lambda msg: print("\r  " + msg + "   ", end="", file=sys.stderr, flush=True))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    print(file=sys.stderr)
+    size = sum(f.stat().st_size for f in summary.out_dir.iterdir()) / 2**20
+    print(f"run {summary.run_id}: {summary.coins} coins, {summary.bbo_rows:,} bbo rows, "
+          f"{summary.trade_rows:,} trades -> {summary.out_dir} ({size:.1f} MB)")
+    if summary.zip_path is not None:
+        print(f"zip: {summary.zip_path} ({summary.zip_path.stat().st_size / 2**20:.1f} MB)")
+
+
 def add_inventory_parser(subparsers) -> None:
     subparsers.add_parser(
         "inventory", help="show what market data is in MARKET_DATA_DATABASE_URL (per coin: how much, when)")
