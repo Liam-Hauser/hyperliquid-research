@@ -69,24 +69,24 @@ def test_bad_hours_rejected(monkeypatch, hours):
     cls.assert_not_called()
 
 
-@pytest.mark.parametrize("hours", ["inf", "-inf", "Infinity", "nan", "168.0001", "1000"])
+@pytest.mark.parametrize("hours", ["inf", "-inf", "Infinity", "nan", "744.0001", "1000"])
 def test_infinite_or_over_a_week_hours_rejected(monkeypatch, capsys, hours):
-    """--hours must be finite and at most 168 (one week): otherwise exit 2 with a clear message."""
+    """--hours must be finite and at most 744 (31 days): otherwise exit 2 with a clear message."""
     monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
     with pytest.raises(SystemExit) as exc:
         _collect(["--coins", "BTC", "--hours", hours])
     assert exc.value.code == 2
     err = capsys.readouterr().err
     assert "--hours" in err
-    if hours in ("168.0001", "1000"):
-        assert "168" in err
+    if hours in ("744.0001", "1000"):
+        assert "744" in err
 
 
-def test_one_week_is_the_maximum(monkeypatch):
-    """--hours 168 is accepted (exactly one week)."""
+def test_31_days_is_the_maximum(monkeypatch):
+    """--hours 744 is accepted (exactly 31 days)."""
     monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    _args, kwargs = _collect(["--coins", "BTC", "--hours", "168"])
-    assert kwargs["duration_s"] == 168 * 3600
+    _args, kwargs = _collect(["--coins", "BTC", "--hours", "744"])
+    assert kwargs["duration_s"] == 744 * 3600
 
 
 @pytest.mark.parametrize("channels, bad", [("l2Book", "l2Book"), ("bbo,BBO", "BBO"), ("trade", "trade"),

@@ -16,6 +16,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
@@ -38,8 +39,10 @@ DB_URL_ENV = "MARKET_DATA_DATABASE_URL"
 DENIED_DATABASES = frozenset({
     "mm_test", "mm_test_pytest", "research_test", "perp_pairs", "perp_pairs_test", "hl_general_test",
 })
-# Sanity cap on --hours: one week.
-MAX_HOURS = 168.0
+# Sanity cap on a run's length (--hours or --until): 31 days.
+MAX_HOURS = 744.0
+LOG_KEEP_DAYS = 30
+LOCK_NAME = "collect.lock"
 LOG_FORMAT = "%(asctime)sZ %(levelname)s %(name)s [%(threadName)s] %(message)s"
 
 logger = logging.getLogger(__name__)
@@ -72,8 +75,110 @@ def _hours(value: str) -> float:
         raise argparse.ArgumentTypeError(f"must be a finite number > 0, got {value}")
     if number > MAX_HOURS:
         raise argparse.ArgumentTypeError(
-            f"must be at most {MAX_HOURS:g} (one week), got {value}; start a new run instead")
+            f"must be at most {MAX_HOURS:g} (31 days), got {value}; start a new run instead")
     return number
+
+
+def _until(value: str) -> datetime:
+    """An end time like 2026-11-26T12:00 or "2026-11-26 12:00" (UTC unless it carries an offset/Z)."""
+    text = value.strip().replace(" ", "T")
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"not a date/time: {value!r} (use e.g. 2026-11-26T12:00, UTC)") from None
+    return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
+
+
+def _duration_s(args, now: datetime) -> float:
+    """Seconds to collect: --hours, or the time left until --until (refused if past or too far)."""
+    if args.until is None:
+        return args.hours * 3600
+    left = (args.until - now).total_seconds()
+    if left < 60:
+        raise SystemExit(f"--until {args.until:%Y-%m-%d %H:%M} UTC is past (or under a minute away): "
+                         "nothing to collect")
+    if left > MAX_HOURS * 3600:
+        raise SystemExit(f"--until is more than {MAX_HOURS:g} hours (31 days) away")
+    return left
+
+
+class _InstanceLock:
+    """Exclusive lock file: one collector per machine (two would double the websocket subscriptions
+    and break Hyperliquid's per-IP limit). Released when the process ends, even on a crash."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._fh = None
+
+    def acquire(self) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.path, "a+")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        self._fh = fh
+        return True
+
+    def release(self) -> None:
+        if self._fh is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self._fh.seek(0)
+                msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        self._fh.close()
+        self._fh = None
+
+
+class DailyFileHandler(logging.FileHandler):
+    """Log file per UTC day without renaming open files (a rename fails on Windows while another
+    program, e.g. ``Get-Content -Wait``, has the file open). The first file is ``<base>.log``,
+    later days ``<base>.<YYYY-MM-DD>.log``; files of this run older than ``keep_days`` are deleted."""
+
+    def __init__(self, path: Path, keep_days: int = LOG_KEEP_DAYS,
+                 today: "Callable[[], str] | None" = None) -> None:
+        self._base = Path(path)
+        self._keep_days = keep_days
+        self._today = today or (lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+        self._day = self._today()
+        super().__init__(self._base, encoding="utf-8")
+
+    def emit(self, record: logging.LogRecord) -> None:
+        day = self._today()
+        if day != self._day:
+            self._day = day
+            self.acquire()
+            try:
+                if self.stream is not None:
+                    self.stream.close()
+                    self.stream = None
+                self.baseFilename = str(self._base.with_name(f"{self._base.stem}.{day}{self._base.suffix}"))
+                self._prune()
+            finally:
+                self.release()
+        super().emit(record)
+
+    def _prune(self) -> None:
+        files = sorted(self._base.parent.glob(f"{self._base.stem}.*{self._base.suffix}"))
+        for old in files[:-self._keep_days] if len(files) > self._keep_days else []:
+            try:
+                old.unlink()
+            except OSError:
+                pass
 
 
 def _ladder_size(value: str) -> int:
@@ -131,8 +236,12 @@ def add_collect_parser(subparsers) -> None:
                         "it is never drawn when output is not an interactive terminal")
     p.add_argument("--exclude", type=_coin_list, default=None,
                    help="with --by-volume: comma-separated perp names never to pick")
-    p.add_argument("--hours", required=True, type=_hours,
-                   help=f"how long to collect (hours, > 0, at most {MAX_HOURS:g})")
+    when = p.add_mutually_exclusive_group(required=True)
+    when.add_argument("--hours", type=_hours,
+                      help=f"how long to collect (hours, > 0, at most {MAX_HOURS:g} = 31 days)")
+    when.add_argument("--until", type=_until, metavar="YYYY-MM-DDTHH:MM",
+                      help="collect until this time (UTC unless it has an offset); a restarted "
+                           "collector with the same --until continues to the same end")
     p.add_argument("--channels", default=list(DATA_CHANNELS), type=_channel_list,
                    help=f"comma-separated subset of {','.join(DATA_CHANNELS)} (default: all)")
 
@@ -217,7 +326,7 @@ def _database_url() -> str:
 def _setup_logging(log_path: Path) -> list[logging.Handler]:
     formatter = logging.Formatter(LOG_FORMAT)
     formatter.converter = time.gmtime
-    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr), logging.FileHandler(log_path, encoding="utf-8")]
+    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr), DailyFileHandler(log_path)]
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     for handler in handlers:
@@ -266,9 +375,22 @@ def _select_by_volume(args, client) -> tuple[list[str], str]:
 def run_collect(args, log_dir: str | Path = "logs") -> int:
     _check_selection_flags(args)
     url = _database_url()   # fail before creating any file, engine or connection
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    now = datetime.now(timezone.utc)
+    duration_s = _duration_s(args, now)
+    stamp = now.strftime("%Y%m%dT%H%M%S")
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
+    lock = _InstanceLock(log_dir / LOCK_NAME)
+    if not lock.acquire():
+        raise SystemExit(f"another collector is already running on this machine ({log_dir / LOCK_NAME} "
+                         "is locked); stop it first")
+    try:
+        return _run_locked(args, url, duration_s, stamp, log_dir)
+    finally:
+        lock.release()
+
+
+def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) -> int:
     handlers = _setup_logging(log_dir / f"collect_{stamp}.log")
     ui = None
     try:
@@ -302,7 +424,7 @@ def run_collect(args, log_dir: str | Path = "logs") -> int:
                                    quotes=quotes)
         collector = MarketDataCollector(
             coins, args.channels, session_factory, client,
-            duration_s=args.hours * 3600,
+            duration_s=duration_s,
             notes_prefix=notes_prefix,
             quarantine_path=log_dir / f"quarantine_{stamp}.jsonl",
             spill_path=log_dir / f"unwritten_{stamp}.jsonl",
