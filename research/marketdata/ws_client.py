@@ -98,6 +98,11 @@ class HyperliquidWsClient:
         self._lock = threading.Lock()
         self._subscriptions: list[tuple[str, str]] = []  # guarded by _lock
         self._pending: list[tuple[str, str]] = []  # guarded by _lock
+        # Snapshot subscriptions: sent on every connection after the data subscriptions, without
+        # an on_subscribed callback; the consumer unsubscribes on the live connection once served.
+        self._snapshot_subs: list[tuple[str, str]] = []  # guarded by _lock
+        self._pending_snapshots: list[tuple[str, str]] = []  # guarded by _lock
+        self._pending_unsubs: list[tuple[str, str]] = []  # guarded by _lock; live connection only
         self._connections = 0
 
     @property
@@ -113,6 +118,23 @@ class HyperliquidWsClient:
                 return
             self._subscriptions.append(key)
             self._pending.append(key)
+
+    def subscribe_snapshot(self, channel: str, coin: str) -> None:
+        """Remember ``(channel, coin)`` as a snapshot subscription: sent on the live connection (if any)
+        and on every reconnect, always after the data subscriptions, with no ``on_subscribed`` callback.
+        Pair it with ``unsubscribe_current`` once the snapshot has arrived."""
+        key = (channel, coin)
+        with self._lock:
+            if key in self._snapshot_subs:
+                return
+            self._snapshot_subs.append(key)
+            self._pending_snapshots.append(key)
+
+    def unsubscribe_current(self, channel: str, coin: str) -> None:
+        """Unsubscribe ``(channel, coin)`` on the live connection only; it stays remembered, so the next
+        connection subscribes it again. A request made while disconnected is discarded at connect."""
+        with self._lock:
+            self._pending_unsubs.append((channel, coin))
 
     def run(self, stop: threading.Event) -> None:
         """Connect and serve until ``stop`` is set, reconnecting with backoff after every disconnect."""
@@ -155,21 +177,29 @@ class HyperliquidWsClient:
         self._safe_call("on_connect", self._on_connect, connected_ms)
         with self._lock:
             to_send = list(self._subscriptions)
+            snapshots = list(self._snapshot_subs)
             self._pending.clear()
+            self._pending_snapshots.clear()
+            self._pending_unsubs.clear()
 
         last_packet_ms: int | None = None
         try:
             self._send_subscriptions(sock, to_send)
+            self._send(sock, "subscribe", snapshots)
             last_activity_ms = connected_ms
             ping_sent_ms: int | None = None
             while True:
                 if stop.is_set():
                     info = DisconnectInfo("shutdown", "us", None, last_packet_ms)
                     break
-                if self._pending:
+                if self._pending or self._pending_snapshots or self._pending_unsubs:
                     with self._lock:
                         to_send, self._pending = self._pending, []
+                        snapshots, self._pending_snapshots = self._pending_snapshots, []
+                        unsubs, self._pending_unsubs = self._pending_unsubs, []
                     self._send_subscriptions(sock, to_send)
+                    self._send(sock, "subscribe", snapshots)
+                    self._send(sock, "unsubscribe", unsubs)
                 try:
                     raw = sock.recv()
                 except websocket.WebSocketTimeoutException:
@@ -218,6 +248,11 @@ class HyperliquidWsClient:
         for channel, coin in subs:
             sock.send(json.dumps({"method": "subscribe", "subscription": {"type": channel, "coin": coin}}))
             self._safe_call("on_subscribed", self._on_subscribed, channel, coin, self._clock_ms())
+
+    @staticmethod
+    def _send(sock: Any, method: str, subs: list[tuple[str, str]]) -> None:
+        for channel, coin in subs:
+            sock.send(json.dumps({"method": method, "subscription": {"type": channel, "coin": coin}}))
 
     def _dispatch(self, raw: str | bytes, recv_ms: int) -> None:
         try:

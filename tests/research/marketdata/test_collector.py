@@ -64,6 +64,12 @@ class FakeWs:
     def subscribe(self, channel, coin):
         self.subscriptions.append((channel, coin))
 
+    def subscribe_snapshot(self, channel, coin):
+        self.__dict__.setdefault("snapshots", []).append((channel, coin))
+
+    def unsubscribe_current(self, channel, coin):
+        self.__dict__.setdefault("unsubscribed", []).append((channel, coin))
+
     # helpers used by scripts
     def connect(self, ms):
         self.connected = True
@@ -778,3 +784,109 @@ def test_hung_ws_close_cannot_be_double_closed(monkeypatch):
 
     assert entered.is_set()
     assert len(tracker.named("close_connection")) == 1
+
+
+def test_notes_prefix_comes_first_and_notes_fit_the_256_char_column():
+    script = [lambda ws: ws.connect(1_000)]
+    collector, tracker, *_ = make_collector(
+        script, coins=("BTC", "ETH"), raise_after=KeyboardInterrupt(), notes_prefix="by_volume=2")
+    collector.run()
+    assert tracker.named("start_run")[0][2] == "by_volume=2 coins=BTC,ETH channels=bbo,trades"
+
+    collector, tracker, *_ = make_collector(
+        script, coins=("BTC", "ETH"), raise_after=KeyboardInterrupt(), notes_prefix="x" * 300)
+    collector.run()
+    notes = tracker.named("start_run")[0][2]
+    assert len(notes) == 256
+    assert notes.endswith("...")
+
+
+def l2_msg(coin, time, bid="99.0", ask="102.0"):
+    side = lambda px: [] if px is None else [{"px": px, "sz": "2", "n": 1}]  # noqa: E731
+    return {"channel": "l2Book", "data": {"coin": coin, "time": time, "levels": [side(bid), side(ask)]}}
+
+
+def _bbo_rows(writer):
+    return [row for table, row in writer.rows if table.name == "bbo"]
+
+
+def test_bbo_requests_an_l2book_snapshot_per_coin():
+    collector, tracker, writer, built, _ = make_collector(
+        [lambda ws: ws.connect(1_000)], coins=("BTC", "ETH"), raise_after=KeyboardInterrupt())
+    collector.run()
+    assert built[0].snapshots == [("l2Book", "BTC"), ("l2Book", "ETH")]
+    # the snapshot is not a data subscription: no connection_subscriptions row for l2Book
+    assert {c[3] for c in tracker.named("add_subscription")} == {"bbo", "trades"}
+
+
+def test_first_l2book_per_connection_is_stored_as_bbo_then_unsubscribed():
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(l2_msg("BTC", 1_050), 1_060),
+        lambda ws: ws.message(l2_msg("BTC", 1_070, bid="1.0"), 1_080),   # late extra: ignored
+        lambda ws: ws.message(trade_msg("BTC", 1_090, tid=5), 1_095),
+        lambda ws: ws.disconnect(),
+        lambda ws: ws.connect(2_000),
+        lambda ws: ws.message(l2_msg("BTC", 2_050, bid=None), 2_060),
+    ]
+    collector, tracker, writer, built, _ = make_collector(script, raise_after=KeyboardInterrupt())
+    collector.run()
+
+    rows = _bbo_rows(writer)
+    assert [(r["server_time"], r["connection_id"]) for r in rows] == [(1_050, 101), (2_050, 102)]
+    assert rows[0]["bid_px"] == 99 * PX and rows[0]["ask_px"] == 102 * PX and rows[0]["bid_n"] == 1
+    assert rows[1]["bid_px"] is None and rows[1]["ask_px"] == 102 * PX
+    assert built[0].unsubscribed == [("l2Book", "BTC"), ("l2Book", "BTC")]   # once per connection
+    (trade,) = [row for table, row in writer.rows if table.name == "trades" and row["tid"] == 5]
+    assert trade["best_bid_at_recv"] is None   # first trades message on the connection is the snapshot
+
+
+def test_l2book_seed_feeds_trade_annotation():
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(trade_msg("BTC", 900, tid=1), 1_010),       # subscribe replay
+        lambda ws: ws.message(l2_msg("BTC", 1_050), 1_060),
+        lambda ws: ws.message(trade_msg("BTC", 1_090, tid=2), 1_095),
+    ]
+    collector, tracker, writer, built, _ = make_collector(script, raise_after=KeyboardInterrupt())
+    collector.run()
+    (trade,) = [row for table, row in writer.rows if table.name == "trades" and row["tid"] == 2]
+    assert (trade["best_bid_at_recv"], trade["best_ask_at_recv"]) == (99 * PX, 102 * PX)
+
+
+def test_older_l2book_seed_does_not_override_a_newer_bbo_for_annotation():
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(trade_msg("BTC", 900, tid=1), 1_010),
+        lambda ws: ws.message(bbo_msg("BTC", 1_100, bid="100.0"), 1_110),
+        lambda ws: ws.message(l2_msg("BTC", 1_050), 1_120),               # older block than the bbo
+        lambda ws: ws.message(trade_msg("BTC", 1_130, tid=2), 1_135),
+    ]
+    collector, tracker, writer, built, _ = make_collector(script, raise_after=KeyboardInterrupt())
+    collector.run()
+    assert len(_bbo_rows(writer)) == 2                                     # both stored
+    (trade,) = [row for table, row in writer.rows if table.name == "trades" and row["tid"] == 2]
+    assert trade["best_bid_at_recv"] == 100 * PX
+
+
+def test_l2book_ignored_when_bbo_not_requested_or_coin_unknown():
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(l2_msg("BTC", 1_050), 1_060),
+        lambda ws: ws.message(l2_msg("DOGE", 1_050), 1_060),
+    ]
+    tracker, writer = FakeTracker(), FakeWriter()
+    built = []
+
+    def ws_factory(**kw):
+        ws = FakeWs(script, raise_after=KeyboardInterrupt(), **kw)
+        built.append(ws)
+        return ws
+
+    collector = MarketDataCollector(
+        ["BTC"], ["trades"], FakeSession, object(), duration_s=0.05, ws_client_factory=ws_factory,
+        tracker=tracker, writer=writer, asset_sync=lambda s, c, coins, n: {k: COIN_IDS[k] for k in coins},
+        clock_ms=FakeClock())
+    collector.run()
+    assert _bbo_rows(writer) == []
+    assert getattr(built[0], "snapshots", []) == []

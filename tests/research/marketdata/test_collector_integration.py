@@ -52,6 +52,12 @@ class ScriptedWs:
     def subscribe(self, channel, coin):
         self.subs.append((channel, coin))
 
+    def subscribe_snapshot(self, channel, coin):
+        pass
+
+    def unsubscribe_current(self, channel, coin):
+        pass
+
     def run(self, stop):
         for kind, *args in self.script:
             if kind == "connect":

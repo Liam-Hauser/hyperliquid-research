@@ -155,3 +155,76 @@ def test_collect_dedupes_coins_preserving_order(monkeypatch):
         main(["collect", "--coins", "ETH,BTC,ETH, BTC,SOL", "--hours", "1"])
     args, _kwargs = collector_cls.call_args
     assert args[0] == ["ETH", "BTC", "SOL"]
+
+
+from research.marketdata.universe import CoinVolume  # noqa: E402
+
+VOLUMES = [CoinVolume("BTC", "native", 2e9), CoinVolume("xyz:NVDA", "hip3", 1e9),
+           CoinVolume("MID", "native", 1e6), CoinVolume("para:CRWD", "hip3", 660.0)]
+
+
+def _run_by_volume(monkeypatch, argv, volumes=VOLUMES):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient") as client_cls, \
+            patch("research.marketdata.collect_cli.list_perp_volumes", return_value=volumes) as lister:
+        collector_cls.return_value.run.return_value = 3
+        main(["collect", "--hours", "1", *argv])
+    return collector_cls, client_cls, lister
+
+
+def test_by_volume_selects_ladder_and_passes_it_to_the_collector(monkeypatch):
+    collector_cls, client_cls, lister = _run_by_volume(monkeypatch, ["--by-volume", "3"])
+    lister.assert_called_once_with(client_cls.return_value, universes=["native", "hip3"])
+    args, kwargs = collector_cls.call_args
+    assert args[0] == ["BTC", "MID", "para:CRWD"]
+    assert args[3] is client_cls.return_value            # one client for selection and collection
+    assert kwargs["notes_prefix"].startswith("by_volume=3 universe=native,hip3")
+
+
+def test_by_volume_filters_universe_bounds_and_exclude(monkeypatch):
+    collector_cls, client_cls, lister = _run_by_volume(
+        monkeypatch, ["--by-volume", "2", "--universe", "hip3", "--max-volume", "1.5e9",
+                      "--min-volume", "100", "--exclude", "MID"])
+    lister.assert_called_once_with(client_cls.return_value, universes=["hip3"])
+    # lister is mocked, so the universe filter is not re-applied here; bounds and exclude are.
+    assert collector_cls.call_args[0][0] == ["xyz:NVDA", "para:CRWD"]
+    note = collector_cls.call_args[1]["notes_prefix"]
+    assert "universe=hip3" in note and "min_volume=100" in note and "max_volume=1.5e+09" in note
+
+
+def test_by_volume_logs_each_pick_with_volume(monkeypatch, tmp_path):
+    _run_by_volume(monkeypatch, ["--by-volume", "2"])
+    (log,) = Path("logs").glob("collect_*.log")
+    text = log.read_text(encoding="utf-8")
+    assert "BTC" in text and "para:CRWD" in text and "hip3" in text
+
+
+@pytest.mark.parametrize("argv", [
+    [],                                                   # neither --coins nor --by-volume
+    ["--coins", "BTC", "--by-volume", "3"],               # both
+    ["--by-volume", "1"], ["--by-volume", "x"],
+    ["--coins", "BTC", "--universe", "hip3"],             # selection flags need --by-volume
+    ["--coins", "BTC", "--max-volume", "10"],
+    ["--coins", "BTC", "--exclude", "ETH"],
+    ["--by-volume", "3", "--universe", "hip4"],
+    ["--by-volume", "3", "--min-volume", "-1"], ["--by-volume", "3", "--max-volume", "inf"],
+])
+def test_by_volume_bad_arguments_are_rejected(monkeypatch, argv):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls:
+        with pytest.raises(SystemExit) as exc:
+            main(["collect", "--hours", "1", *argv])
+    assert exc.value.code != 0
+    collector_cls.assert_not_called()
+
+
+def test_by_volume_with_too_few_coins_fails_cleanly(monkeypatch):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"), \
+            patch("research.marketdata.collect_cli.list_perp_volumes", return_value=VOLUMES[:1]):
+        with pytest.raises(SystemExit) as exc:
+            main(["collect", "--hours", "1", "--by-volume", "3"])
+    assert "only 1" in str(exc.value.code)
+    collector_cls.assert_not_called()

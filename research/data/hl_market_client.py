@@ -107,11 +107,14 @@ class HyperliquidMarketClient:
             payload["dex"] = dex
         return self._post(payload)
 
-    def meta_and_asset_ctxs(self, dex: str) -> list:
-        """[meta, assetCtxs] for one dex. meta["universe"][i] lines up with
-        assetCtxs[i]; delisted markets stay in the universe and may lack an
-        `isDelisted` key when live."""
-        return self._post({"type": "metaAndAssetCtxs", "dex": dex})
+    def meta_and_asset_ctxs(self, dex: str | None = None) -> list:
+        """[meta, assetCtxs] for one dex (None = the native perp dex, `dex` omitted
+        from the payload). meta["universe"][i] lines up with assetCtxs[i]; delisted
+        markets stay in the universe and may lack an `isDelisted` key when live."""
+        payload: dict = {"type": "metaAndAssetCtxs"}
+        if dex is not None:
+            payload["dex"] = dex
+        return self._post(payload)
 
     def get_universe_asset(self, dex: str, ticker: str) -> dict | None:
         """Coin name on the wire for a HIP-3 dex is already dex-prefixed

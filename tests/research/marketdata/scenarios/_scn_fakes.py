@@ -203,6 +203,12 @@ class ScriptedWs:
     def subscribe(self, channel, coin):
         self.subscriptions.append((channel, coin))
 
+    def subscribe_snapshot(self, channel, coin):
+        self.__dict__.setdefault("snapshots", []).append((channel, coin))
+
+    def unsubscribe_current(self, channel, coin):
+        self.__dict__.setdefault("unsubscribed", []).append((channel, coin))
+
     def connect(self, ms):
         self.connected, self.last_packet_ms = True, None
         self.kw["on_connect"](ms)

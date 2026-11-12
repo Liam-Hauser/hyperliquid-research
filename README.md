@@ -77,7 +77,7 @@ python -m research.cli sweep --idea simple_quoter --dex para --ticker BIRD --sta
 ## Block-level market data collector (BBO + trades)
 
 `python -m research.cli collect` records Hyperliquid's block-level best bid/offer and trades for
-native perps into the `hl_general` database (tables `assets`, `runs`, `run_asset_activity`,
+native and HIP-3 perps into the `hl_general` database (tables `assets`, `runs`, `run_asset_activity`,
 `connections`, `connection_subscriptions`, `bbo`, `trades`). It is read-only against Hyperliquid
 (public websocket, no key). Design: `docs/superpowers/specs/2026-11-11-block-market-data-collector-design.md`.
 
@@ -103,13 +103,32 @@ Set two variables in `.env` (see `.env.example`):
 - `MARKET_DATA_TEST_DATABASE_URL` -- `hl_general_test`, used only by the integration tests (they delete all
   rows from the market-data tables after each test; they refuse to run if it equals the main URL).
 
-**Collecting.** Coin names are exact and case-sensitive (`kPEPE`, not `KPEPE`); an unknown or delisted coin
-fails before any websocket or run row is created. `--hours` must be finite, > 0 and at most 168 (one week).
+**Collecting.** Coin names are exact and case-sensitive (`kPEPE`, not `KPEPE`); HIP-3 (builder-dex) perps
+carry their dex prefix (`xyz:NVDA`). An unknown or delisted coin fails before any websocket or run row is
+created. `--hours` must be finite, > 0 and at most 168 (one week).
 
 ```
 python -m research.cli collect --coins BTC,ETH,SOL --hours 24
-python -m research.cli collect --coins BTC --hours 0.5 --channels bbo
+python -m research.cli collect --coins BTC,xyz:NVDA --hours 0.5 --channels bbo
 ```
+
+**Picking coins by volume.** `--by-volume N` (instead of `--coins`) picks N live perps spread evenly on a
+log scale of 24 h notional volume: the most and least traded qualifying perps are always included, and the
+others are the distinct perps closest to evenly log-spaced volumes between them. The choice is made once at
+start (logged with each volume; the parameters go into `runs.notes`). Options, only valid with `--by-volume`:
+
+- `--universe native,hip3` -- which perps to pick from (default: both). HIP-4 outcome markets are not perps
+  and are not supported.
+- `--min-volume USD` / `--max-volume USD` -- drop perps outside this 24 h volume range
+  (e.g. `--max-volume 1e6` to target small coins).
+- `--exclude A,B` -- never pick these.
+
+```
+python -m research.cli collect --by-volume 6 --hours 24
+python -m research.cli collect --by-volume 6 --max-volume 1e6 --hours 24
+```
+
+`research.marketdata.universe` (`list_perp_volumes`, `select_volume_ladder`) does the same from Python.
 
 Ctrl+C stops cleanly (buffered rows are flushed and every open row is closed). The run id is printed at the end.
 On Windows Ctrl+C can take up to ~60 s to take effect: press it **once** and wait -- a second press aborts whichever
@@ -162,10 +181,12 @@ cov = coverage(session, run_id)          # one row per subscription: connection,
 
 BBO rows are **change-only**: a row is stored only when the best bid/offer changes, so a quiet market has gaps
 between rows -- carry the last row forward to get the book at a given time; several rows can share a `server_time`
-(same block, or a reconnect snapshot), so keep the last one first:
+(same block, or a connection's starting snapshot), so keep the last one first:
 `bbo.drop_duplicates("server_time", keep="last").set_index("server_time").reindex(grid, method="ffill")`.
-Each new websocket connection also begins with a subscribe snapshot that is not a
-change; pass `exclude_subscribe_snapshots=True` to `bbo_frame` when counting changes. Use `coverage` to see which
+Hyperliquid's `bbo` channel sends nothing on subscribe -- only on a change -- so on every (re)connect the
+collector takes one `l2Book` snapshot per coin and stores its top of book as a `bbo` row; a quiet book
+therefore still has a known state from the start of each connection. That row is not a change: pass
+`exclude_subscribe_snapshots=True` to `bbo_frame` when counting changes. Use `coverage` to see which
 time ranges were actually being recorded (reconnects leave gaps).
 
 Caveats for estimators:

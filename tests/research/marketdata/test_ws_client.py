@@ -421,3 +421,80 @@ def test_connect_timeout_separate_from_recv_poll():
 
     assert factory.calls == [(WS_URL, 3.0)]
     assert sock.timeouts == [0.25]
+
+
+def unsub_msg(channel, coin):
+    return {"method": "unsubscribe", "subscription": {"type": channel, "coin": coin}}
+
+
+def test_snapshot_subscriptions_follow_data_subscriptions_on_every_connection():
+    stop = threading.Event()
+    rec = Recorder()
+    sock1 = FakeSocket([BBO_RAW, websocket.WebSocketConnectionClosedException("gone")])
+    sock2 = FakeSocket([BBO_RAW, stop_then_timeout(stop)])
+    client = make_client(FakeFactory([sock1, sock2]), FakeClock(), rec)
+    client.subscribe_snapshot("l2Book", "BTC")          # requested first, still sent after data subs
+    client.subscribe("bbo", "BTC")
+    client.subscribe_snapshot("l2Book", "BTC")          # duplicate ignored
+
+    client.run(stop)
+
+    expected = [sub_msg("bbo", "BTC"), sub_msg("l2Book", "BTC")]
+    assert sock1.sent == expected and sock2.sent == expected
+    # snapshot subscriptions are not data subscriptions: no on_subscribed callback
+    assert [(ch, coin) for ch, coin, _ in rec.subscribed] == [("bbo", "BTC"), ("bbo", "BTC")]
+
+
+def test_unsubscribe_current_affects_only_the_live_connection():
+    stop = threading.Event()
+    rec = Recorder()
+    holder = {}
+
+    def unsubscribe_from_callback():
+        holder["client"].unsubscribe_current("l2Book", "BTC")
+        return BBO_RAW
+
+    sock1 = FakeSocket([unsubscribe_from_callback, BBO_RAW,
+                        websocket.WebSocketConnectionClosedException("gone")])
+    sock2 = FakeSocket([BBO_RAW, stop_then_timeout(stop)])
+    client = make_client(FakeFactory([sock1, sock2]), FakeClock(), rec)
+    holder["client"] = client
+    client.subscribe("bbo", "BTC")
+    client.subscribe_snapshot("l2Book", "BTC")
+
+    client.run(stop)
+
+    assert sock1.sent == [sub_msg("bbo", "BTC"), sub_msg("l2Book", "BTC"), unsub_msg("l2Book", "BTC")]
+    assert sock2.sent == [sub_msg("bbo", "BTC"), sub_msg("l2Book", "BTC")]   # resubscribed, not unsubscribed
+
+
+def test_unsubscribe_queued_while_disconnected_is_not_sent_on_the_next_connection():
+    stop = threading.Event()
+    rec = Recorder()
+    sock = FakeSocket([stop_then_timeout(stop)])
+    client = make_client(FakeFactory([sock]), FakeClock(), rec)
+    client.subscribe_snapshot("l2Book", "BTC")
+    client.unsubscribe_current("l2Book", "BTC")         # stale: belongs to no live connection
+
+    client.run(stop)
+
+    assert sock.sent == [sub_msg("l2Book", "BTC")]
+
+
+def test_snapshot_subscription_added_while_connected_is_sent():
+    stop = threading.Event()
+    rec = Recorder()
+    holder = {}
+
+    def add_snapshot():
+        holder["client"].subscribe_snapshot("l2Book", "ETH")
+        return BBO_RAW
+
+    sock = FakeSocket([add_snapshot, BBO_RAW, stop_then_timeout(stop)])
+    client = make_client(FakeFactory([sock]), FakeClock(), rec)
+    holder["client"] = client
+    client.subscribe("bbo", "ETH")
+
+    client.run(stop)
+
+    assert sock.sent == [sub_msg("bbo", "ETH"), sub_msg("l2Book", "ETH")]

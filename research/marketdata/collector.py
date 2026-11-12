@@ -25,6 +25,7 @@ from research.marketdata.parsers import (
     BboRecord,
     HyperliquidWsError,
     TradeRecord,
+    parse_book_top,
     parse_message,
 )
 from research.marketdata.schema import Bbo, Trade
@@ -51,6 +52,8 @@ _PendingClose = tuple[int, DisconnectInfo, int, int, int]
 def _epoch_ms() -> int:
     return time.time_ns() // 1_000_000
 
+
+RUN_NOTES_MAX = 256  # length of runs.notes
 
 class MarketDataCollector:
     """Collect ``channels`` for ``coins`` for ``duration_s`` seconds.
@@ -90,6 +93,11 @@ class MarketDataCollector:
     can never both close the same row. Duplicate ``coins`` are dropped,
     order preserved. Records on a channel that was not requested are dropped
     (logged once per (channel, coin)), so stored data always matches coverage().
+    With ``bbo`` requested, each (re)connect also takes one ``l2Book`` snapshot per
+    coin and stores its top of book as a bbo row: the bbo channel sends nothing on
+    subscribe, so without it a quiet book has no known state until its first change.
+    ``notes_prefix`` (e.g. the --by-volume selection) leads ``runs.notes``, which is
+    cut to 256 characters.
     """
 
     def __init__(
@@ -110,6 +118,7 @@ class MarketDataCollector:
         quarantine_path: Any = None,
         spill_path: Any = None,
         db_retry_wait: Callable[[float], Any] | None = None,
+        notes_prefix: str = "",
     ) -> None:
         unknown = [c for c in channels if c not in DATA_CHANNELS]
         if unknown:
@@ -136,6 +145,7 @@ class MarketDataCollector:
             )
         )
         self._asset_sync = asset_sync
+        self._notes_prefix = notes_prefix
         self._stale_warn_ms = stale_warn_s * 1000
         self._status_every_s = status_every_s
         self._clock_ms = clock_ms
@@ -154,6 +164,7 @@ class MarketDataCollector:
         self._num_packets = 0
         self._num_trades = 0
         self._trades_seen: set[str] = set()  # coins with a trades message on this connection
+        self._book_seeded: set[str] = set()  # coins whose l2Book snapshot was taken on this connection
         self._latest_bbo: dict[str, BboRecord] = {}
         self._last_msg_ms: dict[tuple[str, str], int] = {}  # read by the status tick
         self._unknown_coins_logged: set[str] = set()
@@ -182,6 +193,10 @@ class MarketDataCollector:
             session.commit()
 
         notes = f"coins={','.join(self._coins)} channels={','.join(self._channels)}"
+        if self._notes_prefix:
+            notes = f"{self._notes_prefix} {notes}"
+        if len(notes) > RUN_NOTES_MAX:  # runs.notes is String(256); the full list is in the log
+            notes = notes[: RUN_NOTES_MAX - 3] + "..."
         run_id: int | None = None
         failed = False
         writer_started = False
@@ -208,6 +223,12 @@ class MarketDataCollector:
                     # Staleness clock starts at subscribe time, so a channel that
                     # never delivers anything is still caught.
                     self._last_msg_ms[(channel, coin)] = self._clock_ms()
+            if "bbo" in self._channels:
+                # The bbo channel only sends on a change -- nothing on subscribe -- so a quiet book
+                # would have no known state until its first change. One l2Book snapshot per
+                # (connection, coin), sent after the bbo subscription, seeds it (_on_book_snapshot).
+                for coin in self._coins:
+                    self._ws.subscribe_snapshot("l2Book", coin)
             ws_thread = threading.Thread(target=self._ws_main, name="marketdata-ws", daemon=True)
             ws_thread.start()
             self._wait()
@@ -407,6 +428,7 @@ class MarketDataCollector:
             self._num_packets = 0
             self._num_trades = 0
             self._trades_seen.clear()
+            self._book_seeded.clear()
             self._latest_bbo.clear()
         self._retry_pending_closes()
         connection_id = self._retry_db(
@@ -430,6 +452,9 @@ class MarketDataCollector:
 
     def _on_message(self, msg: dict, recv_ms: int) -> None:
         self._num_packets += 1
+        if msg.get("channel") == "l2Book":
+            self._on_book_snapshot(msg, recv_ms)
+            return
         try:
             records = parse_message(msg)
         except HyperliquidWsError as exc:
@@ -473,6 +498,24 @@ class MarketDataCollector:
                     record, coin_id, connection_id, recv_ms, record.coin in snapshot_coins
                 )
                 self._writer.submit(_TRADE_TABLE, row)
+
+    def _on_book_snapshot(self, msg: dict, recv_ms: int) -> None:
+        """Store the first l2Book per (connection, coin) as a bbo row (the starting book state),
+        then unsubscribe l2Book on this connection; later l2Book messages are ignored."""
+        record = parse_book_top(msg)
+        coin_id = self._coin_ids.get(record.coin)
+        if coin_id is None or "bbo" not in self._channels or record.coin in self._book_seeded:
+            return
+        self._book_seeded.add(record.coin)
+        self._ws.unsubscribe_current("l2Book", record.coin)
+        connection_id = self._connection_id
+        if connection_id is None:
+            self._drop_unattributed()
+            return
+        latest = self._latest_bbo.get(record.coin)
+        if latest is None or record.server_time >= latest.server_time:
+            self._latest_bbo[record.coin] = record   # never replace a newer bbo with an older seed
+        self._writer.submit(_BBO_TABLE, self._bbo_row(record, coin_id, connection_id, recv_ms))
 
     def _drop_unattributed(self) -> None:
         self._dropped_unattributed += 1

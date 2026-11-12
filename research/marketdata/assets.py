@@ -1,22 +1,48 @@
-"""Sync native Hyperliquid perp metadata into the `assets` table: resolve
-requested coins against the live `meta` universe (rejecting unknown or
-delisted ones before any write) and upsert them, returning coin -> assets.id."""
+"""Sync Hyperliquid perp metadata into the `assets` table: resolve requested coins against
+the live universes (rejecting unknown or delisted ones before any write) and upsert them,
+returning coin -> assets.id.
+
+Native perps have bare names ("BTC"), asset_type 'perpetual' and asset_index = position in
+`meta`. HIP-3 builder-dex perps have dex-prefixed names ("xyz:NVDA"), asset_type 'hip3' and
+asset_index = 100000 + perp_dex_index * 10000 + position in that dex's `meta` -- the
+convention of the sibling market_making_hyperliquid `assets` model."""
 
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session
 
 from research.marketdata.schema import Asset
 
+HIP3_INDEX_BASE = 100000
+HIP3_DEX_STRIDE = 10000
+
+
+def _resolve(client, coins: list[str]) -> dict[str, tuple[str, int, dict]]:
+    """coin -> (asset_type, asset_index, universe entry) for every coin found; missing coins absent.
+    Builder-dex endpoints are only called when a prefixed coin is requested."""
+    found: dict[str, tuple[str, int, dict]] = {}
+    if any(":" not in c for c in coins):
+        for index, entry in enumerate(client.meta()["universe"]):
+            found[entry["name"]] = ("perpetual", index, entry)
+    dexes = list(dict.fromkeys(c.split(":", 1)[0] for c in coins if ":" in c))
+    if dexes:
+        dex_index = {e["name"]: i for i, e in enumerate(client.perp_dexs()) if e is not None}
+        for dex in dexes:
+            if dex not in dex_index:
+                continue
+            base = HIP3_INDEX_BASE + dex_index[dex] * HIP3_DEX_STRIDE
+            for index, entry in enumerate(client.meta(dex)["universe"]):
+                found[entry["name"]] = ("hip3", base + index, entry)
+    return found
+
 
 def sync_perp_assets(session: Session, client, coins: list[str], now_ms: int) -> dict[str, int]:
-    """Upsert the given native perps by (asset_type='perpetual', name). Flushes, does not commit."""
-    universe = client.meta()["universe"]
-    by_name = {entry["name"]: (index, entry) for index, entry in enumerate(universe)}
+    """Upsert the given native and/or HIP-3 perps by (asset_type, name). Flushes, does not commit."""
+    by_name = _resolve(client, coins)
 
     unknown = [c for c in coins if c not in by_name]
-    delisted = [c for c in coins if c in by_name and by_name[c][1].get("isDelisted", False)]
+    delisted = [c for c in coins if c in by_name and by_name[c][2].get("isDelisted", False)]
     if unknown or delisted:
         parts = []
         if unknown:
@@ -28,18 +54,19 @@ def sync_perp_assets(session: Session, client, coins: list[str], now_ms: int) ->
     existing = {
         a.name: a
         for a in session.execute(
-            select(Asset).where(Asset.asset_type == "perpetual", Asset.name.in_(coins))
+            select(Asset).where(tuple_(Asset.asset_type, Asset.name).in_(
+                [(by_name[c][0], c) for c in coins]))
         ).scalars()
     }
     result: dict[str, int] = {}
     for coin in coins:
-        index, entry = by_name[coin]
+        kind, index, entry = by_name[coin]
         only_isolated = bool(entry.get("onlyIsolated", False))
         asset = existing.get(coin)
         if asset is None:
             asset = Asset(
                 name=coin,
-                asset_type="perpetual",
+                asset_type=kind,
                 asset_index=index,
                 sz_decimals=entry["szDecimals"],
                 max_leverage=entry["maxLeverage"],

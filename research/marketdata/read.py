@@ -1,5 +1,5 @@
 """Read stored market data back as pandas DataFrames for research: BBO and
-trade frames for a native perp over a time window, and per-run subscription
+trade frames for a native or HIP-3 perp over a time window, and per-run subscription
 coverage. Fixed-point prices/sizes are converted to float; missing values
 become NaN (including nullable integer columns such as connection_id and bid_n)."""
 
@@ -51,12 +51,16 @@ _COVERAGE_COLUMNS: dict[str, tuple[str, int | None]] = {
 }
 
 
+# Native perps ("BTC") and HIP-3 perps ("xyz:NVDA"); their names never collide (HIP-3 names are prefixed).
+PERP_ASSET_TYPES = ("perpetual", "hip3")
+
+
 def _coin_id(session: Session, coin: str) -> int:
     coin_id = session.scalar(
-        select(Asset.id).where(Asset.name == coin, Asset.asset_type == "perpetual")
+        select(Asset.id).where(Asset.name == coin, Asset.asset_type.in_(PERP_ASSET_TYPES))
     )
     if coin_id is None:
-        raise ValueError(f"unknown native perp coin: {coin!r}")
+        raise ValueError(f"unknown perp coin: {coin!r}")
     return coin_id
 
 
@@ -78,12 +82,15 @@ def bbo_frame(
     *,
     exclude_subscribe_snapshots: bool = False,
 ) -> pd.DataFrame:
-    """BBO updates for native perp `coin` with ``start_ms <= server_time < end_ms``,
+    """BBO updates for perp `coin` (native or HIP-3) with ``start_ms <= server_time < end_ms``,
     sorted by (server_time, id). ``mid`` is NaN when either side is missing.
 
     With ``exclude_subscribe_snapshots`` the first row ever stored for each
-    connection_id (the subscribe snapshot, spec section 10.2) is dropped; it is
-    identified from the connection's start, not just the window. Rows with a
+    connection_id is dropped: normally the l2Book top-of-book the collector stores
+    on (re)subscribe (the bbo channel itself sends nothing on subscribe), which is a
+    known state, not a change. If a bbo change lands in an earlier block than that
+    snapshot, the change is the row dropped instead. The first row is identified from
+    the connection's start, not just the window. Rows with a
     NULL connection_id are always kept. connection_id is float64 (NaN if NULL)."""
     coin_id = _coin_id(session, coin)
     query = select(Bbo.id, *(getattr(Bbo, name) for name in _BBO_COLUMNS)).where(
@@ -131,7 +138,7 @@ def bbo_frame(
 
 
 def trades_frame(session: Session, coin: str, start_ms: int, end_ms: int) -> pd.DataFrame:
-    """Trades for native perp `coin` with ``start_ms <= server_time < end_ms``,
+    """Trades for perp `coin` (native or HIP-3) with ``start_ms <= server_time < end_ms``,
     sorted by (server_time, tid). connection_id is float64 (NaN if NULL)."""
     coin_id = _coin_id(session, coin)
     query = (

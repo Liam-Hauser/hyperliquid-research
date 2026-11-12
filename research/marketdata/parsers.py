@@ -104,12 +104,34 @@ def _parse_trade(trade: dict[str, Any]) -> TradeRecord:
     )
 
 
+def parse_book_top(msg: dict[str, Any]) -> BboRecord | None:
+    """Top of book of an ``l2Book`` message as a BboRecord (an empty side -> all None);
+    None for any other channel. Used to seed the BBO on (re)subscribe, because the
+    ``bbo`` channel only sends on a change and sends nothing on subscribe."""
+    if msg.get("channel") != "l2Book":
+        return None
+    data = msg["data"]
+    bids, asks = data["levels"]
+    bid_px, bid_sz, bid_n = _parse_level(bids[0] if bids else None)
+    ask_px, ask_sz, ask_n = _parse_level(asks[0] if asks else None)
+    return BboRecord(
+        coin=data["coin"],
+        server_time=_integer(data["time"], "time"),
+        bid_px=bid_px,
+        bid_sz=bid_sz,
+        bid_n=bid_n,
+        ask_px=ask_px,
+        ask_sz=ask_sz,
+        ask_n=ask_n,
+    )
+
+
 def parse_message(msg: dict[str, Any]) -> list[BboRecord | TradeRecord]:
     """Parse one decoded websocket message into records.
 
     bbo -> one BboRecord; trades -> one TradeRecord per element; error ->
     raises HyperliquidWsError; any other channel (subscriptionResponse, pong,
-    ...) -> [].
+    l2Book -- see ``parse_book_top`` -- ...) -> [].
     """
     channel = msg.get("channel")
     if channel == "bbo":

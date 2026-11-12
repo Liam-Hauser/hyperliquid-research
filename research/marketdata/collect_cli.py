@@ -24,6 +24,7 @@ from sqlalchemy.orm import sessionmaker
 from research.data.hl_market_client import HyperliquidMarketClient
 from research.marketdata.collector import MarketDataCollector
 from research.marketdata.parsers import DATA_CHANNELS
+from research.marketdata.universe import UNIVERSES, list_perp_volumes, select_volume_ladder
 
 load_dotenv()  # at import (like research.data.reference_db), so tests that unset the env var stay unset
 
@@ -70,11 +71,58 @@ def _hours(value: str) -> float:
     return number
 
 
+def _ladder_size(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {value!r}") from None
+    if number < 2:
+        raise argparse.ArgumentTypeError(f"must be at least 2 to span a volume range, got {number}")
+    return number
+
+
+def _universe_list(value: str) -> list[str]:
+    universes = list(dict.fromkeys(u.strip() for u in value.split(",") if u.strip()))
+    bad = [u for u in universes if u not in UNIVERSES]
+    if not universes or bad:
+        raise argparse.ArgumentTypeError(
+            f"expected a comma-separated subset of {','.join(UNIVERSES)}, got {value!r}")
+    return universes
+
+
+def _usd(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number >= 0, got {value}")
+    return number
+
+
+SELECTION_FLAGS = ("universe", "min_volume", "max_volume", "exclude")
+
+
 def add_collect_parser(subparsers) -> None:
     p = subparsers.add_parser(
         "collect", help="collect block-level BBO + trades into MARKET_DATA_DATABASE_URL (hl_general)")
-    p.add_argument("--coins", required=True, type=_coin_list,
-                   help="comma-separated native perp names, exact and case-sensitive (e.g. BTC,ETH,kPEPE)")
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("--coins", type=_coin_list,
+                       help="comma-separated perp names, exact and case-sensitive; HIP-3 names carry "
+                            "their dex prefix (e.g. BTC,kPEPE,xyz:NVDA)")
+    which.add_argument("--by-volume", type=_ladder_size, metavar="N",
+                       help="pick N live perps spread evenly in log 24 h volume, from the most to the "
+                            "least traded (both always included)")
+    p.add_argument("--universe", type=_universe_list, default=None,
+                   help=f"with --by-volume: which perps to pick from, subset of {','.join(UNIVERSES)} "
+                        "(default: both)")
+    p.add_argument("--min-volume", type=_usd, default=None, metavar="USD",
+                   help="with --by-volume: ignore perps with less 24 h notional volume than this")
+    p.add_argument("--max-volume", type=_usd, default=None, metavar="USD",
+                   help="with --by-volume: ignore perps with more 24 h notional volume than this "
+                        "(use it to target small coins)")
+    p.add_argument("--exclude", type=_coin_list, default=None,
+                   help="with --by-volume: comma-separated perp names never to pick")
     p.add_argument("--hours", required=True, type=_hours,
                    help=f"how long to collect (hours, > 0, at most {MAX_HOURS:g})")
     p.add_argument("--channels", default=list(DATA_CHANNELS), type=_channel_list,
@@ -109,18 +157,55 @@ def _setup_logging(log_path: Path) -> list[logging.Handler]:
     return handlers
 
 
+def _check_selection_flags(args) -> None:
+    if args.by_volume is None:
+        used = [f"--{f.replace('_', '-')}" for f in SELECTION_FLAGS if getattr(args, f, None) is not None]
+        if used:
+            raise SystemExit(f"{', '.join(used)} only apply with --by-volume")
+    elif args.min_volume is not None and args.max_volume is not None and args.min_volume > args.max_volume:
+        raise SystemExit(f"--min-volume {args.min_volume:g} is above --max-volume {args.max_volume:g}")
+
+
+def _select_by_volume(args, client) -> tuple[list[str], str]:
+    """Return (coins, run-notes prefix) for --by-volume; exits cleanly if too few coins qualify."""
+    universes = args.universe or list(UNIVERSES)
+    try:
+        picked = select_volume_ladder(
+            list_perp_volumes(client, universes=universes), args.by_volume,
+            min_volume_usd=args.min_volume, max_volume_usd=args.max_volume, exclude=args.exclude or ())
+    except ValueError as exc:
+        raise SystemExit(f"--by-volume: {exc}") from None
+    if len(picked) < args.by_volume:
+        logger.warning("only %d perps qualify; collecting all of them instead of %d",
+                       len(picked), args.by_volume)
+    logger.info("selected %d perps by 24 h volume (universe=%s):", len(picked), ",".join(universes))
+    for coin in picked:
+        logger.info("  %-16s %-6s $%s", coin.name, coin.universe, f"{coin.day_ntl_vlm:,.0f}")
+    prefix = f"by_volume={args.by_volume} universe={','.join(universes)}"
+    if args.min_volume is not None:
+        prefix += f" min_volume={args.min_volume:g}"
+    if args.max_volume is not None:
+        prefix += f" max_volume={args.max_volume:g}"
+    return [c.name for c in picked], prefix
+
+
 def run_collect(args, log_dir: str | Path = "logs") -> int:
+    _check_selection_flags(args)
     url = _database_url()   # fail before creating any file, engine or connection
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
     handlers = _setup_logging(log_dir / f"collect_{stamp}.log")
     try:
+        client = HyperliquidMarketClient(max_retries=5, min_interval_s=0.2)
+        coins, notes_prefix = args.coins, ""
+        if args.by_volume is not None:
+            coins, notes_prefix = _select_by_volume(args, client)
         session_factory = sessionmaker(bind=create_engine(url, pool_pre_ping=True), expire_on_commit=False)
         collector = MarketDataCollector(
-            args.coins, args.channels, session_factory,
-            HyperliquidMarketClient(max_retries=5, min_interval_s=0.2),
+            coins, args.channels, session_factory, client,
             duration_s=args.hours * 3600,
+            notes_prefix=notes_prefix,
             quarantine_path=log_dir / f"quarantine_{stamp}.jsonl",
             spill_path=log_dir / f"unwritten_{stamp}.jsonl",
         )

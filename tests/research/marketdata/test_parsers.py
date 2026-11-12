@@ -118,3 +118,29 @@ def test_error_channel_raises():
 
 def test_data_channels():
     assert DATA_CHANNELS == ("bbo", "trades")
+
+
+from research.marketdata.parsers import parse_book_top  # noqa: E402
+
+
+def _l2(bids, asks, coin="para:CRWD", time=1_700):
+    return {"channel": "l2Book", "data": {"coin": coin, "time": time, "levels": [bids, asks]}}
+
+
+def test_book_top_takes_first_level_of_each_side():
+    msg = _l2([{"px": "224.2", "sz": "1.5", "n": 2}, {"px": "224.0", "sz": "9", "n": 1}],
+              [{"px": "231.03", "sz": "0.25", "n": 1}])
+    rec = parse_book_top(msg)
+    assert rec == BboRecord("para:CRWD", 1_700, 22_420_000_000, 150_000_000, 2,
+                            23_103_000_000, 25_000_000, 1)
+
+
+def test_book_top_empty_side_is_none():
+    rec = parse_book_top(_l2([], [{"px": "1", "sz": "1", "n": 1}]))
+    assert (rec.bid_px, rec.bid_sz, rec.bid_n) == (None, None, None)
+    assert rec.ask_px == 100_000_000
+
+
+def test_book_top_ignores_other_channels_and_parse_message_ignores_l2book():
+    assert parse_book_top({"channel": "bbo", "data": {}}) is None
+    assert parse_message(_l2([], [])) == []

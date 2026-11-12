@@ -205,7 +205,10 @@ where noted.
    (connection, coin) is the subscribe snapshot, and its trades get null
    `mid_at_recv` / `best_bid_at_recv` / `best_ask_at_recv`; every later trade
    gets the latest BBO received on that same connection.
-2. **BBO pushed on (re)subscribe** is stored as a row (it is the true book
+2. **BBO pushed on (re)subscribe** is stored as a row (2026-11-12 correction: the
+   `bbo` channel pushes nothing on subscribe -- verified live on a thin HIP-3 book --
+   so the collector takes one `l2Book` snapshot per (connection, coin) and stores
+   its top of book as this row) (it is the true book
    state and is what carry-forward needs after a gap). Consumers counting
    "BBO changes" exclude the first row per (connection, coin); the read
    helpers expose `connection_id` so this is possible, and a helper flag

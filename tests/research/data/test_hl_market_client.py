@@ -74,3 +74,13 @@ def test_meta_payload():
         client.meta("xyz")
     assert m.request_history[0].json() == {"type": "meta"}
     assert m.request_history[1].json() == {"type": "meta", "dex": "xyz"}
+
+
+def test_meta_and_asset_ctxs_omits_dex_for_native():
+    client = HyperliquidMarketClient()
+    with requests_mock.Mocker() as m:
+        m.post(BASE_URL, json=[{"universe": []}, []])
+        client.meta_and_asset_ctxs()
+        client.meta_and_asset_ctxs("xyz")
+    assert m.request_history[0].json() == {"type": "metaAndAssetCtxs"}
+    assert m.request_history[1].json() == {"type": "metaAndAssetCtxs", "dex": "xyz"}

@@ -376,3 +376,14 @@ def test_coverage_omits_subscriptions_without_a_coin(md_session):
 
     assert df["coin"].tolist() == ["BTC"]
     assert df["channel"].tolist() == ["bbo"]
+
+
+def test_frames_read_hip3_perps_by_prefixed_name(md_session):
+    hip3 = _asset(md_session, "xyz:NVDA", "hip3", 110_001)
+    _asset(md_session, "xyz:NVDA", "spot", 10_001)          # same name, other type: never selected
+    _, (conn,) = _run_conn(md_session)
+    md_session.add(_bbo(hip3, conn, 1_000, bid=(100, 1, 1), ask=(101, 1, 1)))
+    md_session.commit()
+
+    assert bbo_frame(md_session, "xyz:NVDA", 0, 10_000)["server_time"].tolist() == [1_000]
+    assert len(trades_frame(md_session, "xyz:NVDA", 0, 10_000)) == 0
