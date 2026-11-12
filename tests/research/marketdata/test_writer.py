@@ -410,3 +410,52 @@ def test_dead_thread_rows_are_spilled(tmp_path):
         writer.stop(timeout_s=10)
     records = [json.loads(line) for line in spill.read_text(encoding="utf-8").splitlines()]
     assert [r["row"] for r in records] == [_bbo_row(1), 5]
+
+
+def test_rows_arriving_during_a_batch_wait_commit_together():
+    """One wake-up per batch: rows submitted while the batch waits land in one commit."""
+    import time
+    sink = FakeSink()
+    writer = BatchWriter(sink, max_batch_age_s=0.3)
+    writer.start()
+    for i in range(20):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+        time.sleep(0.005)
+    time.sleep(0.5)
+    assert sink.commits == 1
+    assert len(sink.rows("bbo")) == 20
+    writer.stop(timeout_s=5)
+
+
+def test_stop_cuts_a_batch_wait_short():
+    import time
+    sink = FakeSink()
+    writer = BatchWriter(sink, max_batch_age_s=30)
+    writer.start()
+    writer.submit(Bbo.__table__, _bbo_row(1))
+    time.sleep(0.05)                      # the writer is now waiting on its 30 s batch
+    t = time.monotonic()
+    writer.stop(timeout_s=5)
+    assert time.monotonic() - t < 2
+    assert len(sink.rows("bbo")) == 1
+
+
+def test_backlog_beyond_max_batch_rows_flushes_back_to_back():
+    import time
+    sink = FakeSink()
+    writer = BatchWriter(sink, max_batch_rows=10, max_batch_age_s=0.5)
+    for i in range(35):                   # queued before the thread starts: a backlog
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    t = time.monotonic()
+    writer.start()
+    while len(sink.rows("bbo")) < 35 and time.monotonic() - t < 5:
+        time.sleep(0.01)
+    assert len(sink.rows("bbo")) == 35
+    assert time.monotonic() - t < 1.5      # one batch wait, not four
+    assert sink.commits == 4
+    writer.stop(timeout_s=5)
+
+
+def test_default_batch_age_is_two_seconds():
+    import inspect
+    assert inspect.signature(BatchWriter).parameters["max_batch_age_s"].default == 2.0

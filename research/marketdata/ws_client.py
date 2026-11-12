@@ -53,6 +53,13 @@ class DisconnectInfo:
             object.__setattr__(self, "detail", self.detail[:DETAIL_MAX_CHARS])
 
 
+def create_socket(url: str, **kwargs: Any) -> Any:
+    """Default socket factory. websocket-client validates every text frame's UTF-8 in pure
+    Python, byte by byte (~65 us per frame here); skip it -- the frame is still decoded with
+    Python's C UTF-8 codec, which rejects invalid bytes anyway."""
+    return websocket.create_connection(url, skip_utf8_validation=True, **kwargs)
+
+
 def _noop(*_args: Any) -> None:
     return None
 
@@ -76,7 +83,7 @@ class HyperliquidWsClient:
         connect_timeout_s: float = 10.0,
         backoff_initial_s: float = 1.0,
         backoff_max_s: float = 60.0,
-        socket_factory: Callable[..., Any] = websocket.create_connection,
+        socket_factory: Callable[..., Any] = None,  # type: ignore[assignment]
         clock_ms: Callable[[], int] = _epoch_ms,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -91,7 +98,7 @@ class HyperliquidWsClient:
         self._connect_timeout_s = connect_timeout_s
         self._backoff_initial_s = backoff_initial_s
         self._backoff_max_s = backoff_max_s
-        self._socket_factory = socket_factory
+        self._socket_factory = socket_factory or create_socket
         self._clock_ms = clock_ms
         self._sleep = sleep
 

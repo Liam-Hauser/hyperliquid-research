@@ -65,7 +65,7 @@ class BatchWriter:
         session_factory: Callable[[], Any],
         *,
         max_batch_rows: int = 5000,
-        max_batch_age_s: float = 0.5,
+        max_batch_age_s: float = 2.0,
         retry_delays_s: tuple[float, ...] = (1, 2, 5, 10, 30),
         warn_queue_rows: int = 200_000,
         sleep: Callable[[float], None] = time.sleep,
@@ -94,6 +94,7 @@ class BatchWriter:
         # Rows taken off the queue but not yet committed (guarded by _lock; the
         # writer thread appends to this list only while holding _lock).
         self._in_flight: list[_Item] = []
+        self._wake = threading.Event()  # set by stop(): ends a batch wait early
         self._spilled = False  # guarded by _lock; set once stop() spilled the backlog
         self._spill_lock = threading.Lock()  # serialises appends to spill_path
         self._last_warn = float("-inf")
@@ -124,6 +125,7 @@ class BatchWriter:
         if not self._stop_requested:  # a second stop() must not queue a second sentinel
             self._stop_requested = True
             self._queue.put(_STOP)
+            self._wake.set()  # cut a batch wait short
         self._thread.join(timeout_s)
         if self._thread.is_alive():
             spilled = self._spill_remaining()
@@ -163,38 +165,45 @@ class BatchWriter:
             )
 
     def _loop(self) -> None:
-        pending: list[_Item] = []
-        first_at = 0.0
+        """Wake once per batch, not once per row: block for a batch's first row, sleep
+        until the batch is due (stop() wakes it early), then take everything queued in
+        one pass. Per-row wake-ups cost more CPU than the inserts themselves."""
+        backlog = False  # the last pass hit max_batch_rows: flush again without waiting
         while True:
             if self._spilled:
                 # stop() timed out and spilled every uncommitted row -- the _STOP
                 # sentinel included -- so nothing is left to do: exit, don't idle.
                 return
-            if pending:
-                timeout = max(0.0, first_at + self._max_batch_age_s - time.monotonic())
-            else:
-                timeout = self._max_batch_age_s  # idle: block, don't spin
             try:
-                item = self._queue.get(timeout=timeout)
+                item = self._queue.get(timeout=self._max_batch_age_s)  # idle: block, don't spin
             except queue.Empty:
-                item = None
-
+                self._maybe_warn()
+                continue
+            pending: list[_Item] = []
             if item is _STOP:
                 self._drain(pending)
                 return
-            if item is not None:
-                if not pending:
-                    first_at = time.monotonic()
+            self._take(pending, item)
+            if not backlog:
+                self._wake.wait(self._max_batch_age_s)
+            stop_seen = False
+            backlog = True
+            while len(pending) < self._max_batch_rows:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    backlog = False
+                    break
+                if item is _STOP:
+                    stop_seen = True
+                    break
                 self._take(pending, item)
             self._maybe_warn()
-
-            if pending and (
-                len(pending) >= self._max_batch_rows
-                or time.monotonic() - first_at >= self._max_batch_age_s
-            ):
-                self._flush(pending)
-                pending = []
-                self._set_in_flight(pending)
+            if stop_seen:
+                self._drain(pending)
+                return
+            self._flush(pending)
+            self._set_in_flight([])
 
     def _drain(self, pending: list[_Item]) -> None:
         """Final flush: everything still queued, in max_batch_rows chunks."""

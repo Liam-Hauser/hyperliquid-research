@@ -130,6 +130,11 @@ python -m research.cli collect --by-volume 6 --max-volume 1e6 --hours 24
 
 `research.marketdata.universe` (`list_perp_volumes`, `select_volume_ladder`) does the same from Python.
 
+**Resource use** (measured 2026-11-12, 8 most liquid perps, ~40-70 messages/s): the collector uses about
+3% of one CPU core (about 0.2% of a 12-thread laptop) and ~70-100 MB of RAM, flat over time; Postgres adds
+about 2-3% of one core. Rows are committed in batches every 2 s, so a hard kill (power loss, `taskkill /f`)
+can lose up to the last 2 s of rows; Ctrl+C and a normal end lose nothing.
+
 Ctrl+C stops cleanly (buffered rows are flushed and every open row is closed). The run id is printed at the end.
 On Windows Ctrl+C can take up to ~60 s to take effect: press it **once** and wait -- a second press aborts whichever
 shutdown step is running (the remaining steps still run, but the run ends `error`).

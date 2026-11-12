@@ -498,3 +498,13 @@ def test_snapshot_subscription_added_while_connected_is_sent():
     client.run(stop)
 
     assert sock.sent == [sub_msg("bbo", "ETH"), sub_msg("l2Book", "ETH")]
+
+
+def test_default_socket_factory_skips_pure_python_utf8_validation(monkeypatch):
+    from research.marketdata import ws_client
+    seen = {}
+    monkeypatch.setattr(ws_client.websocket, "create_connection", lambda url, **kw: seen.update(kw) or "sock")
+    assert ws_client.create_socket("wss://x", timeout=3) == "sock"
+    assert seen == {"skip_utf8_validation": True, "timeout": 3}
+    client = HyperliquidWsClient(on_message=lambda *_: None)
+    assert client._socket_factory is ws_client.create_socket
