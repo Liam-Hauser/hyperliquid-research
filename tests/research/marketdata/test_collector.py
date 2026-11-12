@@ -921,8 +921,8 @@ class RecordingUi:
     def __init__(self, fail=False):
         self.snaps, self.fail = [], fail
 
-    def tick(self, snap):
-        self.snaps.append(snap)
+    def tick(self, source):
+        self.snaps.append(source())
         if self.fail:
             raise RuntimeError("ui bug")
 
@@ -986,3 +986,17 @@ def test_snapshot_elapsed_uses_the_run_clock_not_wall_time():
     assert collector.snapshot().elapsed_s == 0.0      # before run(): nothing elapsed
     collector.run()
     assert collector.snapshot().elapsed_s >= 0.0
+
+
+def test_snapshot_cost_is_linear_in_coins():
+    import time as _time
+    coins = [f"C{i}" for i in range(300)]
+    collector, *_ = make_collector([], coins=("BTC",), raise_after=KeyboardInterrupt())
+    collector._coins = coins
+    collector._last_msg_ms = {(ch, c): 1 for c in coins for ch in ("bbo", "trades")}
+    t = _time.perf_counter()
+    for _ in range(20):
+        snap = collector.snapshot()
+    per = (_time.perf_counter() - t) / 20
+    assert len(snap.coins) == 300 and snap.coins[0].last_msg_ms == 1
+    assert per < 0.003                               # was quadratic: ~10 ms at 300 coins

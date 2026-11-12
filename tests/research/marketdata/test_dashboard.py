@@ -81,7 +81,7 @@ def test_narrow_and_short_terminals_are_cut_not_wrapped():
     lines = plain(render(snap(coins=many), Extras({}), width=50, height=20, color=False))
     assert all(len(line) <= 50 for line in lines)
     assert len(lines) <= 20
-    assert any("more coins" in line for line in lines)
+    assert any("coins 1-" in line and "of 50" in line for line in lines)
 
 
 def test_events_box_and_frame_before_first_bbo():
@@ -128,7 +128,8 @@ def test_driver_draws_mutes_console_toggles_and_restores():
     console = logging.StreamHandler(io.StringIO())
     console.setLevel(logging.INFO)
     keys = Keys()
-    dash = TerminalDashboard(console, stream=out, key_source=keys, size=lambda: (110, 40))
+    dash = TerminalDashboard(console, stream=out, key_source=keys, size=lambda: (110, 40),
+                             redraw_interval_s=0)
     dash.tick(snap())
     assert "\x1b[?1049h" in out.getvalue() and "RUNNING" in out.getvalue()
     assert console.level > logging.CRITICAL                       # console muted while shown
@@ -250,3 +251,98 @@ def test_event_messages_are_stripped_of_control_characters():
 def test_elapsed_comes_from_the_snapshot():
     lines = plain(render(snap(elapsed_s=7_200.0), Extras({}), width=110, color=False))
     assert "elapsed 2h00m / 24h00m" in "\n".join(lines)
+
+
+def _coins(n):
+    return [CoinSnapshot(f"C{i:03d}", None, i, 0, None) for i in range(n)]
+
+
+def test_table_scrolls_with_offset_and_shows_position():
+    from research.marketdata.dashboard import table_rows
+    page = table_rows(30)
+    lines = plain(render(snap(coins=_coins(100)), Extras({}), width=110, height=30, color=False,
+                         offset=10))
+    names = [l.split()[1] for l in lines if l.startswith(" ● C")]
+    assert names == [f"C{i:03d}" for i in range(10, 10 + page)]
+    assert any(f"coins 11-{10 + page} of 100" in l for l in lines)
+    assert len(lines) <= 30
+
+
+def test_offset_is_clamped_and_no_indicator_when_everything_fits():
+    lines = plain(render(snap(coins=_coins(100)), Extras({}), width=110, height=30, color=False,
+                         offset=10_000))
+    names = [l.split()[1] for l in lines if l.startswith(" ● C")]
+    assert names[-1] == "C099"                                  # last page, not past the end
+    few = plain(render(snap(coins=_coins(3)), Extras({}), width=110, height=30, color=False, offset=2))
+    assert [l.split()[1] for l in few if l.startswith(" ● C")] == ["C000", "C001", "C002"]
+    assert not any("coins " in l and " of " in l for l in few)
+
+
+def test_arrow_and_page_keys_map_to_names(monkeypatch):
+    import sys
+    import types
+
+    from research.marketdata import dashboard as d
+    pending = ["\xe0", "H", "\xe0", "P", "\x00", "I", "\xe0", "Q", "\xe0", "G", "\xe0", "O", "\x00", "D"]
+    fake = types.SimpleNamespace(kbhit=lambda: bool(pending), getwch=lambda: pending.pop(0))
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    assert [d.windows_key() for _ in range(7)] == ["up", "down", "pgup", "pgdn", "home", "end", None]
+
+
+def test_driver_scrolls_on_keys_and_redraws_at_once(monkeypatch):
+    import research.marketdata.dashboard as d
+    from research.marketdata.dashboard import table_rows
+    clock = [100.0]
+    monkeypatch.setattr(d.time, "monotonic", lambda: clock[0])
+    out = io.StringIO()
+    keys = Keys()
+    dash = TerminalDashboard(None, stream=out, key_source=keys, size=lambda: (111, 30))
+    s = snap(coins=_coins(100))
+    page = table_rows(30)
+
+    def frame():
+        return ANSI.sub("", out.getvalue().split("\x1b[H")[-1])
+
+    dash.tick(s)
+    assert "coins 1-" in frame()
+    _reset(out)
+    dash.tick(s)                                   # same second, no key: nothing redrawn
+    assert out.getvalue() == ""
+    keys.keys += ["down", "j"]
+    dash.tick(s)                                   # key: redrawn immediately
+    assert f"coins 3-{2 + page} of 100" in frame()
+    keys.keys += ["pgdn"]
+    dash.tick(s)
+    assert f"coins {3 + page}-" in frame()
+    keys.keys += ["end"]
+    dash.tick(s)
+    assert f"-100 of 100" in frame()
+    keys.keys += ["home", "up", "k"]
+    dash.tick(s)
+    assert "coins 1-" in frame()
+    _reset(out)
+    clock[0] += 1.0                                 # a second later: regular redraw
+    dash.tick(s)
+    assert "coins 1-" in frame()
+    dash.close()
+
+
+def test_driver_builds_the_snapshot_only_when_it_draws(monkeypatch):
+    import research.marketdata.dashboard as d
+    clock = [100.0]
+    monkeypatch.setattr(d.time, "monotonic", lambda: clock[0])
+    built = []
+
+    def source():
+        built.append(1)
+        return snap()
+
+    dash = TerminalDashboard(None, stream=io.StringIO(), key_source=Keys(), size=lambda: (110, 40))
+    dash.tick(source)
+    dash.tick(source)
+    dash.tick(source)
+    assert len(built) == 1
+    clock[0] += 1.0
+    dash.tick(source)
+    assert len(built) == 2
+    dash.close()

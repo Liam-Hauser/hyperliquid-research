@@ -318,12 +318,13 @@ class MarketDataCollector:
     def snapshot(self) -> CollectorSnapshot:
         """A display snapshot; reads plain counters without locks (any thread, any time)."""
         latest = dict(self._latest_bbo)
-        last = dict(self._last_msg_ms)
-        coins = []
-        for coin in self._coins:
-            times = [t for (_ch, c), t in last.items() if c == coin]
-            coins.append(CoinSnapshot(coin, latest.get(coin), self._coin_bbo.get(coin, 0),
-                                      self._coin_trades.get(coin, 0), max(times) if times else None))
+        last: dict[str, int] = {}
+        for (_channel, coin), t in list(self._last_msg_ms.items()):   # one pass: linear in coins
+            if t > last.get(coin, -1):
+                last[coin] = t
+        coins = [CoinSnapshot(coin, latest.get(coin), self._coin_bbo.get(coin, 0),
+                              self._coin_trades.get(coin, 0), last.get(coin))
+                 for coin in self._coins]
         ws = self._ws
         return CollectorSnapshot(
             run_id=self._run_id, now_ms=self._clock_ms(), started_ms=self._started_ms,
@@ -340,7 +341,7 @@ class MarketDataCollector:
         if self._ui is None:
             return
         try:
-            self._ui.tick(self.snapshot())
+            self._ui.tick(self.snapshot)   # the ui builds the snapshot only when it draws
         except Exception:  # noqa: BLE001 - a display bug must never stop collection
             # Close it rather than leave a frozen frame that looks live over a muted console.
             self._close_ui()

@@ -221,6 +221,7 @@ def run_collect(args, log_dir: str | Path = "logs") -> int:
             quarantine_path=log_dir / f"quarantine_{stamp}.jsonl",
             spill_path=log_dir / f"unwritten_{stamp}.jsonl",
             ui=ui,
+            ui_interval_s=0.2,   # key polling; the dashboard still redraws once a second
         )
         run_id = collector.run()
     except BaseException:

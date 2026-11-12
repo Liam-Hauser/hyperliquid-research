@@ -32,8 +32,20 @@ CPU_WINDOW_S = 5.0      # Windows' process clock ticks in 15.6 ms steps: average
 Segment = tuple[str, str]   # (text, ANSI style codes; "" = plain)
 
 # Box/status characters, with a plain-ASCII set for terminals whose encoding lacks them.
-UNICODE_GLYPHS = {"dot": "●", "full": "█", "empty": "░", "sep": "·", "more": "…"}
-ASCII_GLYPHS = {"dot": "*", "full": "#", "empty": "-", "sep": "|", "more": "..."}
+UNICODE_GLYPHS = {"dot": "●", "full": "█", "empty": "░", "sep": "·", "more": "…", "updown": "↑↓"}
+ASCII_GLYPHS = {"dot": "*", "full": "#", "empty": "-", "sep": "|", "more": "...", "updown": "up/down"}
+
+HEADER_ROWS = 7        # title, progress, websocket, database, process, blank, table head
+FOOTER_ROWS = 5 + 5    # position line, blank, events rule, EVENT_LINES events, summary, key hints
+
+
+def table_rows(height: int) -> int:
+    """How many coin rows fit on a terminal ``height`` rows tall (at least 1)."""
+    return max(1, height - HEADER_ROWS - FOOTER_ROWS)
+
+
+def clamp_offset(offset: int, n_coins: int, page: int) -> int:
+    return max(0, min(offset, n_coins - page)) if n_coins > page else 0
 
 
 def glyphs_for(stream: TextIO) -> dict[str, str]:
@@ -92,7 +104,7 @@ class Extras:
 
 
 def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height: int = 40,
-           color: bool = True, glyphs: dict[str, str] = UNICODE_GLYPHS) -> list[str]:
+           color: bool = True, glyphs: dict[str, str] = UNICODE_GLYPHS, offset: int = 0) -> list[str]:
     """Screen lines for one frame."""
     dot, sep = glyphs["dot"], glyphs["sep"]
     now_s = snap.now_ms / 1000
@@ -146,15 +158,11 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
     lines.append([(" database   ", ""), db,
                   (f"   written {written.get('bbo', 0):,} bbo {sep} {written.get('trades', 0):,} trades"
                    f"   queue ", ""), (f"{queued:,}", YELLOW if queued > 10_000 else "")])
-    proc = []
-    if extras.cpu_pct is not None:
-        proc.append(f"cpu {extras.cpu_pct:.1f}%")
-    if extras.rss_mb is not None:
-        proc.append(f"mem {extras.rss_mb:.0f} MB")
+    proc = [f"cpu {extras.cpu_pct:.1f}%" if extras.cpu_pct is not None else "cpu -",
+            f"mem {extras.rss_mb:.0f} MB" if extras.rss_mb is not None else "mem -"]
     if snap.dropped_unattributed:
         proc.append(f"dropped {snap.dropped_unattributed:,}")
-    if proc:
-        lines.append([(" " + "   ".join(proc), DIM)])
+    lines.append([(" " + "   ".join(proc), DIM)])   # always present: the layout stays fixed
     lines.append([])
 
     # coin table
@@ -162,9 +170,9 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
     head = (f"   {'coin':<{name_w}}  {'bid':>12} {'ask':>12} {'spread':>9} {'mid':>13}"
             f" {'bbo/s':>7} {'bbo':>10} {'trades':>9} {'last':>6}")
     lines.append([(head, BOLD)])
-    fixed = len(lines) + 1 + 2 + EVENT_LINES + 2      # rows after the table
-    room = max(1, height - fixed)
-    shown = snap.coins if len(snap.coins) <= room else snap.coins[: room - 1]
+    page = table_rows(height)
+    offset = clamp_offset(offset, len(snap.coins), page)
+    shown = snap.coins[offset: offset + page]
     for c in shown:
         age = None if c.last_msg_ms is None else (snap.now_ms - c.last_msg_ms) / 1000
         if not snap.connected:
@@ -188,7 +196,8 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
                       (f" {rate:>7.1f} {c.bbo_count:>10,} {c.trade_count:>9,} ", ""),
                       (f"{last:>6}", YELLOW if health == YELLOW else "")])
     if len(shown) < len(snap.coins):
-        lines.append([(f"   {glyphs['more']} {len(snap.coins) - len(shown)} more coins (enlarge the window)", DIM)])
+        lines.append([(f"   coins {offset + 1}-{offset + len(shown)} of {len(snap.coins)}", BOLD),
+                      (f"   {glyphs['updown']} PgUp PgDn Home End (or j/k) to scroll", DIM)])
     lines.append([])
 
     # events
@@ -211,7 +220,7 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
     outages = snap.outages + (1 if snap.down_since_ms is not None else 0)
     lines.append(_rule(f"{extras.errors} errors {sep} {outages} outages {sep} {fmt_duration(elapsed)}",
                        width, bar))
-    lines.append([(" [d] hide dashboard   [Ctrl+C] stop", DIM)])
+    lines.append([(f" [d] hide dashboard   [{glyphs['updown']}/PgUp/PgDn] scroll   [Ctrl+C] stop", DIM)])
     return [_line(segs, width, color) for segs in lines]
 
 
@@ -280,6 +289,10 @@ def enable_ansi(stream: TextIO) -> bool:
         return False
 
 
+_SPECIAL_KEYS = {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn", "G": "home", "O": "end"}
+_SCROLL_KEYS = {"up": -1, "k": -1, "down": 1, "j": 1}
+
+
 def windows_key() -> str | None:
     """A pending key press from the Windows console, if any (never blocks)."""
     try:
@@ -290,8 +303,7 @@ def windows_key() -> str | None:
         return None
     key = msvcrt.getwch()
     if key in ("\x00", "\xe0"):   # function/arrow keys arrive as a prefix + code (F10 = "\x00" "D")
-        msvcrt.getwch()
-        return None
+        return _SPECIAL_KEYS.get(msvcrt.getwch())
     return key
 
 
@@ -337,7 +349,7 @@ class TerminalDashboard:
     def __init__(self, console: logging.Handler | None = None, *, stream: TextIO | None = None,
                  key_source: Callable[[], str | None] = windows_key, color: bool = True,
                  visible: bool = True, size: Callable[[], tuple[int, int]] | None = None,
-                 quick_edit_guard: bool = True) -> None:
+                 quick_edit_guard: bool = True, redraw_interval_s: float = 1.0) -> None:
         self._console = console
         self._console_level = console.level if console is not None else logging.NOTSET
         self._stream = stream or sys.stdout
@@ -349,6 +361,9 @@ class TerminalDashboard:
         self._closed = False
         self._glyphs = glyphs_for(self._stream)
         self._quick_edit_guard = quick_edit_guard
+        self._redraw_interval_s = redraw_interval_s
+        self._last_draw = float("-inf")
+        self._offset = 0
         self._saved_input_mode: tuple[int, int] | None = None
         self._size = size or (lambda: tuple(shutil.get_terminal_size((110, 40))))
         self._events = EventBuffer()
@@ -357,7 +372,9 @@ class TerminalDashboard:
         self._cpu_pct: float | None = None
 
     # ui protocol
-    def tick(self, snap: CollectorSnapshot) -> None:
+    def tick(self, source: CollectorSnapshot | Callable[[], CollectorSnapshot]) -> None:
+        """Poll keys; redraw at once after a key, else at most every ``redraw_interval_s``.
+        ``source`` may be a zero-argument callable, so the snapshot is only built when drawn."""
         if self._closed:
             return
         if not self._started:
@@ -366,18 +383,35 @@ class TerminalDashboard:
             self._disable_quick_edit()
             if self._want_visible:
                 self._show()
+        width, height = self._size()
+        page = table_rows(height)
+        changed = False
         while (key := self._keys()) is not None:
             if key.lower() == "d":
                 self._hide() if self._shown else self._show()
-        rates = self._rates(snap)
-        if not self._shown:
+            elif key in _SCROLL_KEYS:
+                self._offset += _SCROLL_KEYS[key]
+            elif key in ("pgup", "pgdn"):
+                self._offset += page if key == "pgdn" else -page
+            elif key == "home":
+                self._offset = 0
+            elif key == "end":
+                self._offset = 1 << 30
+            else:
+                continue
+            changed = True
+        now = time.monotonic()
+        if not self._shown or (not changed and now - self._last_draw < self._redraw_interval_s):
             return
-        width, height = self._size()
+        self._last_draw = now
+        snap = source() if callable(source) else source
+        self._offset = clamp_offset(self._offset, len(snap.coins), page)
+        rates = self._rates(snap)
         with self._events.lock:   # other threads append under the handler lock
             events = tuple(self._events.events)
         extras = Extras(rates, self._cpu(), rss_mb(), events, self._events.errors)
         lines = render(snap, extras, width=max(40, width - 1), height=height, color=self._color,
-                       glyphs=self._glyphs)
+                       glyphs=self._glyphs, offset=self._offset)
         self._write("\x1b[H" + "\x1b[K\n".join(lines) + "\x1b[K\x1b[J")
 
     def close(self) -> None:
