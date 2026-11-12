@@ -104,8 +104,16 @@ class FakeTracker:
     def __init__(self):
         self.calls = []
         self._next_conn = 100
+        self.order = []            # call order of close_stale / start_run (not in `calls`)
+        self.stale_calls = []
+
+    def close_stale(self, now_ms):
+        self.order.append("close_stale")
+        self.stale_calls.append(now_ms)
+        return []
 
     def start_run(self, init_ms, notes, git_hash):
+        self.order.append("start_run")
         self.calls.append(("start_run", init_ms, notes))
         return 7
 
@@ -1266,3 +1274,19 @@ def test_disk_figure_is_known_from_the_start_when_space_is_fine():
     collector.run()
     assert guard.checks == 1
     assert collector.snapshot().disk_free_gb == 77.0
+
+
+def test_stale_runs_are_closed_before_the_new_run_starts():
+    collector, tracker, _, _, _ = make_collector([lambda ws: ws.connect(1_000)])
+    collector.run()
+    assert tracker.order[:2] == ["close_stale", "start_run"] and tracker.stale_calls == [5_000]
+
+
+def test_a_failing_stale_run_cleanup_does_not_prevent_collection(caplog):
+    class Broken(FakeTracker):
+        def close_stale(self, now_ms):
+            raise RuntimeError("db hiccup")
+
+    collector, tracker, *_ = make_collector([lambda ws: ws.connect(1_000)], tracker=Broken())
+    assert collector.run() == 7
+    assert "closing stale runs failed" in caplog.text and tracker.named("start_run")

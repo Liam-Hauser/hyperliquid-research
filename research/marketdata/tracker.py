@@ -16,20 +16,28 @@ from __future__ import annotations
 import logging
 import subprocess
 
-from sqlalchemy import update
+from datetime import datetime, timezone
+
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from research.marketdata.schema import (
+    Bbo,
     Connection,
     ConnectionSubscription,
     Run,
     RunAssetActivity,
+    Trade,
 )
 from research.marketdata.ws_client import DisconnectInfo
 
 NOTES_MAX_CHARS = 256
 DETAIL_MAX_CHARS = 128
 GIT_TIMEOUT_S = 5
+STALE_DETAIL = "not closed (process ended abruptly); closed at next start"
+# Rows can carry a server_time older than the connection (replayed trades); looking back this far keeps the
+# per-table aggregate on the recent chunks only (the hypertables are partitioned by server_time).
+ACTIVITY_LOOKBACK_MS = 24 * 3_600_000
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +56,25 @@ def git_hash(repo_dir: str | None = None) -> str | None:
     except Exception:
         return None
     return result.stdout.strip() or None
+
+
+def last_activity(session: Session, conns: list[Connection]) -> dict[int, int]:
+    """connection id -> the latest of max(server_time) and max(local_recv_time) over its bbo and trades
+    rows (fallback: the connection's init_time). Two aggregate queries, however many rows there are."""
+    if not conns:
+        return {}
+    ids = [c.id for c in conns]
+    lo = min(c.init_time for c in conns) - ACTIVITY_LOOKBACK_MS
+    last = {c.id: c.init_time for c in conns}
+    for table in (Bbo, Trade):
+        rows = session.execute(
+            select(table.connection_id, func.max(table.server_time), func.max(table.local_recv_time))
+            .where(table.connection_id.in_(ids), table.server_time >= lo)
+            .group_by(table.connection_id)
+        )
+        for conn_id, server, recv in rows:
+            last[conn_id] = max(last[conn_id], server, recv)
+    return last
 
 
 class CollectionTracker:
@@ -153,3 +180,45 @@ class CollectionTracker:
             logger.warning("run %d was already ended (or does not exist); left as is", run_id)
             return False
         return True
+
+    def close_stale(self, now_ms: int) -> list[int]:
+        """Close every collector run a crashed process left open; returns their ids.
+
+        The collector is the single writer (one per machine, under a lock), so a run still open when a
+        collector starts is stale. Each open connection ends at its last stored row (never later than
+        ``now_ms``; its init_time if it stored nothing), the run at its latest connection end. The next
+        run's start time is deliberately not used: it would pretend the dead time was covered."""
+        closed: list[int] = []
+        with self._session_factory() as session:
+            stale = list(session.scalars(
+                select(Run).where(Run.kind == "collector", Run.ended_time.is_(None)).order_by(Run.id)))
+            for run in stale:
+                conns = list(session.scalars(select(Connection).where(Connection.run_id == run.id)))
+                open_conns = [c for c in conns if c.ended_time is None]
+                seen = last_activity(session, open_conns)
+                ends = [c.ended_time for c in conns if c.ended_time is not None]
+                for conn in open_conns:
+                    end = min(max(seen[conn.id], conn.init_time), max(now_ms, conn.init_time))
+                    ends.append(end)
+                    session.execute(
+                        update(ConnectionSubscription)
+                        .where(ConnectionSubscription.connection_id == conn.id,
+                               ConnectionSubscription.unsubscribed_at.is_(None))
+                        .values(unsubscribed_at=end))
+                    session.execute(
+                        update(Connection).where(Connection.id == conn.id, Connection.ended_time.is_(None))
+                        .values(ended_time=end, end_reason="error", ended_by="network",
+                                end_detail=STALE_DETAIL))
+                run_end = max([run.init_time, *ends])
+                session.execute(
+                    update(RunAssetActivity)
+                    .where(RunAssetActivity.run_id == run.id, RunAssetActivity.ended_at.is_(None))
+                    .values(ended_at=run_end))
+                session.execute(
+                    update(Run).where(Run.id == run.id, Run.ended_time.is_(None))
+                    .values(ended_time=run_end, end_reason="error"))
+                session.commit()
+                closed.append(run.id)
+                logger.warning("closed stale run %d (ended abruptly) at %s UTC", run.id,
+                               datetime.fromtimestamp(run_end / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+        return closed

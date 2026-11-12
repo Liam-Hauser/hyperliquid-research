@@ -186,6 +186,9 @@ Times are UTC unless they carry an offset; `[start, end)` takes the rows from ev
 (`gaps` in `coins.csv`). Every run in the range must have ended; the volumes come from `--selection-file`,
 else from the earliest run's log.
 
+A run a crash left open is closed at the next `collect` start (ended at its last stored row, never at the
+next run's start); an export of a still-unclosed older run derives the same end and says so in the README.
+
 **Resource use** (measured 2026-11-12 on this laptop):
 
 | load | collector CPU (one core) | notes |

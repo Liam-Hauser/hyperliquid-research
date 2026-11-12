@@ -106,8 +106,16 @@ class FakeTracker:
     def __init__(self) -> None:
         self.calls: list[tuple] = []
         self._next_conn = 100
+        self.order = []            # call order of close_stale / start_run (not in `calls`)
+        self.stale_calls = []
+
+    def close_stale(self, now_ms):
+        self.order.append("close_stale")
+        self.stale_calls.append(now_ms)
+        return []
 
     def start_run(self, init_ms, notes, git_hash):
+        self.order.append("start_run")
         self.calls.append(("start_run", init_ms, notes))
         return 7
 

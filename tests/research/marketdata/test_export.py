@@ -1,9 +1,11 @@
 """Run export to Parquet/CSV: values, snapshot flags, coverage, coins, refusal of active runs, zip."""
 import csv
+import time
 import zipfile
 
 import pyarrow.parquet as pq
 import pytest
+from sqlalchemy import select
 
 from research.marketdata.export import export_range, export_run, selection_from_logs
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run, Trade
@@ -119,8 +121,8 @@ def test_coin_filter_and_unknown_coins(md_session, md_session_factory, tmp_path)
 
 def test_refuses_an_active_or_missing_run(md_session, md_session_factory, tmp_path):
     run_id = _seed(md_session, ended=False)
-    with pytest.raises(ValueError, match="still running"):
-        export_run(md_session_factory, run_id, tmp_path / "o", log_dir=tmp_path)
+    with pytest.raises(ValueError, match="still running"):       # its last stored row is under 5 min old
+        export_run(md_session_factory, run_id, tmp_path / "o", log_dir=tmp_path, now_ms=T0 + 660_000)
     with pytest.raises(ValueError, match="does not exist"):
         export_run(md_session_factory, 999_999, tmp_path / "o", log_dir=tmp_path)
 
@@ -244,7 +246,8 @@ def test_range_takes_rows_from_both_runs_clipped_to_the_range(md_session, md_ses
     with open(tmp_path / "r" / "coins.csv", encoding="utf-8") as f:
         coins = {r["coin"]: r for r in csv.DictReader(f)}
     assert set(coins) == {"W", "xyz:NVDA"}                      # BTC only lives in the run outside
-    assert coins["W"]["gaps"] == "1" and coins["xyz:NVDA"]["gaps"] == "0"
+    # W: one hole between the runs. NVDA (only in run A) stops at T0+600k, well before END: a trailing gap.
+    assert coins["W"]["gaps"] == "1" and coins["xyz:NVDA"]["gaps"] == "1"
     assert coins["W"]["covered_minutes"] == str(round((500_000 + 300_000) / 60_000, 1))
     assert coins["W"]["bbo_rows"] == "4" and coins["W"]["trade_rows"] == "3"
     readme = (tmp_path / "r" / "README.md").read_text(encoding="utf-8")
@@ -324,11 +327,13 @@ def test_range_refusals(md_session, md_session_factory, tmp_path):
         export_range(md_session_factory, T0 + 2_000_000, T0 + 3_000_000, tmp_path / "o", log_dir=tmp_path)
     assert not (tmp_path / "o").exists()                                  # nothing written on refusal
 
-    active = Run(kind="collector", init_time=T0 + 1_700_000, ended_time=None)
+    latest = RUN_C_AT + 1_000_000                                   # after every other run
+    active = Run(kind="collector", init_time=latest, ended_time=None)
     md_session.add(active)
     md_session.commit()
     with pytest.raises(ValueError, match=f"run {active.id} is still running"):
-        export_range(md_session_factory, START, T0 + 2_000_000, tmp_path / "o", log_dir=tmp_path)
+        export_range(md_session_factory, START, latest + 500_000, tmp_path / "o", log_dir=tmp_path,
+                     now_ms=latest + 60_000)
     # A range that ends before the active run started is fine.
     assert export_range(md_session_factory, START, END, tmp_path / "ok", log_dir=tmp_path).run_ids == [ra, rb]
 
@@ -393,8 +398,86 @@ def test_cli_export_argument_errors(cli, args, message):
 
 def test_cli_refuses_an_active_run_in_range(md_session, cli):
     _seed_campaign(md_session)
-    active = Run(kind="collector", init_time=T0 + 1_700_000, ended_time=None)
+    now = int(time.time() * 1000)
+    active = Run(kind="collector", init_time=now - 600_000, ended_time=None)
     md_session.add(active)
+    md_session.flush()
+    conn = Connection(run_id=active.id, init_time=now - 600_000)
+    md_session.add(conn)
+    md_session.flush()
+    md_session.add(Bbo(coin_id=md_session.scalar(select(Asset.id).where(Asset.name == "W")),
+                       connection_id=conn.id, server_time=now - 60_000, local_recv_time=now - 59_000,
+                       bid_px=PX, bid_sz=PX, bid_n=1, ask_px=PX, ask_sz=PX, ask_n=1))
     md_session.commit()
     with pytest.raises(SystemExit, match=f"run {active.id} is still running"):
-        cli("--start", _iso(START), "--end", _iso(T0 + 2_000_000))
+        cli("--start", _iso(START), "--end", _iso(now + 3_600_000))
+
+
+# -- runs a crash left open ----------------------------------------------------------------------------
+
+def _seed_with_crashed_middle_run(s):
+    """Runs 1 (ok), 2 (crashed: run, connection and subscriptions never closed; last row at +1_200_050), 3 (ok)."""
+    w = Asset(name="W", asset_type="perpetual", asset_index=200, sz_decimals=1, first_seen_at=0)
+    s.add(w)
+    s.flush()
+    r1 = Run(kind="collector", init_time=T0, ended_time=T0 + 600_000, end_reason="shutdown")
+    r2 = Run(kind="collector", init_time=T0 + 1_000_000, notes="crashed")
+    r3 = Run(kind="collector", init_time=T0 + 2_000_000, ended_time=T0 + 2_600_000, end_reason="shutdown")
+    s.add_all([r1, r2, r3])
+    s.flush()
+    c1 = Connection(run_id=r1.id, init_time=T0, ended_time=T0 + 600_000)
+    c2 = Connection(run_id=r2.id, init_time=T0 + 1_000_000)
+    c3 = Connection(run_id=r3.id, init_time=T0 + 2_000_000, ended_time=T0 + 2_600_000)
+    s.add_all([c1, c2, c3])
+    s.flush()
+    for conn in (c1, c2, c3):
+        s.add(ConnectionSubscription(connection_id=conn.id, coin_id=w.id, channel="bbo",
+                                     subscribed_at=conn.init_time))
+    for conn, t in ((c1, T0 + 10), (c2, T0 + 1_100_000), (c3, T0 + 2_100_000)):
+        s.add(Bbo(coin_id=w.id, connection_id=conn.id, server_time=t, local_recv_time=t + 1,
+                  bid_px=PX, bid_sz=PX, bid_n=1, ask_px=PX, ask_sz=PX, ask_n=1))
+    s.add(Trade(coin_id=w.id, connection_id=c2.id, tid=1, server_time=T0 + 1_200_000,
+                local_recv_time=T0 + 1_200_050, side="B", px=PX, sz=PX))
+    s.commit()
+    return r1.id, r2.id, r3.id
+
+
+def test_range_across_a_crashed_run_ends_it_at_its_last_row_and_reports_the_gaps(md_session,
+                                                                               md_session_factory, tmp_path):
+    r1, r2, r3 = _seed_with_crashed_middle_run(md_session)
+    summary = export_range(md_session_factory, T0, T0 + 3_000_000, tmp_path / "x", log_dir=tmp_path)
+    assert summary.run_ids == [r1, r2, r3] and summary.unclosed_run_ids == [r2]
+    with open(tmp_path / "x" / "coverage.csv", encoding="utf-8") as f:
+        cov = sorted((int(r["start_ms"]), int(r["end_ms"])) for r in csv.DictReader(f))
+    assert cov == [(T0, T0 + 600_000), (T0 + 1_000_000, T0 + 1_200_050), (T0 + 2_000_000, T0 + 2_600_000)]
+    with open(tmp_path / "x" / "coins.csv", encoding="utf-8") as f:
+        (coin,) = list(csv.DictReader(f))
+    # between run 1 and run 2's start, run 2's last row and run 3's start, plus the uncovered tail of the range
+    assert coin["gaps"] == "3"
+    readme = (tmp_path / "x" / "README.md").read_text(encoding="utf-8")
+    assert f"Run {r2} was not closed" in readme and "derived from its last stored row" in readme
+    assert "starting-book" in readme
+    assert summary.bbo_rows == 3 and summary.trade_rows == 1
+
+
+def test_run_export_of_a_crashed_run_and_the_cli_note(md_session, cli, tmp_path, capsys):
+    _, r2, _ = _seed_with_crashed_middle_run(md_session)
+    cli("--run", str(r2), "--out", str(tmp_path / "o"))
+    assert f"run {r2} was not closed; end derived from its last stored row" in capsys.readouterr().out
+    with open(tmp_path / "o" / "coverage.csv", encoding="utf-8") as f:
+        (row,) = list(csv.DictReader(f))
+    assert int(row["end_ms"]) == T0 + 1_200_050
+
+
+def test_a_crashed_latest_run_is_refused_only_while_its_last_row_is_recent(md_session, md_session_factory,
+                                                                          tmp_path):
+    _, r2, r3 = _seed_with_crashed_middle_run(md_session)
+    md_session.execute(Run.__table__.update().where(Run.id == r3).values(ended_time=None))
+    md_session.commit()
+    last_row = T0 + 2_600_000                  # the run's last connection ended here
+    with pytest.raises(ValueError, match=f"run {r3} is still running"):
+        export_range(md_session_factory, T0, T0 + 3_000_000, tmp_path / "a", log_dir=tmp_path,
+                     now_ms=last_row + 60_000)                  # last row 1 min ago: really running
+    ok = export_range(md_session_factory, T0, T0 + 3_000_000, tmp_path / "b", log_dir=tmp_path,
+                      now_ms=last_row + 10 * 60_000)            # 10 min ago: crashed, export it
+    assert ok.unclosed_run_ids == [r2, r3]

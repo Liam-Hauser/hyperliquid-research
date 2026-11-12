@@ -287,6 +287,10 @@ class MarketDataCollector:
             notes = f"{self._notes_prefix} {notes}"
         if len(notes) > RUN_NOTES_MAX:  # runs.notes is String(256); the full list is in the log
             notes = notes[: RUN_NOTES_MAX - 3] + "..."
+        try:   # runs a crashed process left open would block exports of any later range
+            self._tracker.close_stale(now)
+        except Exception:  # noqa: BLE001 - housekeeping only: never prevent a collection
+            logger.exception("closing stale runs failed; collecting anyway")
         run_id: int | None = None
         failed = False
         writer_started = False

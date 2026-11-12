@@ -21,7 +21,8 @@ from __future__ import annotations
 import csv
 import re
 import shutil
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -31,9 +32,11 @@ from sqlalchemy import select, text
 from research.marketdata.inventory import merge_intervals
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run, Trade
 from research.marketdata.stablecoins import is_spot
+from research.marketdata.tracker import last_activity
 from research.marketdata.units import PX_SCALE, SZ_SCALE
 
 CHUNK_ROWS = 200_000
+ACTIVE_WINDOW_MS = 5 * 60_000     # a collector run with a row this recent is still running
 _SELECTION_LINE = re.compile(r"\]\s{3}(\S+)\s+(native|hip3)\s+\$([\d,]+)\s*$")
 
 
@@ -45,6 +48,7 @@ class ExportSummary:
     bbo_rows: int
     trade_rows: int
     zip_path: Path | None = None
+    unclosed_run_ids: list[int] = field(default_factory=list)   # end derived from the run's last row
 
 
 def _utc(ms: int | None) -> str:
@@ -114,13 +118,42 @@ class _Scope:
     end_ms: int | None
     label: str                      # "run 7" / "runs 7, 9 in the range", for messages
     selection_run_id: int           # the run whose log holds the volume-at-selection block
+    run_end: dict[int, int]         # effective end of each run (derived when it was never closed)
+    conn_end: dict[int, int]        # effective end of each connection
+    derived: dict[int, int]         # run id -> derived end, for the runs that were never closed
 
 
-def _connection_end(conn: Connection, run: Run) -> int:
-    return conn.ended_time if conn.ended_time is not None else run.ended_time
+def _derive_ends(session, runs: list[Run], now_ms: int) -> tuple[dict[int, int], dict[int, int]]:
+    """For runs never closed (a crash): run id -> derived end and connection id -> end, from the last stored
+    row (as `CollectionTracker.close_stale` would set them). Refuses the latest collector run when its last
+    row is recent: that one is genuinely running."""
+    unclosed = [r for r in runs if r.ended_time is None]
+    if not unclosed:
+        return {}, {}
+    latest = session.scalar(
+        select(Run.id).where(Run.kind == "collector").order_by(Run.init_time.desc(), Run.id.desc()).limit(1))
+    conns = list(session.scalars(select(Connection).where(Connection.run_id.in_([r.id for r in unclosed]))))
+    seen = last_activity(session, [c for c in conns if c.ended_time is None])
+    conn_end = {c.id: (c.ended_time if c.ended_time is not None else seen[c.id]) for c in conns}
+    run_end: dict[int, int] = {}
+    for run in unclosed:
+        run_end[run.id] = max([run.init_time, *(conn_end[c.id] for c in conns if c.run_id == run.id)])
+        if run.id == latest and run_end[run.id] > now_ms - ACTIVE_WINDOW_MS:
+            raise ValueError(f"run {run.id} is still running (its last stored row is from "
+                             f"{_utc(run_end[run.id])} UTC); export it after it ends")
+    return run_end, conn_end
 
 
-def export_run(session_factory, run_id: int, out_dir: str | Path, **kwargs) -> ExportSummary:
+def _effective_ends(runs: dict[int, Run], conns: dict[int, Connection], d_run: dict[int, int],
+                    d_conn: dict[int, int]) -> tuple[dict[int, int], dict[int, int]]:
+    run_end = {i: (r.ended_time if r.ended_time is not None else d_run[i]) for i, r in runs.items()}
+    conn_end = {i: (c.ended_time if c.ended_time is not None else d_conn.get(i, run_end[c.run_id]))
+                for i, c in conns.items()}
+    return run_end, conn_end
+
+
+def export_run(session_factory, run_id: int, out_dir: str | Path, *, now_ms: int | None = None,
+               **kwargs) -> ExportSummary:
     """Write the run's data to ``out_dir`` (created; existing export files are overwritten).
 
     ``coins`` limits the export to those coins; ``stablecoins`` maps dex prefix -> stablecoin
@@ -130,40 +163,43 @@ def export_run(session_factory, run_id: int, out_dir: str | Path, **kwargs) -> E
         run = session.get(Run, run_id)
         if run is None:
             raise ValueError(f"run {run_id} does not exist")
-        if run.ended_time is None:
-            raise ValueError(f"run {run_id} is still running (or crashed without closing); export it after it ends")
+        d_run, d_conn = _derive_ends(session, [run], _now(now_ms))
         conns = {c.id: c for c in session.scalars(select(Connection).where(Connection.run_id == run_id))}
-        return _Scope({run.id: run}, conns, None, None, f"run {run_id}", run_id)
+        run_end, conn_end = _effective_ends({run.id: run}, conns, d_run, d_conn)
+        return _Scope({run.id: run}, conns, None, None, f"run {run_id}", run_id, run_end, conn_end, d_run)
     return _guarded(session_factory, scope, Path(out_dir), **kwargs)
 
 
-def export_range(session_factory, start_ms: int, end_ms: int, out_dir: str | Path, **kwargs) -> ExportSummary:
+def _now(now_ms: int | None) -> int:
+    return int(time.time() * 1000) if now_ms is None else now_ms
+
+
+def export_range(session_factory, start_ms: int, end_ms: int, out_dir: str | Path, *,
+                 now_ms: int | None = None, **kwargs) -> ExportSummary:
     """Write every row with ``start_ms <= server_time < end_ms`` of every run overlapping that range.
 
     Refused (ValueError) when ``end_ms <= start_ms``, when no connection overlaps the range, or when an
-    overlapping run is still active. ``selection_file`` (a campaign's selection CSV) supplies the 24 h
+    overlapping run is still active. A run that was never closed (a crash) ends at its last stored row. ``selection_file`` (a campaign's selection CSV) supplies the 24 h
     volume at selection; without it the earliest run's log is read. Other options as `export_run`."""
     if end_ms <= start_ms:
         raise ValueError(f"the end ({_utc(end_ms)}) must be after the start ({_utc(start_ms)})")
 
     def scope(session) -> _Scope:
-        runs = {r.id: r for r in session.scalars(
-            select(Run).where(Run.init_time < end_ms, Run.ended_time.is_(None) | (Run.ended_time > start_ms))
-            .order_by(Run.init_time, Run.id))}
-        for run in runs.values():
-            if run.ended_time is None:
-                raise ValueError(f"run {run.id} is still running (or crashed without closing) and overlaps "
-                                 f"the range; export a range that ends before it started, or after it ends")
-        conns = {c.id: c for c in session.scalars(
-            select(Connection).where(Connection.run_id.in_(list(runs) or [-1])).order_by(Connection.id))
-            if c.init_time < end_ms and _connection_end(c, runs[c.run_id]) > start_ms}
+        candidates = list(session.scalars(select(Run).where(Run.init_time < end_ms).order_by(Run.init_time, Run.id)))
+        d_run, d_conn = _derive_ends(session, [r for r in candidates if r.ended_time is None], _now(now_ms))
+        runs = {r.id: r for r in candidates
+                if (r.ended_time if r.ended_time is not None else d_run[r.id]) > start_ms}
+        all_conns = {c.id: c for c in session.scalars(
+            select(Connection).where(Connection.run_id.in_(list(runs) or [-1])).order_by(Connection.id))}
+        run_end, conn_end = _effective_ends(runs, all_conns, d_run, d_conn)
+        conns = {i: c for i, c in all_conns.items() if c.init_time < end_ms and conn_end[i] > start_ms}
         if not conns:
             raise ValueError(f"no collected data between {_utc(start_ms)} and {_utc(end_ms)} UTC "
                              f"(no run has a connection in that range)")
         used = {c.run_id for c in conns.values()}
         runs = {i: r for i, r in runs.items() if i in used}       # still ordered by start time
         return _Scope(runs, conns, start_ms, end_ms, f"runs {', '.join(map(str, runs))} in the range",
-                      next(iter(runs)))
+                      next(iter(runs)), run_end, conn_end, {i: d_run[i] for i in runs if i in d_run})
     return _guarded(session_factory, scope, Path(out_dir), **kwargs)
 
 
@@ -177,6 +213,15 @@ def _guarded(session_factory, scope_fn, out: Path, **kwargs) -> ExportSummary:
             except OSError:
                 pass
         raise
+
+
+def _gaps(merged: list[tuple[int, int]], lo_ms: int | None, hi_ms: int | None) -> int:
+    """Interruptions in a coin's collection: holes between intervals, plus (for a range) an uncovered
+    stretch at its start or end."""
+    gaps = max(0, len(merged) - 1)
+    if lo_ms is not None and merged:
+        gaps += (merged[0][0] > lo_ms) + (merged[-1][1] < hi_ms)
+    return gaps
 
 
 def _selection_volumes(scope: _Scope, selection_file, log_dir) -> dict[str, float]:
@@ -209,7 +254,7 @@ def _export(session_factory, scope_fn, out: Path, *, selection_file: str | Path 
         """The subscription's collecting interval, clipped to the range; None if outside it."""
         conn = conns[s.connection_id]
         begin = s.subscribed_at
-        end = s.unsubscribed_at if s.unsubscribed_at is not None else _connection_end(conn, runs[conn.run_id])
+        end = s.unsubscribed_at if s.unsubscribed_at is not None else scope.conn_end[conn.id]
         if lo_ms is not None:
             begin, end = max(begin, lo_ms), min(end, hi_ms)
             if end <= begin:
@@ -341,11 +386,11 @@ def _export(session_factory, scope_fn, out: Path, *, selection_file: str | Path 
             w.writerow([name, {"perpetual": "native"}.get(kind, kind),
                         stable.get(name, "USDC") if is_spot(name) else stable.get(dex, ""), szd,
                         counts["bbo"].get(name, 0), counts["trades"].get(name, 0), _utc(lo), _utc(hi),
-                        round(sum(e - s for s, e in merged) / 60_000, 1), max(0, len(merged) - 1),
+                        round(sum(e - s for s, e in merged) / 60_000, 1), _gaps(merged, lo_ms, hi_ms),
                         "" if name not in picked else f"{picked[name]:.0f}"])
 
     summary = ExportSummary(list(runs), out, len(assets), sum(counts["bbo"].values()),
-                            sum(counts["trades"].values()))
+                            sum(counts["trades"].values()), unclosed_run_ids=list(scope.derived))
     (out / "README.md").write_text(_readme(scope, summary), encoding="utf-8")
     if make_zip:
         archive = Path(shutil.make_archive(str(out), "zip", root_dir=out.parent, base_dir=out.name))
@@ -358,8 +403,9 @@ def _readme(scope: _Scope, s: ExportSummary) -> str:
     if scope.start_ms is None:
         run = runs[0]
         title = f"run {run.id}"
-        span = (f"from {_utc(run.init_time)} to {_utc(run.ended_time)} UTC "
-                f"({(run.ended_time - run.init_time) / 3_600_000:.2f} h)")
+        run_end = scope.run_end[run.id]
+        span = (f"from {_utc(run.init_time)} to {_utc(run_end)} UTC "
+                f"({(run_end - run.init_time) / 3_600_000:.2f} h)")
         reconnects = max(0, len(conns) - 1)
         notes = f"Run notes: `{run.notes or ''}`"
     else:
@@ -373,6 +419,12 @@ def _readme(scope: _Scope, s: ExportSummary) -> str:
         if len(runs) > 1:
             notes += ("\n\nThe collector was restarted between runs: the time between one run's end and the "
                       "next run's start is a **gap** (see `coverage.csv`; `gaps` in `coins.csv` counts it).")
+    for run_id, end in scope.derived.items():
+        notes += (f"\n\nRun {run_id} was not closed (the collector process ended abruptly); its end "
+                  f"({_utc(end)} UTC) is derived from its last stored row.")
+    if scope.start_ms is not None:
+        notes += ("\n\nThe range can start in the middle of a connection: such a connection has no starting-book "
+                  "(`is_snapshot`) row, because its snapshot was taken before the range began.")
     return f"""# Hyperliquid market data — {title}
 
 Collected from Hyperliquid's public websocket (`bbo` and `trades` channels) {span},

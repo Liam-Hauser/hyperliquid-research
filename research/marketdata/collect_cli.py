@@ -318,6 +318,8 @@ def run_export(args) -> None:
     label = f"runs {', '.join(map(str, summary.run_ids))}" if ranged else f"run {summary.run_ids[0]}"
     print(f"{label}: {summary.coins} coins, {summary.bbo_rows:,} bbo rows, "
           f"{summary.trade_rows:,} trades -> {summary.out_dir} ({size:.1f} MB)")
+    for run_id in summary.unclosed_run_ids:
+        print(f"run {run_id} was not closed; end derived from its last stored row")
     if summary.zip_path is not None:
         print(f"zip: {summary.zip_path} ({summary.zip_path.stat().st_size / 2**20:.1f} MB)")
 
