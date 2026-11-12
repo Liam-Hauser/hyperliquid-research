@@ -135,3 +135,24 @@ def test_selection_from_logs_takes_the_block_right_before_the_run(tmp_path):
     assert selection_from_logs(4, tmp_path) == {"NEW": 1000.0}
     assert selection_from_logs(3, tmp_path) == {"OLD": 5.0}
     assert selection_from_logs(5, tmp_path) == {}
+
+
+def test_huge_sizes_beyond_2_pow_53_fixed_point_convert_exactly():
+    from research.marketdata.export import _scaled
+    # Seen live in run 17: a level size of 97,248,586 units = 9_724_858_600_000_000 at 1e-8 (> 2**53).
+    values = [9_724_858_600_000_000, 2**63 - 1, 128_906_690_000_000, 1, None]
+    out = _scaled(values, 10**8).to_pylist()
+    assert out[0] == 97248586.0 and out[2] == 1289066.9 and out[3] == 1e-8 and out[4] is None
+    assert out[1] == float(2**63 - 1) / 1e8
+
+
+def test_a_failed_export_leaves_no_partial_files(md_session, md_session_factory, tmp_path, monkeypatch):
+    import research.marketdata.export as ex
+    run_id = _seed(md_session)
+
+    def boom(*a, **k):
+        raise RuntimeError("disk full")
+    monkeypatch.setattr(ex, "selection_from_logs", boom)            # fails after both parquet files
+    with pytest.raises(RuntimeError, match="disk full"):
+        export_run(md_session_factory, run_id, tmp_path / "out", log_dir=tmp_path)
+    assert list((tmp_path / "out").iterdir()) == []

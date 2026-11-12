@@ -85,23 +85,46 @@ def _stream(session, query, chunk_rows: int):
 
 
 def _scaled(values: list[int | None], scale: int):
-    """Fixed-point ints -> float64 in normal units, vectorised (nulls stay null)."""
+    """Fixed-point ints -> float64 in normal units, vectorised (nulls stay null).
+
+    Split into whole and fractional parts first: a large size (e.g. 97,248,586 units =
+    9.7e15 at 1e-8, above 2**53) does not convert to float exactly, but both parts do, so the
+    result is the float nearest the true value (and pyarrow's safe cast never refuses it)."""
     import pyarrow as pa
     import pyarrow.compute as pc
-    return pc.divide(pa.array(values, pa.int64()).cast(pa.float64()), float(scale))
+    ints = pa.array(values, pa.int64())
+    whole = pc.divide(ints, scale)                      # integer division: values are >= 0
+    frac = pc.subtract(ints, pc.multiply(whole, scale))
+    return pc.add(whole.cast(pa.float64()), pc.divide(frac.cast(pa.float64()), float(scale)))
 
 
-def export_run(session_factory, run_id: int, out_dir: str | Path, *, coins: list[str] | None = None,
-               log_dir: str | Path = "logs", stablecoins: dict[str, str] | None = None,
-               chunk_rows: int = CHUNK_ROWS, make_zip: bool = False,
-               progress: Callable[[str], None] = lambda _msg: None) -> ExportSummary:
+EXPORT_FILES = ("bbo.parquet", "trades.parquet", "coverage.csv", "coins.csv", "README.md")
+
+
+def export_run(session_factory, run_id: int, out_dir: str | Path, **kwargs) -> ExportSummary:
     """Write the run's data to ``out_dir`` (created; existing export files are overwritten).
 
     ``coins`` limits the export to those coins; ``stablecoins`` maps dex prefix -> stablecoin
-    ("" = native), as from ``inventory.load_stablecoins`` (unknown coins get a blank)."""
+    ("" = native), as from ``inventory.load_stablecoins`` (unknown coins get a blank).
+    If anything fails, the export's files are removed: never a half export that looks complete."""
+    out = Path(out_dir)
+    try:
+        return _export_run(session_factory, run_id, out, **kwargs)
+    except BaseException:
+        for name in EXPORT_FILES:
+            try:
+                (out / name).unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _export_run(session_factory, run_id: int, out: Path, *, coins: list[str] | None = None,
+                log_dir: str | Path = "logs", stablecoins: dict[str, str] | None = None,
+                chunk_rows: int = CHUNK_ROWS, make_zip: bool = False,
+                progress: Callable[[str], None] = lambda _msg: None) -> ExportSummary:
     import pyarrow as pa
 
-    out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     with session_factory() as session:
         run = session.get(Run, run_id)
