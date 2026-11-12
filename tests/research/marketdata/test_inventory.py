@@ -201,3 +201,34 @@ def test_queries_against_the_test_database(md_session, md_session_factory):
                                  on_partial=partials.append)
     assert partials and not partials[0].counted and inv.counted
     assert [c.coin for c in inv.coins] == ["BTC"] and inv.coins[0].bbo_rows == 2 and stable == {}
+
+
+def test_spot_pairs_get_their_label_and_usdc_as_stable():
+    from research.marketdata.inventory import load_stablecoins
+    coverage = {"@230": ("spot", ((T0, T0 + H),)), "flx:GOLD": ("hip3", ((T0, T0 + H),))}
+
+    class Client:
+        def spot_meta(self):
+            return {"tokens": [{"index": 0, "name": "USDC"}, {"index": 360, "name": "USDH"}],
+                    "universe": [{"tokens": [360, 0], "name": "@230", "index": 230}]}
+
+        def meta(self, dex=None):
+            return {"collateralToken": 360 if dex == "flx" else 0}
+
+        def perp_dexs(self):
+            return [None, {"name": "flx"}]
+
+    stables = load_stablecoins(Client())
+    assert stables == {"": "USDC", "flx": "USDH", "@230": "USDH/USDC"}
+    inv = build_inventory(coverage, {}, stables, T0 + 2 * H)
+    pair = next(c for c in inv.coins if c.coin == "@230")
+    assert (pair.label, pair.stablecoin) == ("USDH/USDC", "USDC")
+    lines, *_ = render_inventory(inv, width=140, height=20, x_offset=None, y_offset=0,
+                                 glyphs=ASCII_GLYPHS, color=False)
+    assert any(line.startswith(" USDH/USDC spot") for line in plain(lines))
+
+
+def test_overview_lists_stablecoin_pairs_last():
+    coverage = {"@230": ("spot", ()), "zed": ("perpetual", ()), "ALPHA": ("perpetual", ())}
+    inv = build_inventory(coverage, {}, {"@230": "USDH/USDC"}, T0)
+    assert [c.coin for c in inv.coins] == ["ALPHA", "zed", "@230"]

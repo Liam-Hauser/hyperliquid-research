@@ -93,10 +93,15 @@ def test_exclude_subscribe_snapshots_across_three_connections(md_session, md_ses
     assert window["bid_px"].tolist() == [3.0, 5.0, 7.0]
 
 
-def test_spot_asset_with_same_name_is_not_a_perp(md_session):
-    """Only a spot asset named 'PURR' exists: perp lookups raise ValueError naming the coin."""
-    _asset(md_session, "PURR", "spot", 10_000)
-    with pytest.raises(ValueError, match="PURR"):
-        bbo_frame(md_session, "PURR", 0, 1)
-    with pytest.raises(ValueError, match="PURR"):
-        trades_frame(md_session, "PURR", 0, 1)
+def test_spot_pairs_are_readable_and_perps_win_name_clashes(md_session):
+    """Stablecoin/USDC spot pairs (e.g. "@230") are read like perps; if a perp and a spot asset
+    ever shared a name, the perp is returned. Unknown names still raise naming the coin."""
+    _asset(md_session, "@230", "spot", 10_230)
+    assert len(bbo_frame(md_session, "@230", 0, 1)) == 0
+    assert len(trades_frame(md_session, "@230", 0, 1)) == 0
+    spot_id = _asset(md_session, "PURR", "spot", 10_000)
+    perp_id = _asset(md_session, "PURR", "perpetual", 7)
+    from research.marketdata.read import _coin_id
+    assert _coin_id(md_session, "PURR") == perp_id != spot_id
+    with pytest.raises(ValueError, match="NOPE"):
+        bbo_frame(md_session, "NOPE", 0, 1)

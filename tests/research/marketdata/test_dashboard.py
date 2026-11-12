@@ -346,3 +346,42 @@ def test_driver_builds_the_snapshot_only_when_it_draws(monkeypatch):
     dash.tick(source)
     assert len(built) == 2
     dash.close()
+
+
+def test_non_usdc_coins_show_their_stablecoin_and_a_usdc_converted_mid():
+    from research.marketdata.stablecoins import QuoteInfo
+    quotes = QuoteInfo({"BTC": "USDC", "flx:GOLD": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
+    coins = [
+        CoinSnapshot("BTC", BboRecord("BTC", 1, 100 * PX, PX, 1, 102 * PX, PX, 1), 1, 0, 4_600_000),
+        CoinSnapshot("flx:GOLD", BboRecord("flx:GOLD", 1, 2000 * PX, PX, 1, 2002 * PX, PX, 1), 1, 0, 4_600_000),
+        CoinSnapshot("@230", BboRecord("@230", 1, 99_000_000, PX, 1, 100_000_000, PX, 1), 1, 0, 4_600_000),
+    ]
+    lines = plain(render(snap(coins=coins), Extras({}), width=160, color=False, quotes=quotes))
+    head = next(line for line in lines if "mid USDC" in line)
+    assert "stable" in head
+    gold = next(line for line in lines if "flx:GOLD" in line)
+    assert "USDH" in gold and "2001 " in gold and "1990.995" in gold        # 2001 x 0.995
+    btc = next(line for line in lines if " BTC " in line)
+    assert btc.count("101") == 2                                            # USDC: mid == mid USDC
+    pair = next(line for line in lines if "USDH/USDC" in line)
+    assert "@230" not in pair and " USDC " in pair
+    no_pair_yet = [c if c.coin != "@230" else CoinSnapshot("@230", None, 0, 0, None) for c in coins]
+    gold = next(line for line in plain(render(snap(coins=no_pair_yet), Extras({}), width=160, color=False,
+                                              quotes=quotes)) if "flx:GOLD" in line)
+    assert gold.split()[-5] == "-" and gold.split()[-6] == "2001"           # no pair book yet: "-"
+
+
+def test_all_usdc_runs_keep_the_narrow_table():
+    from research.marketdata.stablecoins import QuoteInfo
+    lines = plain(render(snap(), Extras({}), width=110, color=False,
+                         quotes=QuoteInfo({"BTC": "USDC", "para:CRWD": "USDC"}, {})))
+    assert not any("mid USDC" in line for line in lines)
+
+
+def test_stablecoin_pairs_are_always_listed_last():
+    from research.marketdata.stablecoins import QuoteInfo
+    quotes = QuoteInfo({"A": "USDC", "flx:B": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
+    coins = [CoinSnapshot(n, None, 0, 0, None) for n in ("@230", "A", "flx:B")]
+    lines = plain(render(snap(coins=coins), Extras({}), width=160, color=False, quotes=quotes))
+    order = [name for line in lines for name in ("USDH/USDC", "flx:B", " A ") if name in line]
+    assert order == [" A ", "flx:B", "USDH/USDC"]

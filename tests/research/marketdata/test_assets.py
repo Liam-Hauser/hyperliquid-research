@@ -108,3 +108,20 @@ def test_hip3_dex_meta_fetched_once_per_dex(md_session):
     client = FakeClient()
     sync_perp_assets(md_session, client, ["xyz:NVDA", "xyz:SP500"], 1000)
     assert client.meta_calls.count("xyz") == 1
+
+
+def test_spot_pairs_sync_as_spot_with_offset_index(md_session):
+    class SpotClient(FakeClient):
+        def spot_meta(self):
+            return {"tokens": [{"index": 0, "name": "USDC", "szDecimals": 8},
+                               {"index": 360, "name": "USDH", "szDecimals": 2}],
+                    "universe": [{"tokens": [360, 0], "name": "@230", "index": 230}]}
+
+    client = SpotClient()
+    ids = sync_perp_assets(md_session, client, ["BTC", "@230"], 1000)
+    pair = md_session.get(Asset, ids["@230"])
+    assert (pair.asset_type, pair.asset_index, pair.sz_decimals, pair.max_leverage) == ("spot", 10_230, 2, None)
+    assert md_session.get(Asset, ids["BTC"]).asset_type == "perpetual"
+    assert sync_perp_assets(md_session, client, ["@230"], 2000) == {"@230": ids["@230"]}
+    with pytest.raises(ValueError, match="@999"):
+        sync_perp_assets(md_session, client, ["@999"], 3000)

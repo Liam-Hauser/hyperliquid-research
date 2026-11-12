@@ -52,12 +52,13 @@ _COVERAGE_COLUMNS: dict[str, tuple[str, int | None]] = {
 
 
 # Native perps ("BTC") and HIP-3 perps ("xyz:NVDA"); their names never collide (HIP-3 names are prefixed).
-PERP_ASSET_TYPES = ("perpetual", "hip3")
+PERP_ASSET_TYPES = ("perpetual", "hip3", "spot")   # spot: the stablecoin/USDC pairs (e.g. "@230")
 
 
 def _coin_id(session: Session, coin: str) -> int:
-    coin_id = session.scalar(
+    coin_id = session.scalar(   # a perp wins over a same-named spot asset (real spot names never clash)
         select(Asset.id).where(Asset.name == coin, Asset.asset_type.in_(PERP_ASSET_TYPES))
+        .order_by(Asset.asset_type == "spot").limit(1)
     )
     if coin_id is None:
         raise ValueError(f"unknown perp coin: {coin!r}")

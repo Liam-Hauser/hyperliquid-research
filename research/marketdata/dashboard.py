@@ -24,6 +24,8 @@ from research.marketdata.collector import CollectorSnapshot
 
 if False:  # pragma: no cover - typing only
     from research.marketdata.inventory import InventoryView
+    from research.marketdata.stablecoins import QuoteInfo
+from research.marketdata.stablecoins import is_spot
 from research.marketdata.units import PX_SCALE, from_fixed
 
 GREEN, YELLOW, RED, CYAN, BOLD, DIM, RESET = "32", "33", "31", "36", "1", "2", "0"
@@ -108,8 +110,22 @@ class Extras:
     errors: int = 0
 
 
+def _usdc_mid(coin: str, mid: float, quotes, by_coin) -> str:
+    """``mid`` in USDC: unchanged for USDC-priced coins, times the stablecoin/USDC pair's live mid
+    otherwise ("-" until that pair has a book). Display only; stored prices stay raw."""
+    pair = quotes.pair_for(coin) if quotes is not None else None
+    if pair is None:
+        return f"{mid:.8g}"
+    p = by_coin.get(pair)
+    b = p.bbo if p is not None else None
+    if b is None or b.bid_px is None or b.ask_px is None:
+        return "-"
+    return f"{mid * (b.bid_px + b.ask_px) / 2 / PX_SCALE:.8g}"
+
+
 def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height: int = 40,
-           color: bool = True, glyphs: dict[str, str] = UNICODE_GLYPHS, offset: int = 0) -> list[str]:
+           color: bool = True, glyphs: dict[str, str] = UNICODE_GLYPHS, offset: int = 0,
+           quotes: "QuoteInfo | None" = None) -> list[str]:
     """Screen lines for one frame."""
     dot, sep = glyphs["dot"], glyphs["sep"]
     now_s = snap.now_ms / 1000
@@ -171,13 +187,20 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
     lines.append([])
 
     # coin table
-    name_w = max([len(c.coin) for c in snap.coins] + [4])
-    head = (f"   {'coin':<{name_w}}  {'bid':>12} {'ask':>12} {'spread':>9} {'mid':>13}"
-            f" {'bbo/s':>7} {'bbo':>10} {'trades':>9} {'last':>6}")
+    labels = quotes.labels if quotes is not None else {}
+    by_coin = {c.coin: c for c in snap.coins}
+    name_w = max([len(labels.get(c.coin, c.coin)) for c in snap.coins] + [4])
+    convert = bool(quotes is not None and quotes.pair_of)   # some coin is not priced in USDC
+    head = (f"   {'coin':<{name_w}}  " + (f"{'stable':<6} " if convert else "")
+            + f"{'bid':>12} {'ask':>12} {'spread':>9} {'mid':>13}"
+            + (f" {'mid USDC':>13}" if convert else "")
+            + f" {'bbo/s':>7} {'bbo':>10} {'trades':>9} {'last':>6}")
     lines.append([(head, BOLD)])
     page = table_rows(height)
     offset = clamp_offset(offset, len(snap.coins), page)
-    shown = snap.coins[offset: offset + page]
+    ordered = ([c for c in snap.coins if not is_spot(c.coin)]       # stablecoin pairs always last
+               + [c for c in snap.coins if is_spot(c.coin)])
+    shown = ordered[offset: offset + page]
     for c in shown:
         age = None if c.last_msg_ms is None else (snap.now_ms - c.last_msg_ms) / 1000
         if not snap.connected:
@@ -192,12 +215,17 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
             mid_fixed = (bid + ask) // 2
             spread = f"{(ask - bid) / ((bid + ask) / 2) * 1e4:.1f}bp"
             mid = fmt_price(mid_fixed)
+            usdc = _usdc_mid(c.coin, (bid + ask) / 2 / PX_SCALE, quotes, by_coin)
         else:
-            spread, mid = "-", "-"
+            spread, mid, usdc = "-", "-", "-"
+        stable = (quotes.stable_of.get(c.coin) if quotes is not None else None) or (
+            "USDC" if c.coin in labels else "-")
         rate = extras.bbo_rates.get(c.coin, 0.0)
         last = "-" if age is None else fmt_duration(age)
-        lines.append([(f" {dot} ", health), (f"{c.coin:<{name_w}}  ", ""),
-                      (f"{fmt_price(bid):>12} {fmt_price(ask):>12} {spread:>9} {mid:>13}", ""),
+        lines.append([(f" {dot} ", health), (f"{labels.get(c.coin, c.coin):<{name_w}}  ", ""),
+                      (f"{stable:<6} " if convert else "", "" if stable in ("USDC", "-") else CYAN),
+                      (f"{fmt_price(bid):>12} {fmt_price(ask):>12} {spread:>9} {mid:>13}"
+                       + (f" {usdc:>13}" if convert else ""), ""),
                       (f" {rate:>7.1f} {c.bbo_count:>10,} {c.trade_count:>9,} ", ""),
                       (f"{last:>6}", YELLOW if health == YELLOW else "")])
     if len(shown) < len(snap.coins):
@@ -357,7 +385,7 @@ class TerminalDashboard:
                  key_source: Callable[[], str | None] = windows_key, color: bool = True,
                  visible: bool = True, size: Callable[[], tuple[int, int]] | None = None,
                  quick_edit_guard: bool = True, redraw_interval_s: float = 1.0,
-                 inventory: "InventoryView | None" = None) -> None:
+                 inventory: "InventoryView | None" = None, quotes: "QuoteInfo | None" = None) -> None:
         self._console = console
         self._console_level = console.level if console is not None else logging.NOTSET
         self._stream = stream or sys.stdout
@@ -373,6 +401,7 @@ class TerminalDashboard:
         self._last_draw = float("-inf")
         self._offset = 0
         self._inventory = inventory      # opened with "i"; loads only while open
+        self._quotes = quotes
         self._inventory_open = False
         self._seen_version = -1
         self._saved_input_mode: tuple[int, int] | None = None
@@ -429,7 +458,7 @@ class TerminalDashboard:
             events = tuple(self._events.events)
         extras = Extras(rates, self._cpu(), rss_mb(), events, self._events.errors)
         lines = render(snap, extras, width=max(40, width - 1), height=height, color=self._color,
-                       glyphs=self._glyphs, offset=self._offset)
+                       glyphs=self._glyphs, offset=self._offset, quotes=self._quotes)
         if self._inventory_open:
             self._seen_version = self._inventory.version
             lines = self._inventory.render(width=max(40, width - 1), height=height,

@@ -27,6 +27,7 @@ from research.data.hl_market_client import HyperliquidMarketClient
 from research.marketdata.collector import MarketDataCollector
 from research.marketdata.dashboard import TerminalDashboard, dashboard_supported, glyphs_for, windows_key
 from research.marketdata.inventory import InventoryView, load_inventory, print_plain, run_viewer
+from research.marketdata.stablecoins import resolve_quotes
 from research.marketdata.parsers import DATA_CHANNELS
 from research.marketdata.universe import UNIVERSES, list_perp_volumes, select_volume_ladder
 
@@ -238,12 +239,28 @@ def run_collect(args, log_dir: str | Path = "logs") -> int:
         coins, notes_prefix = args.coins, ""
         if args.by_volume is not None:
             coins, notes_prefix = _select_by_volume(args, client)
+        quotes = None
+        if "bbo" in args.channels:
+            # Coins priced in another stablecoin also need that stablecoin's USDC spot pair, so the
+            # dashboard can show USDC prices. Stored prices stay raw; the pairs are ordinary rows.
+            try:
+                quotes = resolve_quotes(client, coins)
+            except ValueError as exc:
+                raise SystemExit(f"stablecoin conversion: {exc}") from None
+            extra = [p for p in quotes.pair_coins if p not in coins]
+            for pair in extra:
+                logger.info("also collecting %s (%s) to convert prices to USDC", quotes.labels[pair], pair)
+            if extra:
+                coins = [*coins, *extra]
+                notes_prefix = " ".join(filter(None, [notes_prefix, "stables=" + ",".join(
+                    f"{quotes.labels[p].split('/')[0]}:{p}" for p in extra)]))
         session_factory = sessionmaker(bind=create_engine(url, pool_pre_ping=True), expire_on_commit=False)
         if dashboard_supported(sys.stdout):
             # "i" opens the data overview: its own session and API client, loaded only while open.
             overview = InventoryView(functools.partial(
                 load_inventory, session_factory, HyperliquidMarketClient(max_retries=2, min_interval_s=0.2)))
-            ui = TerminalDashboard(handlers[0], visible=not args.no_dashboard, inventory=overview)
+            ui = TerminalDashboard(handlers[0], visible=not args.no_dashboard, inventory=overview,
+                                   quotes=quotes)
         collector = MarketDataCollector(
             coins, args.channels, session_factory, client,
             duration_s=args.hours * 3600,

@@ -39,6 +39,7 @@ class CoinInventory:
     trade_rows: int | None = None
     first_ms: int | None = None              # earliest stored row (or coverage start before counting)
     last_ms: int | None = None
+    label: str | None = None                 # display name, e.g. "USDH/USDC" for spot "@230"
 
     @property
     def covered_ms(self) -> int:
@@ -102,12 +103,22 @@ def load_counts(session) -> dict[str, dict[str, tuple[int, int, int]]]:
 
 
 def load_stablecoins(client) -> dict[str, str]:
-    """dex prefix -> collateral stablecoin name; "" is the native perp dex."""
-    tokens = {t["index"]: t["name"] for t in client._post({"type": "spotMeta"})["tokens"]}
+    """dex prefix -> collateral stablecoin name ("" is the native perp dex), plus each
+    non-USDC stablecoin's USDC spot pair wire name -> "USDH/USDC" (spot names start with "@")."""
+    spot = client.spot_meta()
+    tokens = {t["index"]: t["name"] for t in spot["tokens"]}
     out = {"": tokens.get(client.meta().get("collateralToken"), "?")}
+    collateral = set()
     for entry in client.perp_dexs():
         if entry is not None:
-            out[entry["name"]] = tokens.get(client.meta(entry["name"]).get("collateralToken"), "?")
+            token = client.meta(entry["name"]).get("collateralToken")
+            out[entry["name"]] = tokens.get(token, "?")
+            collateral.add(token)
+    usdc = next((i for i, name in tokens.items() if name == "USDC"), None)
+    for pair in spot["universe"]:
+        base, quote = pair["tokens"]
+        if quote == usdc and base in collateral and base != usdc:
+            out[pair["name"]] = f"{tokens[base]}/USDC"
     return out
 
 
@@ -118,14 +129,16 @@ def stablecoin_of(coin: str, stablecoins: dict[str, str]) -> str | None:
 def build_inventory(coverage, counts, stablecoins, now_ms: int) -> Inventory:
     coins = []
     names = set(coverage) | set(counts.get("bbo", {})) | set(counts.get("trades", {}))
-    for name in sorted(names, key=str.lower):
+    for name in sorted(names, key=lambda n: (n.startswith("@") or "/" in n, n.lower())):  # pairs last
         kind, intervals = coverage.get(name, ("?", ()))
         bbo = counts.get("bbo", {}).get(name) if counts else None
         trades = counts.get("trades", {}).get(name) if counts else None
         lows = [x[1] for x in (bbo, trades) if x] or [i[0] for i in intervals[:1]]
         highs = [x[2] for x in (bbo, trades) if x] or [i[1] for i in intervals[-1:]]
+        spot = name.startswith("@") or "/" in name
         coins.append(CoinInventory(
-            coin=name, asset_type=kind, stablecoin=stablecoin_of(name, stablecoins),
+            coin=name, asset_type=kind, label=stablecoins.get(name) if spot else None,
+            stablecoin="USDC" if spot else stablecoin_of(name, stablecoins),
             intervals=intervals,
             bbo_rows=(bbo[0] if bbo else 0) if counts else None,
             trade_rows=(trades[0] if trades else 0) if counts else None,
@@ -214,7 +227,7 @@ def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset
         counts = counts.replace("·", "|").replace("…", "...")
     lines.append([(f" {len(coins)} coins   {counts}   as of {_fmt_time(inv.loaded_ms)} UTC", "")])
 
-    name_w = max([len(c.coin) for c in coins] + [4])
+    name_w = max([len(c.label or c.coin) for c in coins] + [4])
     left = (f" {'coin':<{name_w}} {'type':<6} {'stable':<6} {'bbo':>7} {'trades':>7} "
             f"{'first (UTC)':<11} {'last (UTC)':<11} {'covered':>7} {'gaps':>4} ")
     tl_width = max(10, width - len(left) - 1)
@@ -240,7 +253,7 @@ def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset
     y = max(0, min(y_offset, max(0, len(coins) - page)))
     for c in coins[y: y + page]:
         kind = {"perpetual": "native", "hip3": "hip3"}.get(c.asset_type, c.asset_type)[:6]
-        row = (f" {c.coin:<{name_w}} {kind:<6} {(c.stablecoin or '-'):<6} {_fmt_rows(c.bbo_rows):>7} "
+        row = (f" {(c.label or c.coin):<{name_w}} {kind:<6} {(c.stablecoin or '-'):<6} {_fmt_rows(c.bbo_rows):>7} "
                f"{_fmt_rows(c.trade_rows):>7} {_fmt_time(c.first_ms):<11} {_fmt_time(c.last_ms):<11} "
                f"{_fmt_hours(c.covered_ms):>7} {c.gaps:>4} ")
         segs = [(row, "")]

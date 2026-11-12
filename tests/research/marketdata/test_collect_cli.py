@@ -265,3 +265,29 @@ def test_no_dashboard_when_output_is_not_a_terminal(monkeypatch):
     collector_cls, dash_cls = _run_with_dashboard(monkeypatch, [], supported=False)
     dash_cls.assert_not_called()
     assert collector_cls.call_args[1]["ui"] is None
+
+
+
+def test_non_usdc_coins_add_their_stablecoin_pair_and_dashboard_gets_quotes(monkeypatch):
+    from research.marketdata.stablecoins import QuoteInfo
+    quotes = QuoteInfo({"BTC": "USDC", "flx:GOLD": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
+    monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes", lambda client, coins: quotes)
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls,             patch("research.marketdata.collect_cli.HyperliquidMarketClient"),             patch("research.marketdata.collect_cli.dashboard_supported", return_value=True),             patch("research.marketdata.collect_cli.TerminalDashboard") as dash_cls:
+        collector_cls.return_value.run.return_value = 1
+        main(["collect", "--coins", "BTC,flx:GOLD", "--hours", "1"])
+    args, kwargs = collector_cls.call_args
+    assert args[0] == ["BTC", "flx:GOLD", "@230"]
+    assert "stables=USDH:@230" in kwargs["notes_prefix"]
+    assert dash_cls.call_args[1]["quotes"] is quotes
+
+
+def test_trades_only_collection_needs_no_stablecoin_pairs(monkeypatch):
+    def boom(client, coins):
+        raise AssertionError("not needed without bbo")
+    monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes", boom)
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls,             patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
+        collector_cls.return_value.run.return_value = 1
+        main(["collect", "--coins", "flx:GOLD", "--hours", "1", "--channels", "trades"])
+    assert collector_cls.call_args[0][0] == ["flx:GOLD"]

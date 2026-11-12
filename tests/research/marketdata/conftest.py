@@ -92,3 +92,11 @@ def md_session(md_session_factory):
         session.execute(text(f"DELETE FROM {table}"))
     session.commit()
     session.close()
+
+
+@pytest.fixture(autouse=True)
+def _all_usdc(monkeypatch):
+    """CLI tests: every coin is USDC-priced unless a test overrides it (no API calls)."""
+    from research.marketdata.stablecoins import QuoteInfo
+    monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes",
+                        lambda client, coins: QuoteInfo({c: "USDC" for c in coins}, {}))

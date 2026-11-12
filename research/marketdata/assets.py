@@ -13,7 +13,9 @@ from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session
 
 from research.marketdata.schema import Asset
+from research.marketdata.stablecoins import is_spot
 
+SPOT_INDEX_BASE = 10000
 HIP3_INDEX_BASE = 100000
 HIP3_DEX_STRIDE = 10000
 
@@ -22,6 +24,16 @@ def _resolve(client, coins: list[str]) -> dict[str, tuple[str, int, dict]]:
     """coin -> (asset_type, asset_index, universe entry) for every coin found; missing coins absent.
     Builder-dex endpoints are only called when a prefixed coin is requested."""
     found: dict[str, tuple[str, int, dict]] = {}
+    spot = [c for c in coins if is_spot(c)]
+    coins = [c for c in coins if not is_spot(c)]
+    if spot:
+        # Spot pairs (e.g. a stablecoin vs USDC): asset_index = 10000 + spotMeta universe index,
+        # sz_decimals from the base token (sibling repo convention).
+        meta = client.spot_meta()
+        sz = {t["index"]: t["szDecimals"] for t in meta["tokens"]}
+        for entry in meta["universe"]:
+            found[entry["name"]] = ("spot", SPOT_INDEX_BASE + entry["index"],
+                                    {"szDecimals": sz[entry["tokens"][0]], "maxLeverage": None})
     if any(":" not in c for c in coins):
         for index, entry in enumerate(client.meta()["universe"]):
             found[entry["name"]] = ("perpetual", index, entry)

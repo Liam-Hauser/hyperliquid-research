@@ -151,3 +151,39 @@ def test_reload_jsonl_reinserts_and_dedupes_trades(md_session, md_session_factor
     trades_only.write_text(path.read_text(encoding="utf-8").replace(
         json.dumps({"table": "bbo", "row": bbo_row}) + "\n", ""), encoding="utf-8")
     assert reload_jsonl(trades_only, md_session_factory) == 0  # deduped by PK
+
+
+def test_real_postgres_uses_the_fast_execute_values_path(md_session, md_session_factory, monkeypatch):
+    import psycopg2.extras
+
+    calls = []
+    real = psycopg2.extras.execute_values
+
+    def counting(cur, sql, values, **kw):
+        calls.append((sql, len(values)))
+        return real(cur, sql, values, **kw)
+
+    monkeypatch.setattr(psycopg2.extras, "execute_values", counting)
+    coin_id = _make_asset(md_session)
+    writer = BatchWriter(md_session_factory, max_batch_age_s=0.05)
+    writer.start()
+    for tid in range(1, 51):
+        writer.submit(Trade.__table__, _trade_row(coin_id, tid))
+    writer.submit(Trade.__table__, _trade_row(coin_id, 7))          # duplicate: ON CONFLICT DO NOTHING
+    writer.stop(timeout_s=30)
+    assert calls and all("ON CONFLICT DO NOTHING" in sql for sql, _ in calls)
+    with md_session_factory() as fresh:
+        assert fresh.scalar(select(func.count()).select_from(Trade)) == 50
+        row = fresh.scalar(select(Trade).where(Trade.tid == 3))
+        assert (row.side, row.px, row.hash, row.mid_at_recv) == ("B", 7_374_800_000_000, "0x46", None)
+
+
+def test_fast_path_connection_errors_stay_transient():
+    import psycopg2
+    from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
+
+    from research.marketdata.writer import _is_transient
+    lost = DBAPIError.instance("INSERT", None, psycopg2.OperationalError("server closed"), psycopg2.Error)
+    dup = DBAPIError.instance("INSERT", None, psycopg2.IntegrityError("fk"), psycopg2.Error)
+    assert isinstance(lost, OperationalError) and _is_transient(lost)
+    assert isinstance(dup, IntegrityError) and not _is_transient(dup)

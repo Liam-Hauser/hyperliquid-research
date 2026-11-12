@@ -107,6 +107,11 @@ class HyperliquidMarketClient:
             payload["dex"] = dex
         return self._post(payload)
 
+    def spot_meta(self) -> dict:
+        """{"tokens": [...], "universe": [...]}: spot tokens and pairs. A pair's wire name is
+        universe[i].name ("PURR/USDC" or "@<index>"); tokens[k].index is the token id."""
+        return self._post({"type": "spotMeta"})
+
     def meta_and_asset_ctxs(self, dex: str | None = None) -> list:
         """[meta, assetCtxs] for one dex (None = the native perp dex, `dex` omitted
         from the payload). meta["universe"][i] lines up with assetCtxs[i]; delisted
