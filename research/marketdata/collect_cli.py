@@ -46,6 +46,7 @@ DENIED_DATABASES = frozenset({
 MAX_HOURS = 744.0
 # Exit code for configuration errors that need a person (a supervisor must not restart on it).
 EXIT_CONFIG_ERROR = 3
+EXIT_DISK_LOW = 4   # the disk guard stopped the run cleanly: a supervisor must not restart it
 LOG_KEEP_DAYS = 30
 LOCK_NAME = "collect.lock"
 LOG_FORMAT = "%(asctime)sZ %(levelname)s %(name)s [%(threadName)s] %(message)s"
@@ -444,21 +445,29 @@ LOCAL_DB_HOSTS = {None, "", "localhost", "127.0.0.1", "::1"}
 
 
 def _postgres_data_dir(engine) -> Path | None:
-    """The local server's data directory (`SHOW data_directory`), or None if it can't be told.
+    """The local server's data directory (`SHOW data_directory`) if it exists, else None.
 
-    Needs a superuser or pg_read_all_settings role; any failure just means that path goes unguarded."""
+    Needs a superuser or pg_read_all_settings role; any failure (query, missing or unreadable
+    directory) just means that drive goes unguarded, with a WARNING."""
+    reason = "no directory returned"
     try:
         with engine.connect() as conn:
             value = conn.execute(text("SHOW data_directory")).scalar()
-        return Path(value) if value else None
+        if value:
+            path = Path(value)
+            if path.is_dir():
+                return path
+            reason = f"{path} is not a readable directory"
     except Exception as exc:  # noqa: BLE001 - a guard convenience, never a reason not to collect
-        logger.info("postgres data directory unavailable (%s); guarding the log directory only", exc)
-        return None
+        reason = str(exc) or type(exc).__name__
+    logger.warning("Postgres data directory unknown; its drive is not disk-guarded (%s)", reason)
+    return None
 
 
 def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) -> int:
     handlers = _setup_logging(log_dir / f"collect_{stamp}.log")
     ui = None
+    low_disk = False
     try:
         if args.until is not None:
             logger.info("collecting until %s UTC (%.1f h)", f"{args.until:%Y-%m-%d %H:%M}", duration_s / 3600)
@@ -486,7 +495,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
         guarded = [log_dir]
         if make_url(url).host in LOCAL_DB_HOSTS:   # a remote server's disk is not ours to guard
             data_dir = _postgres_data_dir(engine)
-            if data_dir is not None and data_dir.exists():
+            if data_dir is not None:
                 guarded.append(data_dir)
         disk_guard = DiskGuard(guarded)
         if dashboard_supported(sys.stdout):
@@ -512,6 +521,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
         )
         try:
             run_id = collector.run()
+            low_disk = collector.stopped_for_low_disk is True   # `is True`: stays False for test doubles
         except NoAvailableCoins as exc:
             if not from_file:
                 raise
@@ -530,4 +540,8 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             root.removeHandler(handler)
             handler.close()
     print(f"run_id={run_id}", flush=True)
+    if low_disk:
+        logger.error("run %d stopped for low disk space; exiting with code %d so it is not restarted "
+                     "until space is freed", run_id, EXIT_DISK_LOW)
+        raise SystemExit(EXIT_DISK_LOW)
     return run_id

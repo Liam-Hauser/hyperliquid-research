@@ -1223,3 +1223,46 @@ def test_a_broken_disk_guard_never_stops_collection():
 def test_snapshot_disk_free_defaults_to_none_without_a_guard():
     collector, *_ = make_collector([lambda ws: ws.connect(1_000)])
     assert collector.snapshot().disk_free_gb is None
+
+
+def test_disk_guard_stop_sets_stopped_for_low_disk_and_a_normal_end_does_not():
+    script = [lambda ws: ws.connect(1_000)]
+    stopped, *_ = make_collector(script, duration_s=30, status_every_s=0.02,
+                                 disk_guard=StubGuard(["stop"], lowest=3.5))
+    stopped.run()
+    assert stopped.stopped_for_low_disk is True
+    normal, *_ = make_collector(script, duration_s=0.05, disk_guard=StubGuard(["ok"], lowest=50.0))
+    normal.run()
+    assert normal.stopped_for_low_disk is False
+
+
+def test_disk_is_checked_before_collection_starts_and_a_low_start_never_subscribes(caplog):
+    script = [lambda ws: ws.connect(1_000)]
+    guard = StubGuard(["stop"], lowest=2.0)
+    collector, tracker, writer, built, _ = make_collector(
+        script, duration_s=30, status_every_s=3600, disk_guard=guard
+    )
+    timer = threading.Timer(10, collector.stop)  # safety net: never hang the suite
+    timer.start()
+    t0 = time.monotonic()
+    try:
+        with caplog.at_level(logging.ERROR, logger="research.marketdata.collector"):
+            collector.run()
+    finally:
+        timer.cancel()
+    assert time.monotonic() - t0 < 5          # far inside the first (3600 s) status tick
+    assert guard.checks == 1
+    assert built == []                         # no websocket was built or subscribed
+    assert writer.stop_calls == 1
+    assert tracker.named("end_run")[0][3] == "shutdown"
+    assert collector.stopped_for_low_disk is True
+    assert any("low disk space" in r.getMessage() for r in caplog.records)
+
+
+def test_disk_figure_is_known_from_the_start_when_space_is_fine():
+    script = [lambda ws: ws.connect(1_000)]
+    guard = StubGuard(["ok"], lowest=77.0)
+    collector, *_ = make_collector(script, duration_s=0.05, status_every_s=3600, disk_guard=guard)
+    collector.run()
+    assert guard.checks == 1
+    assert collector.snapshot().disk_free_gb == 77.0

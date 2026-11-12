@@ -209,6 +209,7 @@ class MarketDataCollector:
         self._notes_prefix = notes_prefix
         self._disk_guard = disk_guard       # .check() -> "ok"|"warn"|"stop", .lowest_gb; None: unguarded
         self._disk_free_gb: float | None = None
+        self.stopped_for_low_disk = False   # set when the disk guard ended the run (the CLI exits 4)
         self._ui = ui                      # optional live display: ui.tick(CollectorSnapshot)
         self._ui_interval_s = ui_interval_s
         self._coin_bbo: dict[str, int] = {}
@@ -298,30 +299,32 @@ class MarketDataCollector:
                 self._tracker.start_activity(run_id, self._coin_ids[coin], now)
             self._writer.start()
             writer_started = True
-            self._ws = self._ws_client_factory(
-                on_message=self._on_message,
-                on_connect=self._on_connect,
-                on_subscribed=self._on_subscribed,
-                on_disconnect=self._on_disconnect,
-                clock_ms=self._clock_ms,
-                sleep=self._stop.wait,  # a stop during reconnect backoff is honoured promptly
-            )
-            for channel in self._channels:
-                for coin in self._coins:
-                    if channel not in self._channels_of(coin):
-                        continue
-                    self._ws.subscribe(channel, coin)
-                    # Staleness clock starts at subscribe time, so a channel that
-                    # never delivers anything is still caught.
-                    self._last_msg_ms[(channel, coin)] = self._clock_ms()
-            if "bbo" in self._channels:
-                # The bbo channel only sends on a change -- nothing on subscribe -- so a quiet book
-                # would have no known state until its first change. One l2Book snapshot per
-                # (connection, coin), sent after the bbo subscription, seeds it (_on_book_snapshot).
-                for coin in self._coins:
-                    self._ws.subscribe_snapshot("l2Book", coin)
-            ws_thread = threading.Thread(target=self._ws_main, name="marketdata-ws", daemon=True)
-            ws_thread.start()
+            self._check_disk()   # before any subscription: starting below the stop threshold ends at once
+            if not self.stopped_for_low_disk:
+                self._ws = self._ws_client_factory(
+                    on_message=self._on_message,
+                    on_connect=self._on_connect,
+                    on_subscribed=self._on_subscribed,
+                    on_disconnect=self._on_disconnect,
+                    clock_ms=self._clock_ms,
+                    sleep=self._stop.wait,  # a stop during reconnect backoff is honoured promptly
+                )
+                for channel in self._channels:
+                    for coin in self._coins:
+                        if channel not in self._channels_of(coin):
+                            continue
+                        self._ws.subscribe(channel, coin)
+                        # Staleness clock starts at subscribe time, so a channel that
+                        # never delivers anything is still caught.
+                        self._last_msg_ms[(channel, coin)] = self._clock_ms()
+                if "bbo" in self._channels:
+                    # The bbo channel only sends on a change -- nothing on subscribe -- so a quiet book
+                    # would have no known state until its first change. One l2Book snapshot per
+                    # (connection, coin), sent after the bbo subscription, seeds it (_on_book_snapshot).
+                    for coin in self._coins:
+                        self._ws.subscribe_snapshot("l2Book", coin)
+                ws_thread = threading.Thread(target=self._ws_main, name="marketdata-ws", daemon=True)
+                ws_thread.start()
             self._wait()
             if self._ws_exc is not None and not isinstance(self._ws_exc, KeyboardInterrupt):
                 raise self._ws_exc
@@ -489,6 +492,7 @@ class MarketDataCollector:
         if verdict == "stop":
             logger.error("low disk space (%s GB free); stopping the run cleanly",
                          f"{self._disk_free_gb:.1f}" if self._disk_free_gb is not None else "?")
+            self.stopped_for_low_disk = True
             self._stop.set()
 
     def _log_staleness(self) -> None:

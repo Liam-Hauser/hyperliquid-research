@@ -349,11 +349,96 @@ def test_disk_guard_only_covers_the_log_dir_for_a_remote_database(monkeypatch, t
     assert looked_up == []
 
 
-def test_disk_guard_skips_a_missing_data_dir(monkeypatch, tmp_path):
-    paths, _ = _guarded_paths(monkeypatch, tmp_path, DB_URL, tmp_path / "nope")
-    assert paths == [Path("logs")]
+def test_disk_guard_skips_an_unknown_data_dir(monkeypatch, tmp_path):
     paths, _ = _guarded_paths(monkeypatch, tmp_path, DB_URL, None)
     assert paths == [Path("logs")]
+
+
+class _FakeEngine:
+    def __init__(self, value=None, exc=None):
+        self.value, self.exc = value, exc
+
+    def connect(self):
+        if self.exc:
+            raise self.exc
+        engine = self
+
+        class Conn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, stmt):
+                assert "data_directory" in str(stmt)
+                return MagicMock(scalar=lambda: engine.value)
+
+        return Conn()
+
+
+def test_postgres_data_dir_returns_an_existing_directory(tmp_path):
+    from research.marketdata.collect_cli import _postgres_data_dir
+
+    assert _postgres_data_dir(_FakeEngine(str(tmp_path))) == tmp_path
+
+
+def test_postgres_data_dir_missing_dir_or_permission_error_is_skipped_with_a_warning(
+        monkeypatch, tmp_path, caplog):
+    from research.marketdata.collect_cli import _postgres_data_dir
+
+    with caplog.at_level(logging.WARNING, logger="research.marketdata.collect_cli"):
+        assert _postgres_data_dir(_FakeEngine(str(tmp_path / "nope"))) is None
+
+        def denied(self):
+            raise PermissionError("no traverse")
+
+        monkeypatch.setattr(Path, "is_dir", denied)
+        assert _postgres_data_dir(_FakeEngine(str(tmp_path))) is None
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2
+    assert all("Postgres data directory unknown; its drive is not disk-guarded" in r.getMessage()
+               for r in warnings)
+
+
+def test_startup_survives_an_unreadable_postgres_data_dir_and_guards_the_log_dir_only(
+        monkeypatch, tmp_path):
+    pgdata = tmp_path / "pgdata"
+    pgdata.mkdir()
+    real_is_dir = Path.is_dir
+
+    def is_dir(self):
+        if self == pgdata:
+            raise PermissionError("no traverse")
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls,             patch("research.marketdata.collect_cli.HyperliquidMarketClient"),             patch("research.marketdata.collect_cli.create_engine", return_value=_FakeEngine(str(pgdata))):
+        collector_cls.return_value.run.return_value = 1
+        main(["collect", "--coins", "BTC", "--hours", "1"])
+    assert [Path(p) for p in collector_cls.call_args.kwargs["disk_guard"]._paths] == [Path("logs")]
+
+
+def test_disk_guard_stop_exits_with_a_dedicated_code(monkeypatch):
+    from research.marketdata.collect_cli import EXIT_DISK_LOW
+
+    assert EXIT_DISK_LOW == 4
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls,             patch("research.marketdata.collect_cli.HyperliquidMarketClient"),             patch("research.marketdata.collect_cli.create_engine"),             patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None):
+        collector_cls.return_value.run.return_value = 9
+        collector_cls.return_value.stopped_for_low_disk = True
+        with pytest.raises(SystemExit) as exc:
+            main(["collect", "--coins", "BTC", "--hours", "1"])
+    assert exc.value.code == 4
+
+
+def test_a_normal_end_does_not_raise_systemexit(monkeypatch):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls,             patch("research.marketdata.collect_cli.HyperliquidMarketClient"),             patch("research.marketdata.collect_cli.create_engine"),             patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None):
+        collector_cls.return_value.run.return_value = 9
+        collector_cls.return_value.stopped_for_low_disk = False
+        main(["collect", "--coins", "BTC", "--hours", "1"])
 
 
 def test_postgres_data_dir_lookup_failure_is_skipped_not_fatal():
