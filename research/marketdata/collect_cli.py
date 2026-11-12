@@ -30,7 +30,9 @@ from research.marketdata.dashboard import TerminalDashboard, dashboard_supported
 from research.marketdata.inventory import InventoryView, load_inventory, print_plain, run_viewer
 from research.marketdata.stablecoins import resolve_quotes
 from research.marketdata.parsers import DATA_CHANNELS
-from research.marketdata.universe import UNIVERSES, list_perp_volumes, select_volume_ladder
+from research.marketdata.assets import sync_perp_assets
+from research.marketdata.selection import SelectionRow, read_selection, write_selection
+from research.marketdata.universe import UNIVERSES, CoinVolume, list_perp_volumes, select_volume_ladder
 
 load_dotenv()  # at import (like research.data.reference_db), so tests that unset the env var stay unset
 
@@ -246,6 +248,10 @@ def add_collect_parser(subparsers) -> None:
                            "collector with the same --until continues to the same end")
     p.add_argument("--channels", default=list(DATA_CHANNELS), type=_channel_list,
                    help=f"comma-separated subset of {','.join(DATA_CHANNELS)} (default: all)")
+    p.add_argument("--selection-file", type=Path, default=None, metavar="PATH",
+                   help="keep a campaign's coins across restarts: if PATH exists, its coins are collected "
+                        "(--coins/--by-volume are ignored); otherwise the selection is written there. "
+                        "Coins delisted since are skipped instead of aborting the start")
 
 
 def add_export_parser(subparsers) -> None:
@@ -346,8 +352,8 @@ def _check_selection_flags(args) -> None:
         raise SystemExit(f"--min-volume {args.min_volume:g} is above --max-volume {args.max_volume:g}")
 
 
-def _select_by_volume(args, client) -> tuple[list[str], str]:
-    """Return (coins, run-notes prefix) for --by-volume; exits cleanly if too few coins qualify."""
+def _select_by_volume(args, client) -> tuple[list[CoinVolume], str]:
+    """Return (picked coins, run-notes prefix) for --by-volume; exits cleanly if too few coins qualify."""
     universes = args.universe or list(UNIVERSES)
     available = list_perp_volumes(client, universes=universes)
     unmatched = sorted(set(args.exclude or ()) - {c.name for c in available})
@@ -371,7 +377,29 @@ def _select_by_volume(args, client) -> tuple[list[str], str]:
         prefix += f" min_volume={args.min_volume:g}"
     if args.max_volume is not None:
         prefix += f" max_volume={args.max_volume:g}"
-    return [c.name for c in picked], prefix
+    return picked, prefix
+
+
+def _resolve_coins(args, client) -> tuple[list[str], str]:
+    """The coins to collect (before stablecoin pairs) and the run-notes prefix. With --selection-file:
+    an existing file wins over --coins/--by-volume; otherwise the fresh selection is written to it."""
+    path = args.selection_file
+    if path is not None and path.exists():
+        rows = read_selection(path)   # ValueError naming the file when it is malformed
+        logger.info("using %d coins from selection file %s (ignoring --coins/--by-volume)",
+                    len(rows), path)
+        return [r.coin for r in rows], f"selection_file={path.name}"
+    if args.by_volume is not None:
+        picked, notes_prefix = _select_by_volume(args, client)
+        selected = [(c.name, c.universe, c.day_ntl_vlm) for c in picked]
+    else:
+        notes_prefix = ""
+        selected = [(c, "hip3" if ":" in c else "native", None) for c in args.coins]
+    if path is not None:
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        write_selection(path, [SelectionRow(n, u, v, stamp) for n, u, v in selected])
+        logger.info("wrote %d coins to selection file %s", len(selected), path)
+    return [n for n, _, _ in selected], notes_prefix
 
 
 def run_collect(args, log_dir: str | Path = "logs") -> int:
@@ -399,9 +427,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
         if args.until is not None:
             logger.info("collecting until %s UTC (%.1f h)", f"{args.until:%Y-%m-%d %H:%M}", duration_s / 3600)
         client = HyperliquidMarketClient(max_retries=5, min_interval_s=0.2)
-        coins, notes_prefix = args.coins, ""
-        if args.by_volume is not None:
-            coins, notes_prefix = _select_by_volume(args, client)
+        coins, notes_prefix = _resolve_coins(args, client)
         quotes, extra = None, []
         if "bbo" in args.channels:
             # Coins priced in another stablecoin also need that stablecoin's USDC spot pair, so the
@@ -426,6 +452,9 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
                 load_inventory, session_factory, HyperliquidMarketClient(max_retries=2, min_interval_s=0.2)))
             ui = TerminalDashboard(handlers[0], visible=not args.no_dashboard, inventory=overview,
                                    quotes=quotes)
+        collector_extra = {}
+        if args.selection_file is not None:   # restarts skip coins delisted since the selection
+            collector_extra["asset_sync"] = functools.partial(sync_perp_assets, skip_unavailable=True)
         collector = MarketDataCollector(
             coins, args.channels, session_factory, client,
             duration_s=duration_s,
@@ -435,6 +464,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             ui=ui,
             ui_interval_s=0.2,   # key polling; the dashboard still redraws once a second
             bbo_only=extra,      # stablecoin pairs: the conversion needs their book only
+            **collector_extra,
         )
         run_id = collector.run()
     except BaseException:

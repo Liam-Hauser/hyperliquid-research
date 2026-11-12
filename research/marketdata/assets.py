@@ -9,11 +9,15 @@ convention of the sibling market_making_hyperliquid `assets` model."""
 
 from __future__ import annotations
 
+import logging
+
 from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session
 
 from research.marketdata.schema import Asset
 from research.marketdata.stablecoins import is_spot
+
+logger = logging.getLogger(__name__)
 
 SPOT_INDEX_BASE = 10000
 HIP3_INDEX_BASE = 100000
@@ -49,13 +53,28 @@ def _resolve(client, coins: list[str]) -> dict[str, tuple[str, int, dict]]:
     return found
 
 
-def sync_perp_assets(session: Session, client, coins: list[str], now_ms: int) -> dict[str, int]:
-    """Upsert the given native and/or HIP-3 perps by (asset_type, name). Flushes, does not commit."""
+def sync_perp_assets(session: Session, client, coins: list[str], now_ms: int,
+                     skip_unavailable: bool = False) -> dict[str, int]:
+    """Upsert the given native and/or HIP-3 perps by (asset_type, name). Flushes, does not commit.
+
+    Unknown or delisted coins raise ValueError, unless ``skip_unavailable``: then they are logged at
+    WARNING by name and left out of the result (a restarted campaign keeps going without them);
+    it still raises if no coin is left."""
     by_name = _resolve(client, coins)
 
     unknown = [c for c in coins if c not in by_name]
     delisted = [c for c in coins if c in by_name and by_name[c][2].get("isDelisted", False)]
-    if unknown or delisted:
+    if skip_unavailable and (unknown or delisted):
+        if unknown:
+            logger.warning("skipping unknown coins: %s", ", ".join(unknown))
+        if delisted:
+            logger.warning("skipping delisted coins: %s", ", ".join(delisted))
+        dropped = {*unknown, *delisted}
+        coins = [c for c in coins if c not in dropped]
+        if not coins:
+            raise ValueError("no available coins left: "
+                             f"unknown: {', '.join(unknown) or '-'}; delisted: {', '.join(delisted) or '-'}")
+    elif unknown or delisted:
         parts = []
         if unknown:
             parts.append(f"unknown coins: {', '.join(unknown)}")

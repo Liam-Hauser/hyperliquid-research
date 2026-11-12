@@ -264,6 +264,14 @@ class MarketDataCollector:
         with self._session_factory() as session:
             self._coin_ids = self._asset_sync(session, self._market_client, self._coins, now)
             session.commit()
+        missing = [c for c in self._coins if c not in self._coin_ids]
+        if missing:   # an asset_sync that skips unavailable coins (e.g. delisted since the last start)
+            logger.warning("dropping %d coin(s) the asset sync did not return: %s",
+                           len(missing), ", ".join(missing))
+            self._coins = [c for c in self._coins if c in self._coin_ids]
+            self._bbo_only &= set(self._coins)
+            if not self._coins:
+                raise ValueError(f"no coins left to collect: {', '.join(missing)}")
 
         notes = f"coins={','.join(self._coins)} channels={','.join(self._channels)}"
         if self._notes_prefix:

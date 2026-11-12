@@ -1049,3 +1049,24 @@ def test_unparseable_message_is_logged_with_its_coin_and_counted(caplog):
     assert len(errors) == 1 and "BTC" in errors[0]                     # logged once per coin
     assert collector.snapshot().malformed == 2
     assert [r["server_time"] for t, r in writer.rows if t.name == "bbo"] == [1_200]   # good ones still stored
+
+
+def test_coins_missing_from_asset_sync_are_dropped_and_logged(caplog):
+    script = [lambda ws: ws.connect(1_000)]
+    collector, tracker, _, built, _ = make_collector(
+        script, coins=("BTC", "ETH"), raise_after=KeyboardInterrupt(),
+        asset_sync=lambda s, c, coins, now: {"BTC": COIN_IDS["BTC"]})
+    with caplog.at_level(logging.WARNING, logger="research.marketdata.collector"):
+        collector.run()
+
+    assert {coin for _, coin in built[0].subscriptions} == {"BTC"}
+    assert [c[2] for c in tracker.named("start_activity")] == [COIN_IDS["BTC"]]
+    assert any("ETH" in r.getMessage() and r.levelno == logging.WARNING for r in caplog.records)
+
+
+def test_no_coin_left_after_asset_sync_creates_no_run():
+    collector, tracker, writer, built, _ = make_collector(
+        [], asset_sync=lambda s, c, coins, now: {})
+    with pytest.raises(ValueError, match="BTC"):
+        collector.run()
+    assert tracker.calls == [] and built == [] and not writer.started
