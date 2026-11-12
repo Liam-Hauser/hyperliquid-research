@@ -7,7 +7,8 @@ Date: 2026-11-12. Status: agreed in conversation; this document is the reference
 The block-level collector (`research.cli collect`, see
 `2026-11-11-block-market-data-collector-design.md`) has only run for at most 1.25 h. The user will
 now run it for **one to two weeks** on a **dedicated, always-on Windows laptop** connected by
-**ethernet to the home network**, collecting up to ~300 native + HIP-3 perps, and afterwards share
+**ethernet to the home network**, placed somewhere hard to reach and operated **like a headless
+server**: everything is done remotely from the main laptop (and the iPhone), collecting up to ~300 native + HIP-3 perps, and afterwards share
 slices of the data (e.g. 6 h of the ~200 perps under $1M 24 h volume) with a friend.
 
 Over weeks, things that never happen in a 1-hour run become near-certain: Windows reboots (updates,
@@ -63,7 +64,8 @@ coverage is clipped to the range; `coins.csv` volume-at-selection comes from the
 given (`--selection-file`), else from the earliest run's log. `--run N` keeps working. Log parsing
 also finds the selection block in the daily log files.
 
-**R9 Setup guide.** `docs/collector-machine-setup.md`: step-by-step for a fresh Windows laptop —
+**R9 Setup guide.** `docs/collector-machine-setup.md`: step-by-step for a fresh Windows laptop run as a
+headless server (with R12) —
 Python 3.13, Git, PostgreSQL 17 + TimescaleDB 2.21.x (`shared_preload_libraries`), both repos, the
 two databases and the sibling repo's Alembic migration, `.venv`, `.env`, a smoke test, power/sleep/lid
 and Windows Update settings, installing the supervisor task, monitoring (log tail, `inventory`,
@@ -82,11 +84,29 @@ runs on its own thread with a short timeout and a bounded queue: a slow or unrea
 affects collection, and failures are logged once. Messages contain no personal data or secrets. The
 setup guide covers creating the topic and installing the app.
 
+**R12 Secure, fast remote operation.** The server is reachable only over **Tailscale** (WireGuard
+mesh; no router port forwarding, nothing exposed to the internet). Remote shell is **OpenSSH Server**
+(built into Windows 10/11, incl. Home) with **key-only** login, the firewall allowing port 22 only from
+Tailscale addresses (100.64.0.0/10). Postgres, if opened for remote reads, listens only on the
+Tailscale interface, allows only 100.64.0.0/10 with `scram-sha-256`, and is used through a
+**read-only** role. The guide (R9) gives exact steps and day-to-day commands (status, logs, start/stop,
+reboot, update window), plus BIOS "restore on AC power loss" so a power cut ends in an automatic boot
+and restart of collection.
+
+**R13 Live view of a headless collector.** `collect --status-file PATH` (default `logs/status.json`)
+writes the dashboard snapshot (the same data the in-process dashboard shows) every 2 s, atomically
+(temp file + replace). `research.cli watch [--status-file PATH]` draws the same dashboard from that file
+(scrolling and the `i` data overview included), so it works over SSH from the main laptop or a phone.
+It marks the view red ("STALE") when the file is older than 10 s, and it never writes anything the
+collector reads. Writing the file must cost the collector negligible CPU (< 0.1 % of one core at 300
+coins).
+
 **R10 Delivery.** Everything merged to `main` and pushed, with the full test suite green.
 
 ## 3. Non-goals
 
-Linux/macOS service files; a dashboard that attaches to a headless collector; e-mail/phone alerts;
+Linux/macOS service files; e-mail alerts; a graphical remote desktop as the primary way to operate
+(SSH + `watch` is; Chrome Remote Desktop stays an optional fallback);
 re-selecting coins during a campaign; changing the stored schema (owned by the sibling repo).
 
 ## 4. Anti-goals
