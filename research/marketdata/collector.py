@@ -239,6 +239,10 @@ class MarketDataCollector:
         self._malformed_logged: set[Any] = set()
         self._latest_bbo: dict[str, BboRecord] = {}
         self._last_msg_ms: dict[tuple[str, str], int] = {}  # read by the status tick
+        # Main thread only (the status tick): (channel, coin) pairs currently reported stale, mapped
+        # to the last-message time seen when the spell was logged (so a later message is detectable).
+        self._stale: dict[tuple[str, str], int] = {}
+        self._cpu_mark = (time.monotonic(), time.process_time())  # CPU% is measured between ticks
         self._unknown_coins_logged: set[str] = set()
         self._unrequested_logged: set[tuple[str, str]] = set()  # (channel, coin)
         self._pending_closes: list[_PendingClose] = []  # guarded by _conn_lock
@@ -443,22 +447,50 @@ class MarketDataCollector:
             f"{table}={(written.get(table, 0) - written_before.get(table, 0)) / elapsed:.1f}/s"
             for table in (_BBO_TABLE.name, _TRADE_TABLE.name)
         )
+        cpu_now = time.process_time()
+        cpu_pct = 100.0 * (cpu_now - self._cpu_mark[1]) / max(now - self._cpu_mark[0], 1e-9)
+        self._cpu_mark = (now, cpu_now)
+        from research.marketdata.dashboard import rss_mb   # lazy: dashboard imports this module
+
+        mem = rss_mb()
         logger.info(
             "status: %s queued=%d quarantined=%d dropped_unattributed=%d "
-            "reconnects=%d connection_id=%s",
+            "reconnects=%d connection_id=%s cpu=%.1f%% mem=%s",
             rates,
             stats["queued"],
             stats["quarantined"],
             self._dropped_unattributed,
             self._ws.reconnect_count,
             self._connection_id,
+            cpu_pct,
+            f"{mem:.0f}MB" if mem is not None else "?",
         )
-        now_ms = self._clock_ms()
-        for (channel, coin), last_ms in list(self._last_msg_ms.items()):
-            age_ms = now_ms - last_ms
-            if age_ms > self._stale_warn_ms:
-                logger.warning("stale: no %s message for %s in %.0f s", channel, coin, age_ms / 1000)
+        self._log_staleness()
         return now, written
+
+    def _log_staleness(self) -> None:
+        """One WARNING when a (channel, coin) goes quiet, one INFO when it speaks again.
+
+        Called from the status tick (main thread). A pair is reported stale once per quiet spell,
+        however many ticks it lasts. The ``resumed`` line comes on the first tick after a message
+        arrived; its ``s`` is the length of the gap: from the last message before the silence to
+        the first one after it. A pair that spoke and went quiet again between two ticks logs
+        resumed and then a fresh stale warning.
+        """
+        now_ms = self._clock_ms()
+        for key, last_ms in list(self._last_msg_ms.items()):
+            channel, coin = key
+            was_stale_at = self._stale.get(key)
+            if was_stale_at is not None and last_ms != was_stale_at:
+                del self._stale[key]
+                logger.info(
+                    "resumed: %s for %s after %.0f s quiet", channel, coin, (last_ms - was_stale_at) / 1000
+                )
+                was_stale_at = None
+            age_ms = now_ms - last_ms
+            if age_ms > self._stale_warn_ms and was_stale_at is None:
+                self._stale[key] = last_ms
+                logger.warning("stale: no %s message for %s in %.0f s", channel, coin, age_ms / 1000)
 
     def _shutdown(
         self,

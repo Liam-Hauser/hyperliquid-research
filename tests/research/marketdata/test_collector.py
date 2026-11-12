@@ -1,5 +1,6 @@
 import logging
 import threading
+import time
 
 import pytest
 
@@ -518,6 +519,98 @@ def test_stale_channel_warning(caplog):
     warned = {r.getMessage() for r in caplog.records if r.levelno == logging.WARNING}
     assert any("bbo" in m and "BTC" in m for m in warned)
     assert any("trades" in m and "BTC" in m for m in warned)
+
+
+def _status_driver():
+    """A collector whose status tick is driven by hand (no ws, no timing): returns
+    (collector, clock, tick) where tick() runs one _log_status."""
+    from types import SimpleNamespace
+
+    collector, _, _, _, _ = make_collector([], stale_warn_s=1)
+    clock = FakeClock(now=10_000)
+    collector._clock_ms = clock
+    collector._ws = SimpleNamespace(reconnect_count=0)
+    state = {"last": (time.monotonic(), {})}
+
+    def tick():
+        state["last"] = collector._log_status(state["last"])
+
+    return collector, clock, tick
+
+
+def _msgs(caplog, level):
+    return [r.getMessage() for r in caplog.records if r.levelno == level]
+
+
+def test_stale_warns_once_per_quiet_spell_and_logs_resumption(caplog):
+    collector, clock, tick = _status_driver()
+    collector._last_msg_ms[("trades", "ETH")] = 10_000
+    collector._last_msg_ms[("bbo", "ETH")] = 10_000
+    with caplog.at_level(logging.INFO, logger="research.marketdata.collector"):
+        for _ in range(3):                      # (trades, ETH) quiet across three ticks
+            clock.now += 2_000
+            collector._last_msg_ms[("bbo", "ETH")] = clock.now   # bbo stays fresh
+            tick()
+        stale = [m for m in _msgs(caplog, logging.WARNING) if m.startswith("stale:")]
+        assert stale == ["stale: no trades message for ETH in 2 s"]   # one warning, first tick
+        assert not [m for m in _msgs(caplog, logging.INFO) if m.startswith("resumed:")]
+
+        clock.now += 2_000                      # a message arrives 8 s after the last one
+        collector._last_msg_ms[("trades", "ETH")] = clock.now
+        collector._last_msg_ms[("bbo", "ETH")] = clock.now
+        assert not [m for m in _msgs(caplog, logging.INFO) if m.startswith("resumed:")]  # ws thread logs nothing
+        tick()
+        tick()                                  # a second tick says nothing more
+        assert [m for m in _msgs(caplog, logging.INFO) if m.startswith("resumed:")] == [
+            "resumed: trades for ETH after 8 s quiet"]
+
+        clock.now += 5_000                      # quiet again: a new warning
+        collector._last_msg_ms[("bbo", "ETH")] = clock.now
+        tick()
+        tick()
+    stale = [m for m in _msgs(caplog, logging.WARNING) if m.startswith("stale:")]
+    assert stale == ["stale: no trades message for ETH in 2 s", "stale: no trades message for ETH in 5 s"]
+    assert len([m for m in _msgs(caplog, logging.INFO) if m.startswith("resumed:")]) == 1
+
+
+def test_resumed_then_quiet_again_between_ticks_does_both(caplog):
+    collector, clock, tick = _status_driver()
+    collector._last_msg_ms[("trades", "ETH")] = 10_000
+    with caplog.at_level(logging.INFO, logger="research.marketdata.collector"):
+        clock.now = 12_000
+        tick()                                  # stale
+        collector._last_msg_ms[("trades", "ETH")] = 13_000   # a message, then quiet again
+        clock.now = 16_000
+        tick()
+    assert [m for m in _msgs(caplog, logging.INFO) if m.startswith("resumed:")] == [
+        "resumed: trades for ETH after 3 s quiet"]
+    assert [m for m in _msgs(caplog, logging.WARNING)] == [
+        "stale: no trades message for ETH in 2 s", "stale: no trades message for ETH in 3 s"]
+
+
+def test_status_line_has_cpu_and_mem(caplog):
+    import re
+
+    collector, _, tick = _status_driver()
+    with caplog.at_level(logging.INFO, logger="research.marketdata.collector"):
+        tick()
+        tick()
+    lines = [m for m in _msgs(caplog, logging.INFO) if m.startswith("status:")]
+    assert len(lines) == 2
+    for line in lines:
+        assert re.search(r" cpu=\d+\.\d% mem=(\d+MB|\?)(?: |$)", line), line
+    assert re.search(r"mem=\d+MB", lines[0])      # rss_mb works on this platform
+
+
+def test_status_line_mem_unknown_when_rss_unreadable(caplog, monkeypatch):
+    import research.marketdata.dashboard as dashboard
+
+    monkeypatch.setattr(dashboard, "rss_mb", lambda: None)
+    collector, _, tick = _status_driver()
+    with caplog.at_level(logging.INFO, logger="research.marketdata.collector"):
+        tick()
+    (line,) = [m for m in _msgs(caplog, logging.INFO) if m.startswith("status:")]
+    assert " mem=?" in line
 
 
 def test_rejects_unknown_channel():

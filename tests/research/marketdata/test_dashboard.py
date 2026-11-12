@@ -93,12 +93,13 @@ def test_events_box_and_frame_before_first_bbo():
 
 
 def test_event_buffer_skips_staleness_but_counts_errors():
-    buf = EventBuffer(maxlen=2)
+    buf = EventBuffer(maxlen=3)
     log = logging.getLogger("research.test.events")
     log.addHandler(buf)
     log.propagate = False
     try:
         log.warning("stale: no bbo message for X in 400 s")
+        log.warning("resumed: bbo for X after 400 s quiet")
         log.error("db write failed")
         log.warning("a")
         log.warning("b")
@@ -106,7 +107,7 @@ def test_event_buffer_skips_staleness_but_counts_errors():
     finally:
         log.removeHandler(buf)
         log.propagate = True
-    assert [m for _, _, m in buf.events] == ["a", "b"]
+    assert [m for _, _, m in buf.events] == ["db write failed", "a", "b"]
     assert buf.errors == 1
 
 

@@ -351,9 +351,9 @@ _CONTROL_TO_SPACE = {i: " " for i in [*range(32), 127]}
 
 class EventBuffer(logging.Handler):
     """Keeps the last few WARNING+ records for the events box and counts ERROR+ records.
-    Routine repeats (per-tick staleness warnings) are left out: the coin table shows those."""
+    Routine staleness lines (stale:/resumed:) are left out: the coin table shows those."""
 
-    SKIP_PREFIXES = ("stale:",)
+    SKIP_PREFIXES = ("stale:", "resumed:")
 
     def __init__(self, maxlen: int = EVENT_LINES) -> None:
         super().__init__(level=logging.WARNING)

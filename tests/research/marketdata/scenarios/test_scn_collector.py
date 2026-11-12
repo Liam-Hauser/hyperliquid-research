@@ -284,9 +284,9 @@ def test_ctrl_c_during_writer_stop_after_reconnects_closes_each_row_once():
     assert tracker.named("end_run")[0][3] == "error"
 
 
-def test_stale_channel_warns_once_per_tick_without_reconnecting(caplog):
-    """One coin never sends trades: exactly one staleness WARNING per status tick for it (bbo is
-    fresh) and the collector never reconnects."""
+def test_stale_channel_warns_once_per_quiet_spell_without_reconnecting(caplog):
+    """One coin never sends trades: exactly ONE staleness WARNING in total however many status
+    ticks pass (bbo is fresh), no resumption line (it never resumes) and no reconnect."""
     clock = FakeClock(5_000)
 
     def fresh_bbo(ws):
@@ -300,17 +300,9 @@ def test_stale_channel_warns_once_per_tick_without_reconnecting(caplog):
         collector.run()
     ticks = [r for r in caplog.records if r.getMessage().startswith("status:")]
     stale = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    # Each tick logs its warnings right after its status line: at most one per tick, and every
-    # tick after the bbo arrived (all but possibly a first one racing the ws thread) has one.
-    per_tick = []
-    for r in caplog.records:
-        if r.getMessage().startswith("status:"):
-            per_tick.append(0)
-        elif r.levelno == logging.WARNING and per_tick:
-            per_tick[-1] += 1
     assert len(ticks) >= 3
-    assert max(per_tick) == 1 and sum(per_tick) >= len(ticks) - 1
-    assert all("trades" in m and "BTC" in m for m in stale)
+    assert len(stale) == 1 and "trades" in stale[0] and "BTC" in stale[0]
+    assert not [r for r in caplog.records if r.getMessage().startswith("resumed:")]
     assert len(tracker.opened_ids()) == 1
 
 
