@@ -1,0 +1,201 @@
+"""Dashboard rendering and terminal driver; no real terminal, network or database."""
+import io
+import logging
+import re
+
+from research.marketdata.collector import CoinSnapshot, CollectorSnapshot
+from research.marketdata.dashboard import (
+    EventBuffer, Extras, TerminalDashboard, fmt_duration, fmt_price, render,
+)
+from research.marketdata.parsers import BboRecord
+
+PX = 10**8
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def snap(**kw):
+    base = dict(
+        run_id=12, now_ms=3_600_000 + 1_000_000, started_ms=1_000_000, duration_s=86_400.0,
+        channels=["bbo", "trades"], coins_requested=["BTC", "para:CRWD"], connected=True,
+        connected_since_ms=1_000_000, down_since_ms=None, reconnects=0, outages=0, outage_ms=0,
+        writer={"written": {"bbo": 1_204_331, "trades": 98_412}, "queued": 12, "quarantined": 0,
+                "failed_attempts": 0, "alive": True},
+        dropped_unattributed=0,
+        coins=[
+            CoinSnapshot("BTC", BboRecord("BTC", 1, 73748 * PX, PX, 3, 73749 * PX, PX, 2), 5_000, 400,
+                         4_600_000 - 500),
+            CoinSnapshot("para:CRWD", BboRecord("para:CRWD", 1, 22420 * PX // 100, PX, 1,
+                                                23103 * PX // 100, PX, 1), 3, 1, 4_600_000 - 2_460_000),
+        ])
+    base.update(kw)
+    return CollectorSnapshot(**base)
+
+
+def plain(lines):
+    return [ANSI.sub("", line) for line in lines]
+
+
+def test_formatting_helpers():
+    assert [fmt_duration(s) for s in (0, 41, 125, 11_520)] == ["0s", "41s", "2m05s", "3h12m"]
+    assert fmt_price(None) == "-"
+    assert fmt_price(73748 * PX) == "73748"
+    assert fmt_price(7_110_000) == "0.0711"
+
+
+def test_render_shows_state_progress_coins_and_summary():
+    lines = plain(render(snap(), Extras({"BTC": 11.2}), width=110, color=False))
+    text = "\n".join(lines)
+    assert "hl collector · run 12 · RUNNING" in lines[0] and lines[0].startswith("=")
+    assert "elapsed 1h00m / 24h00m" in text and "4%" in text
+    assert "● connected 1h00m" in text and "outages 0" in text
+    assert "written 1,204,331 bbo · 98,412 trades" in text
+    btc = next(line for line in lines if " BTC " in line)
+    assert "73748" in btc and "73749" in btc and "0.1bp" in btc and "11.2" in btc and "5,000" in btc
+    crwd = next(line for line in lines if "para:CRWD" in line)
+    assert "41m00s" in crwd                       # quiet coin: last message 41 min ago
+    assert "0 errors · 0 outages · 1h00m" in lines[-2]
+    assert all(len(line) <= 110 for line in lines)
+
+
+def test_colors_follow_health():
+    green = render(snap(), Extras({}), width=110)
+    assert green[0].startswith("\x1b[32m") and green[-2].startswith("\x1b[32m")
+    crwd = next(line for line in green if "para:CRWD" in line)
+    assert crwd.startswith("\x1b[33m")                                  # quiet coin: yellow dot
+    down = render(snap(connected=False, down_since_ms=4_590_000, outages=1, outage_ms=1_800),
+                  Extras({}), width=110)
+    assert "RECONNECTING" in ANSI.sub("", down[0]) and down[0].startswith("\x1b[31m")
+    assert "2 outages" in ANSI.sub("", down[-2])                        # 1 done + 1 ongoing
+    assert down[-2].startswith("\x1b[33m")                               # outages -> yellow bar
+    err = render(snap(), Extras({}, errors=2), width=110)
+    assert err[-2].startswith("\x1b[31m") and "2 errors" in ANSI.sub("", err[-2])
+    dead = render(snap(writer={"written": {}, "queued": 9, "quarantined": 0, "alive": False}),
+                  Extras({}), width=110)
+    assert any("WRITER DEAD" in ANSI.sub("", line) for line in dead)
+    assert dead[-2].startswith("\x1b[31m")
+
+
+def test_narrow_and_short_terminals_are_cut_not_wrapped():
+    many = [CoinSnapshot(f"C{i}", None, 0, 0, None) for i in range(50)]
+    lines = plain(render(snap(coins=many), Extras({}), width=50, height=20, color=False))
+    assert all(len(line) <= 50 for line in lines)
+    assert len(lines) <= 20
+    assert any("more coins" in line for line in lines)
+
+
+def test_events_box_and_frame_before_first_bbo():
+    s = snap(coins=[CoinSnapshot("BTC", None, 0, 0, None)], started_ms=None, run_id=None)
+    events = (("11:02:17", logging.WARNING, "websocket dropped"),)
+    lines = plain(render(s, Extras({}, events=events), width=110, color=False))
+    assert any("11:02:17 WARNI websocket dropped" in line for line in lines)
+    assert "run -" in lines[0]
+
+
+def test_event_buffer_skips_staleness_but_counts_errors():
+    buf = EventBuffer(maxlen=2)
+    log = logging.getLogger("research.test.events")
+    log.addHandler(buf)
+    log.propagate = False
+    try:
+        log.warning("stale: no bbo message for X in 400 s")
+        log.error("db write failed")
+        log.warning("a")
+        log.warning("b")
+        log.info("ignored")
+    finally:
+        log.removeHandler(buf)
+        log.propagate = True
+    assert [m for _, _, m in buf.events] == ["a", "b"]
+    assert buf.errors == 1
+
+
+class Keys:
+    def __init__(self, *keys):
+        self.keys = list(keys)
+
+    def __call__(self):
+        return self.keys.pop(0) if self.keys else None
+
+
+def _reset(out):
+    out.truncate(0)
+    out.seek(0)
+
+
+def test_driver_draws_mutes_console_toggles_and_restores():
+    out = io.StringIO()
+    console = logging.StreamHandler(io.StringIO())
+    console.setLevel(logging.INFO)
+    keys = Keys()
+    dash = TerminalDashboard(console, stream=out, key_source=keys, size=lambda: (110, 40))
+    dash.tick(snap())
+    assert "\x1b[?1049h" in out.getvalue() and "RUNNING" in out.getvalue()
+    assert console.level > logging.CRITICAL                       # console muted while shown
+
+    logging.getLogger("research.test").warning("websocket dropped")
+    _reset(out)
+    dash.tick(snap())
+    assert "websocket dropped" in out.getvalue()
+
+    keys.keys.append("d")                                        # hide: nothing drawn afterwards
+    _reset(out)
+    dash.tick(snap())
+    assert "\x1b[?1049l" in out.getvalue() and console.level == logging.INFO
+    _reset(out)
+    dash.tick(snap())
+    assert out.getvalue() == ""
+
+    keys.keys.append("D")                                        # show again
+    dash.tick(snap())
+    assert "RUNNING" in out.getvalue()
+    dash.close()
+    dash.close()                                                 # idempotent
+    assert console.level == logging.INFO
+    assert out.getvalue().endswith("\x1b[?25h\x1b[?1049l")
+    assert not any(isinstance(h, EventBuffer) for h in logging.getLogger().handlers)
+    _reset(out)
+    dash.tick(snap())                                            # ticks after close draw nothing
+    assert out.getvalue() == ""
+
+
+def test_driver_hidden_from_start_draws_nothing_and_survives_broken_stream():
+    class Broken(io.StringIO):
+        def write(self, _):
+            raise OSError("console gone")
+
+    hidden = TerminalDashboard(None, stream=io.StringIO(), key_source=Keys(), visible=False)
+    hidden.tick(snap())
+    assert hidden._stream.getvalue() == ""
+    hidden.close()
+    broken = TerminalDashboard(None, stream=Broken(), key_source=Keys(), size=lambda: (80, 30))
+    broken.tick(snap())                                          # write fails silently
+    broken.close()
+
+
+def test_driver_bbo_rate_from_consecutive_snapshots(monkeypatch):
+    import research.marketdata.dashboard as d
+    dash = TerminalDashboard(None, stream=io.StringIO(), key_source=Keys(), visible=False)
+    clock = iter([0.0, 2.0])
+    monkeypatch.setattr(d.time, "monotonic", lambda: next(clock))
+    assert dash._rates(snap()) == {}
+    later = snap(coins=[CoinSnapshot("BTC", None, 5_020, 0, None)])
+    assert dash._rates(later)["BTC"] == 10.0
+
+
+def test_ascii_fallback_when_the_terminal_encoding_lacks_the_glyphs():
+    from research.marketdata.dashboard import ASCII_GLYPHS, UNICODE_GLYPHS, glyphs_for
+
+    class Cp1252(io.StringIO):
+        encoding = "cp1252"
+
+    class Utf8(io.StringIO):
+        encoding = "utf-8"
+
+    assert glyphs_for(Cp1252()) is ASCII_GLYPHS
+    assert glyphs_for(Utf8()) is UNICODE_GLYPHS
+    lines = render(snap(), Extras({}), width=110, glyphs=ASCII_GLYPHS)
+    "\n".join(lines).encode("cp1252")                          # every character is encodable
+    out = Cp1252()
+    dash = TerminalDashboard(None, stream=out, key_source=Keys(), size=lambda: (110, 40))
+    dash.tick(snap())
+    assert "hl collector | run 12 | RUNNING" in ANSI.sub("", out.getvalue())

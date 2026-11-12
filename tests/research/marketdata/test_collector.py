@@ -915,3 +915,45 @@ def test_too_many_subscriptions_rejected_before_anything_starts():
                             tracker=FakeTracker(), writer=FakeWriter())
     MarketDataCollector(coins, ["trades"], FakeSession, object(), duration_s=1,
                         tracker=FakeTracker(), writer=FakeWriter())          # 1 per coin: fine
+
+
+class RecordingUi:
+    def __init__(self, fail=False):
+        self.snaps, self.fail = [], fail
+
+    def tick(self, snap):
+        self.snaps.append(snap)
+        if self.fail:
+            raise RuntimeError("ui bug")
+
+
+def test_snapshot_counts_per_coin_outages_and_connection_state():
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(bbo_msg("BTC", 1_100), 1_110),
+        lambda ws: ws.message(bbo_msg("BTC", 1_200, bid="100.5"), 1_210),
+        lambda ws: ws.message(trade_msg("ETH", 1_250, tid=3), 1_260),
+        lambda ws: ws.disconnect(),                       # last packet 1_260
+        lambda ws: ws.connect(3_260),                     # 2.0 s outage
+    ]
+    collector, *_ = make_collector(script, coins=("BTC", "ETH"), raise_after=KeyboardInterrupt())
+    collector.run()
+    snap = collector.snapshot()
+    assert snap.run_id == 7 and snap.coins_requested == ["BTC", "ETH"]
+    by = {c.coin: c for c in snap.coins}
+    assert (by["BTC"].bbo_count, by["BTC"].trade_count) == (2, 0)
+    assert (by["ETH"].bbo_count, by["ETH"].trade_count) == (0, 1)
+    assert by["BTC"].bbo is None          # latest bbo is per connection; cleared at the reconnect
+    assert (snap.outages, snap.outage_ms) == (1, 2_000)
+    assert snap.reconnects == 0           # FakeWs reports 0; the real client counts
+
+
+def test_ui_ticks_while_running_and_a_failing_ui_never_stops_collection(caplog):
+    ui = RecordingUi(fail=True)
+    collector, tracker, *_ = make_collector([lambda ws: ws.connect(1_000)], ui=ui, ui_interval_s=0.01,
+                                            duration_s=0.2)
+    with caplog.at_level(logging.ERROR):
+        collector.run()
+    assert len(ui.snaps) >= 3
+    assert tracker.named("end_run")[0][3] == "shutdown"
+    assert len([r for r in caplog.records if "dashboard" in r.getMessage()]) == 1   # logged once

@@ -13,6 +13,8 @@ status. Every websocket callback (``_on_connect`` / ``_on_subscribed`` /
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import logging
 import threading
 import time
@@ -52,6 +54,35 @@ _PendingClose = tuple[int, DisconnectInfo, int, int, int]
 def _epoch_ms() -> int:
     return time.time_ns() // 1_000_000
 
+
+
+@dataclass(frozen=True)
+class CoinSnapshot:
+    coin: str
+    bbo: BboRecord | None        # latest BBO on the current connection (None until one arrives)
+    bbo_count: int               # bbo rows submitted this run (incl. l2Book starting rows)
+    trade_count: int             # trade records submitted this run (incl. replayed duplicates)
+    last_msg_ms: int | None      # latest receipt on any channel (subscribe time until the first)
+
+
+@dataclass(frozen=True)
+class CollectorSnapshot:
+    """Cheap, lock-free view of a running collector for a live display (values may be a tick stale)."""
+    run_id: int | None
+    now_ms: int
+    started_ms: int | None
+    duration_s: float
+    channels: list[str]
+    coins_requested: list[str]
+    connected: bool
+    connected_since_ms: int | None
+    down_since_ms: int | None    # set while disconnected after a drop
+    reconnects: int
+    outages: int                 # completed disconnect -> reconnect gaps
+    outage_ms: int               # their total length
+    writer: dict[str, Any]
+    dropped_unattributed: int
+    coins: list[CoinSnapshot]
 
 RUN_NOTES_MAX = 256  # length of runs.notes
 # Hyperliquid's documented per-IP websocket subscription limit. Subscriptions over it would be
@@ -122,6 +153,8 @@ class MarketDataCollector:
         spill_path: Any = None,
         db_retry_wait: Callable[[float], Any] | None = None,
         notes_prefix: str = "",
+        ui: Any = None,
+        ui_interval_s: float = 1.0,
     ) -> None:
         unknown = [c for c in channels if c not in DATA_CHANNELS]
         if unknown:
@@ -155,6 +188,16 @@ class MarketDataCollector:
         )
         self._asset_sync = asset_sync
         self._notes_prefix = notes_prefix
+        self._ui = ui                      # optional live display: ui.tick(CollectorSnapshot)
+        self._ui_interval_s = ui_interval_s
+        self._ui_failed = False
+        self._coin_bbo: dict[str, int] = {}
+        self._coin_trades: dict[str, int] = {}
+        self._started_ms: int | None = None
+        self._connected_since_ms: int | None = None
+        self._down_since_ms: int | None = None
+        self._outages = 0
+        self._outage_ms = 0
         self._stale_warn_ms = stale_warn_s * 1000
         self._status_every_s = status_every_s
         self._clock_ms = clock_ms
@@ -197,6 +240,7 @@ class MarketDataCollector:
         self._started = True
 
         now = self._clock_ms()
+        self._started_ms = now
         # Fails (naming the coin) before any run row or websocket exists.
         with self._session_factory() as session:
             self._coin_ids = self._asset_sync(session, self._market_client, self._coins, now)
@@ -270,11 +314,40 @@ class MarketDataCollector:
         finally:
             self._stop.set()
 
+    def snapshot(self) -> CollectorSnapshot:
+        """A display snapshot; reads plain counters without locks (any thread, any time)."""
+        latest = dict(self._latest_bbo)
+        last = dict(self._last_msg_ms)
+        coins = []
+        for coin in self._coins:
+            times = [t for (_ch, c), t in last.items() if c == coin]
+            coins.append(CoinSnapshot(coin, latest.get(coin), self._coin_bbo.get(coin, 0),
+                                      self._coin_trades.get(coin, 0), max(times) if times else None))
+        ws = self._ws
+        return CollectorSnapshot(
+            run_id=self._run_id, now_ms=self._clock_ms(), started_ms=self._started_ms,
+            duration_s=self._duration_s, channels=list(self._channels),
+            coins_requested=list(self._coins), connected=self._connection_id is not None,
+            connected_since_ms=self._connected_since_ms, down_since_ms=self._down_since_ms,
+            reconnects=ws.reconnect_count if ws is not None else 0, outages=self._outages,
+            outage_ms=self._outage_ms, writer=self._writer.stats(),
+            dropped_unattributed=self._dropped_unattributed, coins=coins,
+        )
+
+    def _tick_ui(self) -> None:
+        try:
+            self._ui.tick(self.snapshot())
+        except Exception:  # noqa: BLE001 - a display bug must never stop collection
+            if not self._ui_failed:
+                self._ui_failed = True
+                logger.exception("dashboard update failed; collection continues")
+
     def _wait(self) -> None:
         """Block until stop or the duration elapses, logging status periodically."""
         start = time.monotonic()
         deadline = start + self._duration_s
         next_status = start + self._status_every_s
+        next_ui = start if self._ui is not None else float("inf")
         last_tick = (start, dict(self._writer.stats()["written"]))
         try:
             while not self._stop.is_set():
@@ -282,8 +355,11 @@ class MarketDataCollector:
                 if now >= deadline:
                     logger.info("duration of %g s elapsed; shutting down", self._duration_s)
                     break
-                wake = min(deadline, next_status, now + WRITER_CHECK_INTERVAL_S)
-                if self._stop.wait(wake - now):
+                if now >= next_ui:
+                    self._tick_ui()
+                    next_ui = now + self._ui_interval_s
+                wake = min(deadline, next_status, next_ui, now + WRITER_CHECK_INTERVAL_S)
+                if self._stop.wait(max(0.0, wake - now)):
                     break
                 if time.monotonic() >= next_status:
                     last_tick = self._log_status(last_tick)
@@ -294,6 +370,16 @@ class MarketDataCollector:
             logger.info("interrupted; shutting down")
         finally:
             self._stop.set()
+            self._close_ui()  # restore the terminal so the shutdown log is visible
+
+    def _close_ui(self) -> None:
+        close = getattr(self._ui, "close", None)
+        if close is None:
+            return
+        try:
+            close()
+        except Exception:  # noqa: BLE001
+            logger.exception("dashboard close failed")
 
     def _check_writer(self, stats: dict[str, Any]) -> bool:
         """False (after logging ERROR and setting stop) if the writer thread died."""
@@ -432,6 +518,11 @@ class MarketDataCollector:
                 return None
 
     def _on_connect(self, ms: int) -> None:
+        if self._down_since_ms is not None:
+            self._outages += 1
+            self._outage_ms += max(0, ms - self._down_since_ms)
+            self._down_since_ms = None
+        self._connected_since_ms = ms
         # Reset per-connection state whether or not the open below succeeds.
         with self._conn_lock:
             self._connection_id = None
@@ -493,12 +584,14 @@ class MarketDataCollector:
                 continue
             if isinstance(record, BboRecord):
                 self._last_msg_ms[("bbo", record.coin)] = recv_ms
+                self._coin_bbo[record.coin] = self._coin_bbo.get(record.coin, 0) + 1
                 self._latest_bbo[record.coin] = record
                 self._writer.submit(
                     _BBO_TABLE, self._bbo_row(record, coin_id, connection_id, recv_ms)
                 )
             elif isinstance(record, TradeRecord):
                 self._last_msg_ms[("trades", record.coin)] = recv_ms
+                self._coin_trades[record.coin] = self._coin_trades.get(record.coin, 0) + 1
                 self._num_trades += 1
                 # The first trades message per (connection, coin) is the subscribe snapshot.
                 if record.coin not in self._trades_seen:
@@ -535,6 +628,7 @@ class MarketDataCollector:
         latest = self._latest_bbo.get(record.coin)
         if latest is None or record.server_time >= latest.server_time:
             self._latest_bbo[record.coin] = record   # never replace a newer bbo with an older seed
+        self._coin_bbo[record.coin] = self._coin_bbo.get(record.coin, 0) + 1
         self._writer.submit(_BBO_TABLE, self._bbo_row(record, coin_id, connection_id, recv_ms))
 
     def _drop_unattributed(self) -> None:
@@ -548,6 +642,9 @@ class MarketDataCollector:
             )
 
     def _on_disconnect(self, info: DisconnectInfo) -> None:
+        self._connected_since_ms = None
+        if info.reason != "shutdown":
+            self._down_since_ms = info.last_packet_ms or self._clock_ms()
         self._close_connection(info)
 
     def _close_connection(self, info: DisconnectInfo) -> None:

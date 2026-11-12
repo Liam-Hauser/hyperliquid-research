@@ -235,3 +235,33 @@ def test_by_volume_warns_about_exclude_names_that_match_nothing(monkeypatch, cap
         _run_by_volume(monkeypatch, ["--by-volume", "2", "--exclude", "btc,MID"])
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any("btc" in w and "MID" not in w for w in warnings)
+
+
+def _run_with_dashboard(monkeypatch, argv, supported):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"), \
+            patch("research.marketdata.collect_cli.dashboard_supported", return_value=supported), \
+            patch("research.marketdata.collect_cli.TerminalDashboard") as dash_cls:
+        collector_cls.return_value.run.return_value = 1
+        main(["collect", "--coins", "BTC", "--hours", "1", *argv])
+    return collector_cls, dash_cls
+
+
+def test_dashboard_on_by_default_in_a_terminal_and_closed_at_the_end(monkeypatch):
+    collector_cls, dash_cls = _run_with_dashboard(monkeypatch, [], supported=True)
+    assert collector_cls.call_args[1]["ui"] is dash_cls.return_value
+    assert dash_cls.call_args[1]["visible"] is True
+    assert isinstance(dash_cls.call_args[0][0], logging.StreamHandler)     # the console handler
+    dash_cls.return_value.close.assert_called_once_with()
+
+
+def test_no_dashboard_starts_hidden(monkeypatch):
+    _, dash_cls = _run_with_dashboard(monkeypatch, ["--no-dashboard"], supported=True)
+    assert dash_cls.call_args[1]["visible"] is False
+
+
+def test_no_dashboard_when_output_is_not_a_terminal(monkeypatch):
+    collector_cls, dash_cls = _run_with_dashboard(monkeypatch, [], supported=False)
+    dash_cls.assert_not_called()
+    assert collector_cls.call_args[1]["ui"] is None

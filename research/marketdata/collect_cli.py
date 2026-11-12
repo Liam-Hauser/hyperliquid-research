@@ -23,6 +23,7 @@ from sqlalchemy.orm import sessionmaker
 
 from research.data.hl_market_client import HyperliquidMarketClient
 from research.marketdata.collector import MarketDataCollector
+from research.marketdata.dashboard import TerminalDashboard, dashboard_supported
 from research.marketdata.parsers import DATA_CHANNELS
 from research.marketdata.universe import UNIVERSES, list_perp_volumes, select_volume_ladder
 
@@ -121,6 +122,9 @@ def add_collect_parser(subparsers) -> None:
     p.add_argument("--max-volume", type=_usd, default=None, metavar="USD",
                    help="with --by-volume: ignore perps with more 24 h notional volume than this "
                         "(use it to target small coins)")
+    p.add_argument("--no-dashboard", action="store_true",
+                   help="start with the live terminal dashboard hidden (press d to show it); "
+                        "it is never drawn when output is not an interactive terminal")
     p.add_argument("--exclude", type=_coin_list, default=None,
                    help="with --by-volume: comma-separated perp names never to pick")
     p.add_argument("--hours", required=True, type=_hours,
@@ -201,24 +205,30 @@ def run_collect(args, log_dir: str | Path = "logs") -> int:
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
     handlers = _setup_logging(log_dir / f"collect_{stamp}.log")
+    ui = None
     try:
         client = HyperliquidMarketClient(max_retries=5, min_interval_s=0.2)
         coins, notes_prefix = args.coins, ""
         if args.by_volume is not None:
             coins, notes_prefix = _select_by_volume(args, client)
         session_factory = sessionmaker(bind=create_engine(url, pool_pre_ping=True), expire_on_commit=False)
+        if dashboard_supported(sys.stdout):
+            ui = TerminalDashboard(handlers[0], visible=not args.no_dashboard)
         collector = MarketDataCollector(
             coins, args.channels, session_factory, client,
             duration_s=args.hours * 3600,
             notes_prefix=notes_prefix,
             quarantine_path=log_dir / f"quarantine_{stamp}.jsonl",
             spill_path=log_dir / f"unwritten_{stamp}.jsonl",
+            ui=ui,
         )
         run_id = collector.run()
     except BaseException:
         logger.exception("collect failed")  # startup or top-level crash lands in the log file too
         raise
     finally:
+        if ui is not None:
+            ui.close()   # restore the terminal before anything else is printed
         root = logging.getLogger()
         for handler in handlers:
             root.removeHandler(handler)

@@ -130,6 +130,14 @@ python -m research.cli collect --by-volume 6 --max-volume 1e6 --hours 24
 
 `research.marketdata.universe` (`list_perp_volumes`, `select_volume_ladder`) does the same from Python.
 
+**Live dashboard.** In an interactive terminal `collect` shows a live dashboard (redrawn once a second):
+run state, elapsed time and progress, websocket connection and outages, rows written and the writer queue,
+the collector's CPU and memory, a row per coin (bid, ask, spread, mid, BBO updates/s, totals, time since
+the last message) and the latest warnings/errors. Green means healthy, yellow quiet or degraded (a coin
+silent for 5+ minutes, past outages), red broken (disconnected, writer errors). Press `d` to hide it or show
+it again; `--no-dashboard` starts it hidden. While hidden, nothing is drawn and the normal console log
+returns; the full log always goes to `logs/collect_<time>.log`. A redraw costs about 1 ms of CPU.
+
 **Resource use** (measured 2026-11-12, 8 most liquid perps, ~40-70 messages/s): the collector uses about
 3% of one CPU core (about 0.2% of a 12-thread laptop) and ~70-100 MB of RAM, flat over time; Postgres adds
 about 2-3% of one core. Rows are committed in batches every 2 s, so a hard kill (power loss, `taskkill /f`)

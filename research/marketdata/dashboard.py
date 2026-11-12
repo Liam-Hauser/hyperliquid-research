@@ -1,0 +1,428 @@
+"""Live terminal dashboard for a running collector: plain ANSI, no extra dependencies.
+
+``render`` is a pure function from a ``CollectorSnapshot`` to screen lines (tested without a
+terminal). ``TerminalDashboard`` draws it on the terminal's alternate screen about once a second
+from the collector's main loop: it only reads counters the collector already keeps in memory
+(no database queries). Press ``d`` (Windows console) to hide or show it; while hidden nothing is
+drawn and the normal console log comes back. While shown, console log lines are muted (the log
+file keeps everything) and the latest warnings/errors appear in the events box instead.
+"""
+
+from __future__ import annotations
+
+import collections
+import logging
+import os
+import shutil
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Callable, Iterable, TextIO
+
+from research.marketdata.collector import CollectorSnapshot
+from research.marketdata.units import PX_SCALE, from_fixed
+
+GREEN, YELLOW, RED, CYAN, BOLD, DIM, RESET = "32", "33", "31", "36", "1", "2", "0"
+STALE_S = 300           # a coin with no message for this long is shown as quiet (yellow)
+EVENT_LINES = 5
+RATE_WINDOW_S = 10.0    # bbo/s is averaged over this window
+CPU_WINDOW_S = 5.0      # Windows' process clock ticks in 15.6 ms steps: average over seconds
+
+Segment = tuple[str, str]   # (text, ANSI style codes; "" = plain)
+
+# Box/status characters, with a plain-ASCII set for terminals whose encoding lacks them.
+UNICODE_GLYPHS = {"dot": "●", "full": "█", "empty": "░", "sep": "·", "more": "…"}
+ASCII_GLYPHS = {"dot": "*", "full": "#", "empty": "-", "sep": "|", "more": "..."}
+
+
+def glyphs_for(stream: TextIO) -> dict[str, str]:
+    """Unicode glyphs if the stream's encoding can write them, else ASCII."""
+    try:
+        "".join(UNICODE_GLYPHS.values()).encode(getattr(stream, "encoding", None) or "ascii")
+        return UNICODE_GLYPHS
+    except (UnicodeEncodeError, LookupError):
+        return ASCII_GLYPHS
+
+
+# -- formatting ---------------------------------------------------------------------------------
+
+def fmt_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h{m:02d}m"
+    if m:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
+
+
+def fmt_price(fixed: int | None) -> str:
+    return "-" if fixed is None else f"{from_fixed(fixed, PX_SCALE):.8g}"
+
+
+def _line(segments: Iterable[Segment], width: int, color: bool) -> str:
+    """Join segments, cut to ``width`` visible characters, style each segment if ``color``."""
+    out, left = [], width
+    for text, style in segments:
+        if left <= 0:
+            break
+        text = text[:left]
+        left -= len(text)
+        out.append(f"\x1b[{style}m{text}\x1b[0m" if color and style and text else text)
+    return "".join(out)
+
+
+def _rule(title: str, width: int, style: str) -> list[Segment]:
+    """pytest-style ``===== title =====`` bar."""
+    title = f" {title} "
+    side = max(0, width - len(title))
+    return [("=" * (side // 2), style), (title, f"{style};{BOLD}"), ("=" * (side - side // 2), style)]
+
+
+@dataclass(frozen=True)
+class Extras:
+    """Numbers the dashboard measures itself (not part of the collector snapshot)."""
+    bbo_rates: dict[str, float]
+    cpu_pct: float | None = None
+    rss_mb: float | None = None
+    events: tuple[tuple[str, int, str], ...] = ()   # (HH:MM:SS, levelno, message)
+    errors: int = 0
+
+
+def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height: int = 40,
+           color: bool = True, glyphs: dict[str, str] = UNICODE_GLYPHS) -> list[str]:
+    """Screen lines for one frame."""
+    dot, sep = glyphs["dot"], glyphs["sep"]
+    now_s = snap.now_ms / 1000
+    elapsed = (snap.now_ms - snap.started_ms) / 1000 if snap.started_ms else 0.0
+    if snap.connected:
+        state, state_style = "RUNNING", GREEN
+    elif snap.down_since_ms is not None:
+        state, state_style = "RECONNECTING", RED
+    else:
+        state, state_style = "STARTING", YELLOW
+    lines: list[list[Segment]] = []
+    run = f"run {snap.run_id}" if snap.run_id is not None else "run -"
+    lines.append(_rule(f"hl collector {sep} {run} {sep} {state}", width, state_style))
+
+    # progress
+    frac = min(1.0, elapsed / snap.duration_s) if snap.duration_s > 0 else 0.0
+    bar_w = 24
+    filled = int(round(frac * bar_w))
+    started = (datetime.fromtimestamp(snap.started_ms / 1000, timezone.utc).strftime("%H:%M UTC")
+               if snap.started_ms else "-")
+    lines.append([(f" started {started}   elapsed {fmt_duration(elapsed)} / "
+                   f"{fmt_duration(snap.duration_s)}  ", ""),
+                  (glyphs["full"] * filled, GREEN), (glyphs["empty"] * (bar_w - filled), DIM), (f" {frac * 100:3.0f}%", BOLD)])
+
+    # websocket
+    if snap.connected:
+        up = fmt_duration(now_s - snap.connected_since_ms / 1000) if snap.connected_since_ms else "-"
+        ws = [(" websocket  ", ""), (f"{dot} connected", GREEN), (f" {up}", "")]
+    elif snap.down_since_ms is not None:
+        ws = [(" websocket  ", ""), (f"{dot} DOWN", RED),
+              (f" for {fmt_duration(now_s - snap.down_since_ms / 1000)}", RED)]
+    else:
+        ws = [(" websocket  ", ""), (f"{dot} connecting", YELLOW)]
+    ws.append((f"   reconnects {snap.reconnects}   ", ""))
+    outage_style = YELLOW if snap.outages else ""
+    ws.append((f"outages {snap.outages} (total {fmt_duration(snap.outage_ms / 1000)})", outage_style))
+    lines.append(ws)
+
+    # database
+    w = snap.writer
+    written = w.get("written", {})
+    if not w.get("alive", True):
+        db = (f"{dot} WRITER DEAD", RED)
+    elif w.get("quarantined", 0):
+        db = (f"{dot} {w['quarantined']} rows quarantined", RED)
+    elif w.get("failed_attempts", 0):
+        db = (f"{dot} {w['failed_attempts']} failed writes (retried)", YELLOW)
+    else:
+        db = (f"{dot} ok", GREEN)
+    queued = w.get("queued", 0)
+    lines.append([(" database   ", ""), db,
+                  (f"   written {written.get('bbo', 0):,} bbo {sep} {written.get('trades', 0):,} trades"
+                   f"   queue ", ""), (f"{queued:,}", YELLOW if queued > 10_000 else "")])
+    proc = []
+    if extras.cpu_pct is not None:
+        proc.append(f"cpu {extras.cpu_pct:.1f}%")
+    if extras.rss_mb is not None:
+        proc.append(f"mem {extras.rss_mb:.0f} MB")
+    if snap.dropped_unattributed:
+        proc.append(f"dropped {snap.dropped_unattributed:,}")
+    if proc:
+        lines.append([(" " + "   ".join(proc), DIM)])
+    lines.append([])
+
+    # coin table
+    name_w = max([len(c.coin) for c in snap.coins] + [4])
+    head = (f"   {'coin':<{name_w}}  {'bid':>12} {'ask':>12} {'spread':>9} {'mid':>13}"
+            f" {'bbo/s':>7} {'bbo':>10} {'trades':>9} {'last':>6}")
+    lines.append([(head, BOLD)])
+    fixed = len(lines) + 1 + 2 + EVENT_LINES + 2      # rows after the table
+    room = max(1, height - fixed)
+    shown = snap.coins if len(snap.coins) <= room else snap.coins[: room - 1]
+    for c in shown:
+        age = None if c.last_msg_ms is None else (snap.now_ms - c.last_msg_ms) / 1000
+        if not snap.connected:
+            health = RED
+        elif age is None or age > STALE_S:
+            health = YELLOW
+        else:
+            health = GREEN
+        b = c.bbo
+        bid, ask = (b.bid_px, b.ask_px) if b else (None, None)
+        if bid is not None and ask is not None and bid + ask > 0:
+            mid_fixed = (bid + ask) // 2
+            spread = f"{(ask - bid) / ((bid + ask) / 2) * 1e4:.1f}bp"
+            mid = fmt_price(mid_fixed)
+        else:
+            spread, mid = "-", "-"
+        rate = extras.bbo_rates.get(c.coin, 0.0)
+        last = "-" if age is None else fmt_duration(age)
+        lines.append([(f" {dot} ", health), (f"{c.coin:<{name_w}}  ", ""),
+                      (f"{fmt_price(bid):>12} {fmt_price(ask):>12} {spread:>9} {mid:>13}", ""),
+                      (f" {rate:>7.1f} {c.bbo_count:>10,} {c.trade_count:>9,} ", ""),
+                      (f"{last:>6}", YELLOW if health == YELLOW else "")])
+    if len(shown) < len(snap.coins):
+        lines.append([(f"   {glyphs['more']} {len(snap.coins) - len(shown)} more coins (enlarge the window)", DIM)])
+    lines.append([])
+
+    # events
+    lines.append(_rule("recent warnings and errors", width, CYAN))
+    if extras.events:
+        for stamp, level, msg in extras.events[-EVENT_LINES:]:
+            style = RED if level >= logging.ERROR else YELLOW
+            lines.append([(f" {stamp} ", DIM), (logging.getLevelName(level)[:5].ljust(5), style),
+                          (f" {msg}", "")])
+    else:
+        lines.append([(" none", DIM)])
+
+    # summary bar, coloured like pytest's
+    if extras.errors or not w.get("alive", True) or w.get("quarantined", 0):
+        bar = RED
+    elif snap.outages or snap.down_since_ms is not None:
+        bar = YELLOW
+    else:
+        bar = GREEN
+    outages = snap.outages + (1 if snap.down_since_ms is not None else 0)
+    lines.append(_rule(f"{extras.errors} errors {sep} {outages} outages {sep} {fmt_duration(elapsed)}",
+                       width, bar))
+    lines.append([(" [d] hide dashboard   [Ctrl+C] stop", DIM)])
+    return [_line(segs, width, color) for segs in lines]
+
+
+# -- process stats (no psutil) ------------------------------------------------------------------
+
+_rss_reader: Callable[[], float | None] | None = None
+
+
+def _make_rss_reader() -> Callable[[], float | None]:
+    """Build the platform memory reader once (ctypes setup is too costly to repeat per redraw)."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+                (name, ctypes.c_size_t) for name in (
+                    "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                    "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage",
+                    "PagefileUsage", "PeakPagefileUsage")]
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi = ctypes.WinDLL("psapi")
+        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters),
+                                               wintypes.DWORD]
+        counters = Counters()
+        counters.cb = ctypes.sizeof(Counters)
+        handle = kernel32.GetCurrentProcess()
+        ref = ctypes.byref(counters)
+
+        def read() -> float | None:
+            return counters.WorkingSetSize / 2**20 if psapi.GetProcessMemoryInfo(handle, ref, counters.cb) else None
+        return read
+    import resource
+
+    def read_unix() -> float | None:
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024   # Linux reports KB (peak)
+    return read_unix
+
+
+def rss_mb() -> float | None:
+    """Resident memory of this process in MB, or None if it can't be read cheaply."""
+    global _rss_reader
+    try:
+        if _rss_reader is None:
+            _rss_reader = _make_rss_reader()
+        return _rss_reader()
+    except Exception:  # noqa: BLE001 - a missing number is fine
+        return None
+
+
+def enable_ansi(stream: TextIO) -> bool:
+    """Turn on ANSI escape handling for a Windows console (no-op elsewhere); False if impossible."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32")
+        handle = kernel32.GetStdHandle(-11 if stream is sys.stdout else -12)
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def windows_key() -> str | None:
+    """A pending key press from the Windows console, if any (never blocks)."""
+    try:
+        import msvcrt
+    except ImportError:
+        return None
+    if msvcrt.kbhit():
+        return msvcrt.getwch()
+    return None
+
+
+# -- events from the log ------------------------------------------------------------------------
+
+class EventBuffer(logging.Handler):
+    """Keeps the last few WARNING+ records for the events box and counts ERROR+ records.
+    Routine repeats (per-tick staleness warnings) are left out: the coin table shows those."""
+
+    SKIP_PREFIXES = ("stale:",)
+
+    def __init__(self, maxlen: int = EVENT_LINES) -> None:
+        super().__init__(level=logging.WARNING)
+        self.events: collections.deque[tuple[str, int, str]] = collections.deque(maxlen=maxlen)
+        self.errors = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = record.getMessage()
+        except Exception:  # noqa: BLE001
+            msg = str(record.msg)
+        if record.levelno >= logging.ERROR:
+            self.errors += 1
+        if msg.startswith(self.SKIP_PREFIXES):
+            return
+        stamp = time.strftime("%H:%M:%S", time.gmtime(record.created))
+        self.events.append((stamp, record.levelno, msg.splitlines()[0] if msg else ""))
+
+
+# -- the terminal driver ------------------------------------------------------------------------
+
+class TerminalDashboard:
+    """``ui`` for MarketDataCollector: ``tick(snapshot)`` once a second, ``close()`` at the end.
+
+    ``console`` is the console log handler; it is muted while the dashboard is shown and
+    restored when hidden or closed. ``key_source`` returns a pending key or None."""
+
+    def __init__(self, console: logging.Handler | None = None, *, stream: TextIO | None = None,
+                 key_source: Callable[[], str | None] = windows_key, color: bool = True,
+                 visible: bool = True, size: Callable[[], tuple[int, int]] | None = None) -> None:
+        self._console = console
+        self._console_level = console.level if console is not None else logging.NOTSET
+        self._stream = stream or sys.stdout
+        self._keys = key_source
+        self._color = color
+        self._want_visible = visible
+        self._shown = False
+        self._started = False
+        self._closed = False
+        self._glyphs = glyphs_for(self._stream)
+        self._size = size or (lambda: tuple(shutil.get_terminal_size((110, 40))))
+        self._events = EventBuffer()
+        self._history: collections.deque[tuple[float, dict[str, int]]] = collections.deque()
+        self._cpu_last = (time.monotonic(), time.process_time())
+        self._cpu_pct: float | None = None
+
+    # ui protocol
+    def tick(self, snap: CollectorSnapshot) -> None:
+        if self._closed:
+            return
+        if not self._started:
+            self._started = True
+            logging.getLogger().addHandler(self._events)
+            if self._want_visible:
+                self._show()
+        while (key := self._keys()) is not None:
+            if key.lower() == "d":
+                self._hide() if self._shown else self._show()
+        rates = self._rates(snap)
+        if not self._shown:
+            return
+        width, height = self._size()
+        extras = Extras(rates, self._cpu(), rss_mb(), tuple(self._events.events), self._events.errors)
+        lines = render(snap, extras, width=max(40, width - 1), height=height, color=self._color,
+                       glyphs=self._glyphs)
+        self._write("\x1b[H" + "\x1b[K\n".join(lines) + "\x1b[K\x1b[J")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._shown:
+            self._hide(announce=False)
+        logging.getLogger().removeHandler(self._events)
+
+    # internals
+    def _show(self) -> None:
+        self._shown = True
+        if self._console is not None:
+            self._console.setLevel(logging.CRITICAL + 1)
+        self._write("\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J")      # alternate screen, hide cursor
+
+    def _hide(self, announce: bool = True) -> None:
+        self._shown = False
+        self._write("\x1b[?25h\x1b[?1049l")                     # restore screen and cursor
+        if self._console is not None:
+            self._console.setLevel(self._console_level)
+        if announce:
+            self._write("dashboard hidden -- press d to show it again\n")
+
+    def _write(self, text: str) -> None:
+        try:
+            self._stream.write(text)
+            self._stream.flush()
+        except Exception:  # noqa: BLE001 - a broken terminal must not stop collection
+            pass
+
+    def _rates(self, snap: CollectorSnapshot) -> dict[str, float]:
+        now = time.monotonic()
+        counts = {c.coin: c.bbo_count for c in snap.coins}
+        self._history.append((now, counts))
+        while len(self._history) > 1 and now - self._history[0][0] > RATE_WINDOW_S:
+            self._history.popleft()
+        then, old = self._history[0]
+        span = now - then
+        if span <= 0:
+            return {}
+        return {coin: (n - old.get(coin, 0)) / span for coin, n in counts.items()}
+
+    def _cpu(self) -> float | None:
+        wall, cpu = time.monotonic(), time.process_time()
+        last_wall, last_cpu = self._cpu_last
+        if wall - last_wall >= CPU_WINDOW_S:
+            self._cpu_pct = 100 * (cpu - last_cpu) / (wall - last_wall)
+            self._cpu_last = (wall, cpu)
+        return self._cpu_pct
+
+
+def dashboard_supported(stream: TextIO) -> bool:
+    """Only draw on an interactive terminal that understands ANSI codes."""
+    try:
+        return stream.isatty() and enable_ansi(stream)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+__all__ = ["Extras", "TerminalDashboard", "dashboard_supported", "render", "fmt_duration",
+           "fmt_price", "rss_mb"]
