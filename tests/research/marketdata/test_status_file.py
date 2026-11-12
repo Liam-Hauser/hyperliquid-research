@@ -217,14 +217,28 @@ def test_replace_retries_when_a_reader_holds_the_file_then_gives_up(tmp_path, ca
     w.close()
 
 
+def real_collector(n):
+    """A real MarketDataCollector (no network) with n coins and realistic per-coin state."""
+    coins = [f"COIN{i}" for i in range(n)]
+    collector, *_ = make_collector([], coins=("BTC",), raise_after=KeyboardInterrupt())
+    collector._coins = coins
+    collector._latest_bbo = {c: BboRecord(c, 1_700_000_000_000 + i, (100 + i) * PX, PX, 3, (101 + i) * PX, PX, 2)
+                             for i, c in enumerate(coins)}
+    collector._coin_bbo = {c: 10_000 + i for i, c in enumerate(coins)}
+    collector._coin_trades = {c: 500 + i for i, c in enumerate(coins)}
+    collector._last_msg_ms = {(ch, c): 4_599_000 for c in coins for ch in ("bbo", "trades")}
+    return collector
+
+
 def test_writing_300_coins_costs_the_collector_loop_under_2_ms_median(tmp_path):
-    """What the collector's loop pays per due write (document built; the disk work is off-thread)."""
+    """What the collector's loop pays per due write with the REAL collector.snapshot() (building the
+    snapshot included); serialising and the disk work happen on the writer thread."""
+    collector = real_collector(300)
     w = StatusFileWriter(tmp_path / "status.json", every_s=0.0)
-    snap = big_snap(300)
     times, end_to_end = [], []
     for i in range(60):
         t0 = time.perf_counter()
-        assert w.maybe_write(lambda: snap, QUOTES, float(i))
+        assert w.maybe_write(collector.snapshot, QUOTES, float(i))
         times.append((time.perf_counter() - t0) * 1000)
         w.flush()
         end_to_end.append((time.perf_counter() - t0) * 1000)
@@ -234,7 +248,33 @@ def test_writing_300_coins_costs_the_collector_loop_under_2_ms_median(tmp_path):
           f"{(tmp_path / 'status.json').stat().st_size} bytes")
     w.close()
     assert median < 2.0
-    assert snapshot_from_json(read_status_file(tmp_path / "status.json"))[0] == snap
+    assert snapshot_from_json(read_status_file(tmp_path / "status.json"))[0].coins == collector.snapshot().coins
+
+
+def test_the_write_period_stretches_so_a_costly_write_stays_within_the_cpu_budget(tmp_path):
+    w = StatusFileWriter(tmp_path / "s.json", every_s=2.0)
+    assert w.maybe_write(make_snap, None, 0.0)
+    w.flush()
+    w._cost_s = 0.004                       # a 300-coin write on a slow disk: 4 ms = 0.2 % of 2 s
+    assert w.maybe_write(make_snap, None, 2.0)       # period was set from the cost at the last write
+    assert [w.maybe_write(make_snap, None, t) for t in (3.9, 5.9)] == [False, False]
+    assert w.maybe_write(make_snap, None, 6.0)       # 2.0 + 4 ms / 0.1 % = 4 s later
+    w._cost_s = 10.0                        # absurd: capped so `watch` does not call the file stale
+    w.maybe_write(make_snap, None, 100.0)
+    assert not w.maybe_write(make_snap, None, 104.9) and w.maybe_write(make_snap, None, 105.0)
+    w.close()
+    plain_writer = StatusFileWriter(tmp_path / "t.json", every_s=0.0)   # every_s=0: no budget logic
+    plain_writer._cost_s = 10.0
+    assert plain_writer.maybe_write(make_snap, None, 0.0) and plain_writer.maybe_write(make_snap, None, 0.0)
+    plain_writer.close()
+
+
+def test_compact_encoding_round_trips_odd_cases():
+    odd = make_snap(2, coins_requested=["xyz:NVDA", "BTC", "EXTRA"])          # order/members differ
+    coins = [CoinSnapshot("BTC", BboRecord("OTHER", 1, PX, PX, 1, PX, PX, 1), 1, 1, 1)]
+    other = make_snap(1, coins=coins, coins_requested=["BTC"])
+    for snap in (odd, other):
+        assert snapshot_from_json(json.loads(json.dumps(snapshot_to_json(snap, None))))[0] == snap
 
 
 def test_close_writes_the_pending_document_and_stops_the_thread(tmp_path):
@@ -594,3 +634,28 @@ def test_dashboard_draws_a_message_source():
     dash.tick(lambda: "no status file yet (logs/status.json)")
     dash.close()
     assert "no status file yet" in plain(out.getvalue())
+
+
+def test_a_stale_file_does_not_grow_the_rate_history_and_rates_recover():
+    out = Tty()
+    dash = TerminalDashboard(None, stream=out, key_source=lambda: None, size=lambda: (120, 40),
+                             quick_edit_guard=False, redraw_interval_s=0)
+    from research.marketdata.status_file import RemoteExtras
+    extras = RemoteExtras()
+    first = make_snap(1)
+    for _ in range(1500):                                     # the collector died: now_ms never advances
+        dash.tick(RemoteFrame(first, None, extras))
+    assert len(dash._history) <= 2
+    later = make_snap(1, now_ms=first.now_ms + 60_000,
+                      coins=[CoinSnapshot("BTC", first.coins[0].bbo, 5_000 + 600, 400, 4_599_500)])
+    dash.tick(RemoteFrame(later, None, extras))               # it comes back
+    even_later = make_snap(1, now_ms=first.now_ms + 62_000,
+                           coins=[CoinSnapshot("BTC", first.coins[0].bbo, 5_000 + 640, 400, 4_599_500)])
+    dash.tick(RemoteFrame(even_later, None, extras))
+    assert len(dash._history) <= 3
+    btc = next(line for line in plain(out.getvalue()).split("hl collector")[-1].splitlines() if " BTC " in line)
+    assert " 20.0 " in btc                                    # 40 bbo in 2 s, not skewed by the stale spell
+    restarted = make_snap(1, now_ms=first.now_ms - 5_000)     # clock went back (collector restarted)
+    dash.tick(RemoteFrame(restarted, None, extras))
+    assert len(dash._history) == 1
+    dash.close()

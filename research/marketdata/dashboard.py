@@ -586,7 +586,12 @@ class TerminalDashboard:
     def _rates(self, snap: CollectorSnapshot, now: float | None = None) -> dict[str, float]:
         now = time.monotonic() if now is None else now
         counts = {c.coin: c.bbo_count for c in snap.coins}
-        self._history.append((now, counts))
+        if self._history and now < self._history[-1][0]:
+            self._history.clear()                                # clock went back (collector restarted)
+        if self._history and now <= self._history[-1][0]:
+            self._history[-1] = (self._history[-1][0], counts)   # clock not advancing (a stale status
+        else:                                                    # file): replace, never grow unbounded
+            self._history.append((now, counts))
         while len(self._history) > 1 and now - self._history[0][0] > RATE_WINDOW_S:
             self._history.popleft()
         then, old = self._history[0]
