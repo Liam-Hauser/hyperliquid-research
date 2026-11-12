@@ -17,8 +17,8 @@ from research.engine.simulation import SimulationEngine
 from research.ideas.base import Idea
 from research.ideas.simple_quoter import SimpleQuoterIdea
 from research.marketdata.collect_cli import (
-    add_collect_parser, add_export_parser, add_inventory_parser, add_watch_parser, run_collect, run_export,
-    run_inventory, run_watch,
+    add_collect_parser, add_export_parser, add_inventory_parser, add_status_page_parser, add_watch_parser, run_collect,
+    run_export, run_inventory, run_status_page, run_watch,
 )
 from research.reporting.report import write_report
 from research.timeutil import parse_date_ms as _parse_date_ms
@@ -78,6 +78,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     add_inventory_parser(subparsers)
     add_export_parser(subparsers)
     add_watch_parser(subparsers)
+    add_status_page_parser(subparsers)
 
     return parser
 
@@ -135,8 +136,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "export":
         run_export(args)
         return
-    if args.command == "watch":
-        code = run_watch(args)
+    if args.command in ("watch", "status-page"):   # file readers: no database, no session factory
+        code = run_watch(args) if args.command == "watch" else run_status_page(args)
         if code:
             raise SystemExit(code)
         return

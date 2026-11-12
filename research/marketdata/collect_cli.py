@@ -32,6 +32,7 @@ from research.marketdata.dashboard import (
     glyphs_for, render, windows_key,
 )
 from research.marketdata.inventory import InventoryView, load_inventory, print_plain, run_viewer
+from research.marketdata import status_page
 from research.marketdata.stablecoins import resolve_quotes
 from research.marketdata.status_file import (
     DEFAULT_PATH as DEFAULT_STATUS_FILE, STALE_AFTER_S, StatusFileWriter, extras_from_json,
@@ -649,6 +650,47 @@ class StatusWatcher:
                 self._message = f"{self.path} is not a collector status file; waiting"
             return
         self._parsed, self._written_at_ms = parsed, written_at
+
+
+# -- status-page: the same status file as a read-only web page for a phone (Tailscale) -------------
+
+def _port(text: str) -> int:
+    try:
+        port = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a port number: {text!r}") from None
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"port must be 1-65535, got {port}")
+    return port
+
+
+def add_status_page_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "status-page", help="read-only web page of the collector's status file for a phone browser "
+                            "(loopback or Tailscale address only)")
+    p.add_argument("--host", default=status_page.DEFAULT_HOST,
+                   help="address to listen on: 127.0.0.1/::1/localhost or a Tailscale 100.64.0.0/10 "
+                        f"address; anything else is refused (default {status_page.DEFAULT_HOST})")
+    p.add_argument("--port", type=_port, default=status_page.DEFAULT_PORT,
+                   help=f"TCP port (default {status_page.DEFAULT_PORT})")
+    p.add_argument("--status-file", default=DEFAULT_STATUS_FILE, metavar="PATH",
+                   help=f"the collector's --status-file (default {DEFAULT_STATUS_FILE})")
+
+
+def run_status_page(args) -> int:
+    """Serve the page until Ctrl+C. Returns a non-zero exit code (message on stderr) instead of
+    binding when the host is not loopback/Tailscale or the port is unavailable."""
+    if not status_page.allowed_bind(args.host):
+        print(f"refusing to listen on {args.host!r}: the status page is only for this machine or "
+              f"your Tailscale network. Use 127.0.0.1 (default) or this machine's Tailscale "
+              f"address (100.x.y.z, see `tailscale ip -4`).", file=sys.stderr)
+        return 2
+    try:
+        status_page.serve(args.host, args.port, args.status_file)
+    except OSError as exc:
+        print(f"cannot listen on {args.host}:{args.port}: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _overview_view(environ=None) -> InventoryView:
