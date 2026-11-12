@@ -18,7 +18,8 @@ import subprocess
 
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from research.marketdata.schema import (
@@ -35,9 +36,10 @@ NOTES_MAX_CHARS = 256
 DETAIL_MAX_CHARS = 128
 GIT_TIMEOUT_S = 5
 STALE_DETAIL = "not closed (process ended abruptly); closed at next start"
-# Rows can carry a server_time older than the connection (replayed trades); looking back this far keeps the
-# per-table aggregate on the recent chunks only (the hypertables are partitioned by server_time).
+# Rows can carry a server_time older than the connection (replayed trades), so a connection's lookup window
+# starts this far before its init_time.
 ACTIVITY_LOOKBACK_MS = 24 * 3_600_000
+STATEMENT_TIMEOUT = "120s"     # for the queries that look for a crashed connection's last row
 
 logger = logging.getLogger(__name__)
 
@@ -58,22 +60,35 @@ def git_hash(repo_dir: str | None = None) -> str | None:
     return result.stdout.strip() or None
 
 
-def last_activity(session: Session, conns: list[Connection]) -> dict[int, int]:
-    """connection id -> the latest of max(server_time) and max(local_recv_time) over its bbo and trades
-    rows (fallback: the connection's init_time). Two aggregate queries, however many rows there are."""
+def last_activity(session: Session, conns: list[Connection], now_ms: int) -> dict[int, int]:
+    """connection id -> when it last stored a row: the latest max(server_time, local_recv_time) of its last
+    bbo and trades rows (fallback: its init_time), never later than ``now_ms``.
+
+    bbo and trades have no connection_id index, only (coin_id, server_time), so each lookup is a per-coin
+    backward index scan that stops at the first match, bounded to the connection's own time window:
+    [init_time - 24 h, the init_time of the next connection that started). Only this connection was
+    writing within that window (one collector per database), so rows after it belong to another
+    connection and must not extend this one's end. The queries run under a statement timeout."""
     if not conns:
         return {}
-    ids = [c.id for c in conns]
-    lo = min(c.init_time for c in conns) - ACTIVITY_LOOKBACK_MS
-    last = {c.id: c.init_time for c in conns}
-    for table in (Bbo, Trade):
-        rows = session.execute(
-            select(table.connection_id, func.max(table.server_time), func.max(table.local_recv_time))
-            .where(table.connection_id.in_(ids), table.server_time >= lo)
-            .group_by(table.connection_id)
-        )
-        for conn_id, server, recv in rows:
-            last[conn_id] = max(last[conn_id], server, recv)
+    session.execute(text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"))
+    last: dict[int, int] = {}
+    for conn in conns:
+        hi = session.scalar(select(func.min(Connection.init_time)).where(Connection.init_time > conn.init_time))
+        lo = conn.init_time - ACTIVITY_LOOKBACK_MS
+        coin_ids = list(session.scalars(
+            select(ConnectionSubscription.coin_id).where(ConnectionSubscription.connection_id == conn.id).distinct()))
+        latest = conn.init_time
+        for table in (Bbo, Trade):
+            for coin_id in coin_ids:
+                row = session.execute(
+                    select(table.server_time, table.local_recv_time)
+                    .where(table.coin_id == coin_id, table.connection_id == conn.id, table.server_time >= lo,
+                           *([table.server_time < hi] if hi is not None else []))
+                    .order_by(table.server_time.desc()).limit(1)).first()
+                if row is not None:
+                    latest = max(latest, *row)
+        last[conn.id] = min(latest, max(now_ms, conn.init_time))
     return last
 
 
@@ -195,10 +210,16 @@ class CollectionTracker:
             for run in stale:
                 conns = list(session.scalars(select(Connection).where(Connection.run_id == run.id)))
                 open_conns = [c for c in conns if c.ended_time is None]
-                seen = last_activity(session, open_conns)
+                try:
+                    seen = last_activity(session, open_conns, now_ms)
+                except DBAPIError as exc:   # e.g. the statement timeout: leave this run open, try the others
+                    session.rollback()
+                    logger.error("could not close stale run %d (%s); it stays open until the next start",
+                                 run.id, getattr(exc, "orig", exc))
+                    continue
                 ends = [c.ended_time for c in conns if c.ended_time is not None]
                 for conn in open_conns:
-                    end = min(max(seen[conn.id], conn.init_time), max(now_ms, conn.init_time))
+                    end = seen[conn.id]
                     ends.append(end)
                     session.execute(
                         update(ConnectionSubscription)

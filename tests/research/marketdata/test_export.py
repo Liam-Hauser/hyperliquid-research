@@ -405,7 +405,10 @@ def test_cli_refuses_an_active_run_in_range(md_session, cli):
     conn = Connection(run_id=active.id, init_time=now - 600_000)
     md_session.add(conn)
     md_session.flush()
-    md_session.add(Bbo(coin_id=md_session.scalar(select(Asset.id).where(Asset.name == "W")),
+    w_id = md_session.scalar(select(Asset.id).where(Asset.name == "W"))
+    md_session.add(ConnectionSubscription(connection_id=conn.id, coin_id=w_id, channel="bbo",
+                                          subscribed_at=now - 600_000))
+    md_session.add(Bbo(coin_id=w_id,
                        connection_id=conn.id, server_time=now - 60_000, local_recv_time=now - 59_000,
                        bid_px=PX, bid_sz=PX, bid_n=1, ask_px=PX, ask_sz=PX, ask_n=1))
     md_session.commit()
@@ -481,3 +484,16 @@ def test_a_crashed_latest_run_is_refused_only_while_its_last_row_is_recent(md_se
     ok = export_range(md_session_factory, T0, T0 + 3_000_000, tmp_path / "b", log_dir=tmp_path,
                       now_ms=last_row + 10 * 60_000)            # 10 min ago: crashed, export it
     assert ok.unclosed_run_ids == [r2, r3]
+
+
+def test_a_timeout_finding_an_unclosed_runs_last_row_is_a_clear_error(md_session, md_session_factory, tmp_path,
+                                                                     monkeypatch):
+    import research.marketdata.export as ex
+    from sqlalchemy.exc import OperationalError
+    _, r2, _ = _seed_with_crashed_middle_run(md_session)
+
+    def timeout(*a, **k):
+        raise OperationalError("SELECT", {}, Exception("canceling statement due to statement timeout"))
+    monkeypatch.setattr(ex, "last_activity", timeout)
+    with pytest.raises(ValueError, match=f"unclosed run.*{r2}.*start `collect` once"):
+        export_run(md_session_factory, r2, tmp_path / "o", log_dir=tmp_path)

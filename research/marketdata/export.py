@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Callable
 
 from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 
 from research.marketdata.inventory import merge_intervals
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run, Trade
@@ -133,7 +134,12 @@ def _derive_ends(session, runs: list[Run], now_ms: int) -> tuple[dict[int, int],
     latest = session.scalar(
         select(Run.id).where(Run.kind == "collector").order_by(Run.init_time.desc(), Run.id.desc()).limit(1))
     conns = list(session.scalars(select(Connection).where(Connection.run_id.in_([r.id for r in unclosed]))))
-    seen = last_activity(session, [c for c in conns if c.ended_time is None])
+    try:
+        seen = last_activity(session, [c for c in conns if c.ended_time is None], now_ms)
+    except DBAPIError as exc:
+        raise ValueError(f"could not find the last stored row of the unclosed run(s) "
+                         f"{', '.join(str(r.id) for r in unclosed)} ({getattr(exc, 'orig', exc)}); start "
+                         f"`collect` once to close them, then export again") from None
     conn_end = {c.id: (c.ended_time if c.ended_time is not None else seen[c.id]) for c in conns}
     run_end: dict[int, int] = {}
     for run in unclosed:
