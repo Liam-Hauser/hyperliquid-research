@@ -989,17 +989,25 @@ def test_snapshot_elapsed_uses_the_run_clock_not_wall_time():
 
 
 def test_snapshot_cost_is_linear_in_coins():
+    """Tripling the coins should about triple the snapshot time (it used to be quadratic: x9).
+    Best-of-N timings and a growth ratio, not an absolute limit, so a busy machine can't flake it."""
     import time as _time
-    coins = [f"C{i}" for i in range(300)]
-    collector, *_ = make_collector([], coins=("BTC",), raise_after=KeyboardInterrupt())
-    collector._coins = coins
-    collector._last_msg_ms = {(ch, c): 1 for c in coins for ch in ("bbo", "trades")}
-    t = _time.perf_counter()
-    for _ in range(20):
-        snap = collector.snapshot()
-    per = (_time.perf_counter() - t) / 20
-    assert len(snap.coins) == 300 and snap.coins[0].last_msg_ms == 1
-    assert per < 0.003                               # was quadratic: ~10 ms at 300 coins
+
+    def best_time(n):
+        coins = [f"C{i}" for i in range(n)]
+        collector, *_ = make_collector([], coins=("BTC",), raise_after=KeyboardInterrupt())
+        collector._coins = coins
+        collector._last_msg_ms = {(ch, c): 1 for c in coins for ch in ("bbo", "trades")}
+        best = float("inf")
+        for _ in range(15):
+            t = _time.perf_counter()
+            snap = collector.snapshot()
+            best = min(best, _time.perf_counter() - t)
+        assert len(snap.coins) == n and snap.coins[0].last_msg_ms == 1
+        return best
+
+    small, large = best_time(200), best_time(600)
+    assert large / small < 5.5                       # linear ~3; the old quadratic code gave ~9
 
 
 def test_bbo_only_coins_subscribe_bbo_and_seed_but_not_trades():
