@@ -185,7 +185,11 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
         proc.append(f"dropped {snap.dropped_unattributed:,}")
     if snap.malformed:
         proc.append(f"unparseable messages {snap.malformed:,}")
-    lines.append([(" " + "   ".join(proc), DIM)])   # always present: the layout stays fixed
+    proc_line = [(" " + "   ".join(proc), DIM)]   # always present: the layout stays fixed
+    if snap.disk_free_gb is not None:
+        disk_style = RED if snap.disk_free_gb < 5 else YELLOW if snap.disk_free_gb < 20 else DIM
+        proc_line.append((f"   disk {snap.disk_free_gb:.0f} GB free", disk_style))
+    lines.append(proc_line)
     lines.append([])
 
     # coin table

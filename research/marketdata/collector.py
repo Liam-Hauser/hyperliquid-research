@@ -85,6 +85,7 @@ class CollectorSnapshot:
     dropped_unattributed: int
     coins: list[CoinSnapshot]
     malformed: int = 0           # unparseable messages dropped
+    disk_free_gb: float | None = None   # lowest free space over the guarded paths (None: no guard/reading)
 
 
 def _message_coin(msg: dict) -> Any:
@@ -169,6 +170,7 @@ class MarketDataCollector:
         bbo_only: Any = (),
         ui: Any = None,
         ui_interval_s: float = 1.0,
+        disk_guard: Any = None,
     ) -> None:
         unknown = [c for c in channels if c not in DATA_CHANNELS]
         if unknown:
@@ -205,6 +207,8 @@ class MarketDataCollector:
         )
         self._asset_sync = asset_sync
         self._notes_prefix = notes_prefix
+        self._disk_guard = disk_guard       # .check() -> "ok"|"warn"|"stop", .lowest_gb; None: unguarded
+        self._disk_free_gb: float | None = None
         self._ui = ui                      # optional live display: ui.tick(CollectorSnapshot)
         self._ui_interval_s = ui_interval_s
         self._coin_bbo: dict[str, int] = {}
@@ -370,6 +374,7 @@ class MarketDataCollector:
             reconnects=ws.reconnect_count if ws is not None else 0, outages=self._outages,
             outage_ms=self._outage_ms, writer=self._writer.stats(),
             dropped_unattributed=self._dropped_unattributed, coins=coins, malformed=self._malformed,
+            disk_free_gb=self._disk_free_gb,
         )
 
     def _tick_ui(self) -> None:
@@ -466,7 +471,25 @@ class MarketDataCollector:
             f"{mem:.0f}MB" if mem is not None else "?",
         )
         self._log_staleness()
+        self._check_disk()
         return now, written
+
+    def _check_disk(self) -> None:
+        """Status tick: ask the disk guard; "stop" ends the run cleanly (a broken guard is ignored)."""
+        if self._disk_guard is None:
+            return
+        try:
+            verdict = self._disk_guard.check()
+            free = self._disk_guard.lowest_gb
+            self._disk_free_gb = float(free) if free is not None else None
+        except Exception:  # noqa: BLE001 - a guard bug must never stop collection
+            logger.exception("disk guard check failed; ignoring it this tick")
+            self._disk_free_gb = None
+            return
+        if verdict == "stop":
+            logger.error("low disk space (%s GB free); stopping the run cleanly",
+                         f"{self._disk_free_gb:.1f}" if self._disk_free_gb is not None else "?")
+            self._stop.set()
 
     def _log_staleness(self) -> None:
         """One WARNING when a (channel, coin) goes quiet, one INFO when it speaks again.

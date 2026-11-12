@@ -1163,3 +1163,63 @@ def test_no_coin_left_after_asset_sync_creates_no_run():
     with pytest.raises(ValueError, match="BTC"):
         collector.run()
     assert tracker.calls == [] and built == [] and not writer.started
+
+
+class StubGuard:
+    def __init__(self, verdicts, lowest=None):
+        self.verdicts = list(verdicts)
+        self.lowest_gb = lowest
+        self.checks = 0
+
+    def check(self):
+        self.checks += 1
+        return self.verdicts.pop(0) if len(self.verdicts) > 1 else self.verdicts[0]
+
+
+def test_disk_guard_stop_ends_the_run_as_a_clean_shutdown(caplog):
+    script = [lambda ws: ws.connect(1_000)]
+    guard = StubGuard(["stop"], lowest=3.5)
+    collector, tracker, writer, _, _ = make_collector(
+        script, duration_s=30, status_every_s=0.02, disk_guard=guard
+    )
+    timer = threading.Timer(10, collector.stop)  # safety net: never hang the suite
+    timer.start()
+    try:
+        with caplog.at_level(logging.ERROR, logger="research.marketdata.collector"):
+            collector.run()
+    finally:
+        timer.cancel()
+    assert guard.checks == 1
+    assert tracker.named("end_run")[0][3] == "shutdown"
+    assert any("low disk space" in r.getMessage() and r.levelno == logging.ERROR for r in caplog.records)
+    assert collector.snapshot().disk_free_gb == 3.5
+
+
+def test_disk_guard_is_checked_every_status_tick_and_warn_does_not_stop():
+    script = [lambda ws: ws.connect(1_000)]
+    guard = StubGuard(["warn"], lowest=12.0)
+    collector, tracker, *_ = make_collector(script, duration_s=0.2, status_every_s=0.02, disk_guard=guard)
+    collector.run()
+    assert guard.checks >= 2
+    assert tracker.named("end_run")[0][3] == "shutdown"
+    assert collector.snapshot().disk_free_gb == 12.0
+
+
+def test_a_broken_disk_guard_never_stops_collection():
+    class Broken:
+        lowest_gb = None
+
+        def check(self):
+            raise RuntimeError("boom")
+
+    script = [lambda ws: ws.connect(1_000)]
+    collector, tracker, *_ = make_collector(script, duration_s=0.15, status_every_s=0.02,
+                                            disk_guard=Broken())
+    collector.run()
+    assert tracker.named("end_run")[0][3] == "shutdown"
+    assert collector.snapshot().disk_free_gb is None
+
+
+def test_snapshot_disk_free_defaults_to_none_without_a_guard():
+    collector, *_ = make_collector([lambda ws: ws.connect(1_000)])
+    assert collector.snapshot().disk_free_gb is None

@@ -19,13 +19,14 @@ from pathlib import Path
 from typing import Callable
 
 from dotenv import load_dotenv
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import sessionmaker
 
 from research.data.hl_market_client import HyperliquidMarketClient
 from research.marketdata.collector import MarketDataCollector
+from research.marketdata.diskguard import DiskGuard
 from research.marketdata.dashboard import TerminalDashboard, dashboard_supported, glyphs_for, windows_key
 from research.marketdata.inventory import InventoryView, load_inventory, print_plain, run_viewer
 from research.marketdata.stablecoins import resolve_quotes
@@ -439,6 +440,22 @@ def run_collect(args, log_dir: str | Path = "logs") -> int:
         lock.release()
 
 
+LOCAL_DB_HOSTS = {None, "", "localhost", "127.0.0.1", "::1"}
+
+
+def _postgres_data_dir(engine) -> Path | None:
+    """The local server's data directory (`SHOW data_directory`), or None if it can't be told.
+
+    Needs a superuser or pg_read_all_settings role; any failure just means that path goes unguarded."""
+    try:
+        with engine.connect() as conn:
+            value = conn.execute(text("SHOW data_directory")).scalar()
+        return Path(value) if value else None
+    except Exception as exc:  # noqa: BLE001 - a guard convenience, never a reason not to collect
+        logger.info("postgres data directory unavailable (%s); guarding the log directory only", exc)
+        return None
+
+
 def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) -> int:
     handlers = _setup_logging(log_dir / f"collect_{stamp}.log")
     ui = None
@@ -464,7 +481,14 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
                 coins = [*coins, *extra]
                 notes_prefix = " ".join(filter(None, [notes_prefix, "stables=" + ",".join(
                     f"{quotes.labels[p].split('/')[0]}:{p}" for p in extra)]))
-        session_factory = sessionmaker(bind=create_engine(url, pool_pre_ping=True), expire_on_commit=False)
+        engine = create_engine(url, pool_pre_ping=True)
+        session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+        guarded = [log_dir]
+        if make_url(url).host in LOCAL_DB_HOSTS:   # a remote server's disk is not ours to guard
+            data_dir = _postgres_data_dir(engine)
+            if data_dir is not None and data_dir.exists():
+                guarded.append(data_dir)
+        disk_guard = DiskGuard(guarded)
         if dashboard_supported(sys.stdout):
             # "i" opens the data overview: its own session and API client, loaded only while open.
             overview = InventoryView(functools.partial(
@@ -483,6 +507,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             ui=ui,
             ui_interval_s=0.2,   # key polling; the dashboard still redraws once a second
             bbo_only=extra,      # stablecoin pairs: the conversion needs their book only
+            disk_guard=disk_guard,
             **collector_extra,
         )
         try:

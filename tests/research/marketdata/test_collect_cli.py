@@ -318,3 +318,49 @@ def test_stablecoin_pairs_are_collected_bbo_only(monkeypatch):
         collector_cls.return_value.run.return_value = 1
         main(["collect", "--coins", "flx:GOLD", "--hours", "1"])
     assert collector_cls.call_args[1]["bbo_only"] == ["@230"]
+
+
+def _guarded_paths(monkeypatch, tmp_path, url, data_dir):
+    """Run `collect` with the collector patched out; return the paths the DiskGuard was built for."""
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", url)
+    looked_up = []
+    monkeypatch.setattr("research.marketdata.collect_cli._postgres_data_dir",
+                        lambda engine: looked_up.append(1) or data_dir)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"), \
+            patch("research.marketdata.collect_cli.create_engine"):
+        collector_cls.return_value.run.return_value = 1
+        main(["collect", "--coins", "BTC", "--hours", "1"])
+    guard = collector_cls.call_args.kwargs["disk_guard"]
+    return [Path(p) for p in guard._paths], looked_up
+
+
+def test_disk_guard_covers_the_log_dir_and_a_local_postgres_data_dir(monkeypatch, tmp_path):
+    pgdata = tmp_path / "pgdata"
+    pgdata.mkdir()
+    paths, _ = _guarded_paths(monkeypatch, tmp_path, DB_URL, pgdata)
+    assert paths == [Path("logs"), pgdata]
+
+
+def test_disk_guard_only_covers_the_log_dir_for_a_remote_database(monkeypatch, tmp_path):
+    paths, looked_up = _guarded_paths(monkeypatch, tmp_path, "postgresql://u:p@db.example.com:5432/hl_general",
+                                      tmp_path)
+    assert paths == [Path("logs")]
+    assert looked_up == []
+
+
+def test_disk_guard_skips_a_missing_data_dir(monkeypatch, tmp_path):
+    paths, _ = _guarded_paths(monkeypatch, tmp_path, DB_URL, tmp_path / "nope")
+    assert paths == [Path("logs")]
+    paths, _ = _guarded_paths(monkeypatch, tmp_path, DB_URL, None)
+    assert paths == [Path("logs")]
+
+
+def test_postgres_data_dir_lookup_failure_is_skipped_not_fatal():
+    from research.marketdata.collect_cli import _postgres_data_dir
+
+    class Boom:
+        def connect(self):
+            raise RuntimeError("no server")
+
+    assert _postgres_data_dir(Boom()) is None

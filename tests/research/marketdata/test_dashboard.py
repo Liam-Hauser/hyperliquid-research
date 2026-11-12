@@ -386,3 +386,18 @@ def test_stablecoin_pairs_are_always_listed_last():
     lines = plain(render(snap(coins=coins), Extras({}), width=160, color=False, quotes=quotes))
     order = [name for line in lines for name in ("USDH/USDC", "flx:B", " A ") if name in line]
     assert order == [" A ", "flx:B", "USDH/USDC"]
+
+
+def test_disk_free_is_shown_yellow_below_20_red_below_5_and_absent_when_unknown():
+    def disk_line(**kw):
+        lines = render(snap(**kw), Extras({}), width=110)
+        return next((line for line in lines if "disk" in ANSI.sub("", line)), None)
+
+    assert disk_line() is None
+    assert disk_line(disk_free_gb=None) is None
+    ok = disk_line(disk_free_gb=120.4)
+    assert "disk 120 GB free" in ANSI.sub("", ok) and "\x1b[33m" not in ok and "\x1b[31m" not in ok
+    warn = disk_line(disk_free_gb=12.0)
+    assert "disk 12 GB free" in ANSI.sub("", warn) and "\x1b[33mdisk 12 GB free" in warn.replace("   ", "")
+    low = disk_line(disk_free_gb=3.2)
+    assert "disk 3 GB free" in ANSI.sub("", low) and "\x1b[31m" in low
