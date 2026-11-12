@@ -357,16 +357,53 @@ def test_missing_or_invalid_write_time_is_stale_not_running(tmp_path):
     assert "STALE" in render_status_html(make_doc(), float("nan"))
 
 
-def test_server_bind_does_no_reverse_dns(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reuse", [True, False])
+def test_server_bind_sets_reuse_options_per_class_flag_and_does_no_dns(tmp_path, monkeypatch, reuse):
     def no_dns(*a, **k):
         raise AssertionError("getfqdn (reverse DNS) must not be called")
     monkeypatch.setattr(socket, "getfqdn", no_dns)
+    monkeypatch.setattr(status_page._StatusServer, "allow_reuse_address", reuse)
+    calls = []
+    real = socket.socket.setsockopt
+    monkeypatch.setattr(socket.socket, "setsockopt",
+                        lambda self, level, opt, *a: (calls.append((level, opt)), real(self, level, opt, *a))[1])
     srv = make_server("127.0.0.1", 0, tmp_path / "s.json")
     try:
-        assert srv.server_name == "127.0.0.1"
-        assert srv.server_port == srv.server_address[1] != 0
+        assert ((socket.SOL_SOCKET, socket.SO_REUSEADDR) in calls) is reuse
+        assert srv.server_name == "127.0.0.1" and srv.server_port == srv.server_address[1] != 0
     finally:
         srv.server_close()
+
+
+def test_ipv6_server_bind_sets_name_and_port_without_dns(monkeypatch):
+    monkeypatch.setattr(socket, "getfqdn", lambda *a, **k: pytest.fail("reverse DNS"))
+
+    class FakeSocket:                      # nothing is bound: tests never open a non-127.0.0.1 socket
+        def setsockopt(self, *a): pass
+        def bind(self, addr): self.addr = addr
+        def getsockname(self): return ("::1", 54321, 0, 0)
+    srv = object.__new__(status_page._StatusServerV6)
+    srv.socket, srv.server_address = FakeSocket(), ("::1", 0)
+    srv.server_bind()
+    assert (srv.server_name, srv.server_port) == ("::1", 54321)
+
+
+def test_rates_show_dashes_not_zero_after_a_collector_restart():
+    t = RateTracker()
+    snap = lambda ms, n, run=12: make_snap(1, now_ms=ms, run_id=run,
+                                           coins=[CoinSnapshot("BTC", None, n, 0, None)])
+    t.update(snap(1_000_000, 100_000))
+    assert t.update(snap(1_010_000, 100_400))["BTC"] == pytest.approx(40.0)
+    assert t.update(snap(1_020_000, 30)) == {}                      # counters reset (same run id, clock ahead)
+    assert t.update(snap(1_030_000, 430))["BTC"] == pytest.approx(40.0)
+    assert t.update(snap(1_040_000, 830, run=13)) == {}            # new run id
+    # a coin that appears later has no rate yet rather than a spike from zero
+    two = lambda ms: make_snap(2, now_ms=ms, run_id=13, coins=[
+        CoinSnapshot("BTC", None, 1_230, 0, None), CoinSnapshot("ETH", None, 9_000, 0, None)])
+    r = t.update(two(1_050_000))
+    assert r["BTC"] == pytest.approx(40.0) and "ETH" not in r
+    html = render_status_html(make_doc(make_snap(2)), 1.0, rates=r)
+    assert "<td>-</td>" in html
 
 
 def test_server_threads_are_daemons_and_reuse_is_safe(tmp_path):

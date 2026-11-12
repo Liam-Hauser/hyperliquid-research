@@ -22,6 +22,7 @@ import math
 import logging
 import os
 import socket
+import socketserver
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -73,6 +74,7 @@ class RateTracker:
     def __init__(self, window_s: float = RATE_WINDOW_S) -> None:
         self.window_s = window_s
         self._history: collections.deque[tuple[float, dict[str, int]]] = collections.deque()
+        self._run_id: int | None = None
         self._lock = threading.Lock()
 
     def update(self, snap: CollectorSnapshot) -> dict[str, float]:
@@ -80,8 +82,10 @@ class RateTracker:
         counts = {c.coin: c.bbo_count for c in snap.coins}
         with self._lock:
             h = self._history
-            if h and now < h[-1][0]:
-                h.clear()                                    # the collector restarted
+            if h and (now < h[-1][0] or snap.run_id != self._run_id
+                      or any(n < h[-1][1].get(coin, 0) for coin, n in counts.items())):
+                h.clear()          # the collector restarted: its counters start again, so show "-" not 0
+            self._run_id = snap.run_id
             if h and now <= h[-1][0]:
                 h[-1] = (h[-1][0], counts)
             else:
@@ -94,7 +98,8 @@ class RateTracker:
         span = now - then
         if span <= 0:
             return {}
-        return {coin: max(0.0, (n - old.get(coin, 0)) / span) for coin, n in counts.items()}
+        # a coin that was not in the baseline has no rate yet ("-"), not a spike from zero
+        return {coin: max(0.0, (n - old[coin]) / span) for coin, n in counts.items() if coin in old}
 
 
 # -- HTML --------------------------------------------------------------------------------------------
@@ -357,10 +362,10 @@ class _StatusServer(ThreadingHTTPServer):
     rates: RateTracker
 
     def server_bind(self) -> None:
-        # HTTPServer.server_bind calls socket.getfqdn(host): a reverse DNS lookup that can stall for
-        # seconds at startup on a Tailscale address. The name is only informational here.
-        self.socket.bind(self.server_address)
-        self.server_address = self.socket.getsockname()
+        # HTTPServer.server_bind = TCPServer.server_bind (SO_REUSEADDR/PORT, bind) + socket.getfqdn(host),
+        # a reverse DNS lookup that can stall for seconds at startup on a Tailscale address. Do the
+        # first part only; the name is informational.
+        socketserver.TCPServer.server_bind(self)
         self.server_name = str(self.server_address[0])
         self.server_port = self.server_address[1]
 
