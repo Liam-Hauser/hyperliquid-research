@@ -21,7 +21,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from research.marketdata.assets import sync_perp_assets
+from research.marketdata.assets import NoAvailableCoins, sync_perp_assets
 from research.marketdata.parsers import (
     DATA_CHANNELS,
     BboRecord,
@@ -271,7 +271,7 @@ class MarketDataCollector:
             self._coins = [c for c in self._coins if c in self._coin_ids]
             self._bbo_only &= set(self._coins)
             if not self._coins:
-                raise ValueError(f"no coins left to collect: {', '.join(missing)}")
+                raise NoAvailableCoins(f"no coins left to collect: {', '.join(missing)}")
 
         notes = f"coins={','.join(self._coins)} channels={','.join(self._channels)}"
         if self._notes_prefix:

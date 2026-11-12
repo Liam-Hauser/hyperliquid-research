@@ -7,7 +7,8 @@ from unittest.mock import patch
 import pytest
 
 from research.cli import main
-from research.marketdata.assets import sync_perp_assets
+from research.marketdata.assets import NoAvailableCoins, sync_perp_assets
+from research.marketdata.collect_cli import EXIT_CONFIG_ERROR
 from research.marketdata.selection import SelectionRow, read_selection, write_selection
 from research.marketdata.universe import CoinVolume
 
@@ -26,6 +27,12 @@ def _isolated(monkeypatch, tmp_path):
             root.removeHandler(h)
             h.close()
     root.setLevel(level)
+
+
+@pytest.fixture(autouse=True)
+def _all_available(monkeypatch):
+    """First-start validation of --coins asks the market client; here every coin is available."""
+    monkeypatch.setattr("research.marketdata.collect_cli.find_unavailable", lambda client, coins: ([], []))
 
 
 def _volumes(*pairs):
@@ -122,21 +129,77 @@ def test_selection_file_marks_hip3_coins(monkeypatch, tmp_path):
     assert [(r.coin, r.universe) for r in read_selection(sel)] == [("xyz:NVDA", "hip3")]
 
 
-def test_malformed_selection_file_is_fatal_and_untouched(monkeypatch, tmp_path):
+@pytest.mark.parametrize("content", ["garbage\n", ""])
+def test_malformed_selection_file_exits_3_and_is_untouched(monkeypatch, tmp_path, caplog, content):
     sel = tmp_path / "selection.csv"
-    sel.write_text("garbage\n")
+    sel.write_text(content)
     monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
     with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
             patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
-        with pytest.raises(ValueError, match="selection.csv"):
+        with pytest.raises(SystemExit) as exc:
             main(["collect", "--coins", "BTC", "--hours", "1", "--selection-file", str(sel)])
+    assert exc.value.code == EXIT_CONFIG_ERROR == 3
     collector_cls.assert_not_called()
-    assert sel.read_text() == "garbage\n"
+    assert sel.read_text() == content
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert any("selection.csv" in m for m in errors)
 
 
-def test_collect_with_selection_file_skips_unavailable(monkeypatch, tmp_path):
-    _, kwargs = _run_collect(["collect", "--coins", "BTC", "--hours", "1",
-                              "--selection-file", str(tmp_path / "s.csv")], monkeypatch)
+def test_no_coins_left_after_skipping_exits_3_and_file_is_untouched(monkeypatch, tmp_path, caplog):
+    sel = tmp_path / "selection.csv"
+    write_selection(sel, [SelectionRow("MATIC", "native", None, "t")])
+    before = sel.read_text()
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
+        collector_cls.return_value.run.side_effect = NoAvailableCoins("no coins left to collect: MATIC")
+        with pytest.raises(SystemExit) as exc:
+            main(["collect", "--coins", "BTC", "--hours", "1", "--selection-file", str(sel)])
+    assert exc.value.code == EXIT_CONFIG_ERROR
+    assert sel.read_text() == before
+    assert any("MATIC" in r.getMessage() and r.levelno == logging.ERROR for r in caplog.records)
+
+
+def test_first_start_with_typo_aborts_and_leaves_no_file(monkeypatch, tmp_path):
+    sel = tmp_path / "selection.csv"
+    monkeypatch.setattr("research.marketdata.collect_cli.find_unavailable",
+                        lambda client, coins: ([c for c in coins if c == "BTCC"], []))
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
+        with pytest.raises(ValueError, match="unknown coins: BTCC"):
+            main(["collect", "--coins", "BTC,BTCC", "--hours", "1", "--selection-file", str(sel)])
+    collector_cls.assert_not_called()
+    assert not sel.exists()
+
+    # corrected rerun: the corrected coins are used and recorded
+    monkeypatch.setattr("research.marketdata.collect_cli.find_unavailable", lambda client, coins: ([], []))
+    args, _ = _run_collect(["collect", "--coins", "BTC", "--hours", "1", "--selection-file", str(sel)],
+                           monkeypatch)
+    assert args[0] == ["BTC"]
+    assert [r.coin for r in read_selection(sel)] == ["BTC"]
+
+
+def test_first_start_with_delisted_coin_aborts_and_leaves_no_file(monkeypatch, tmp_path):
+    sel = tmp_path / "selection.csv"
+    monkeypatch.setattr("research.marketdata.collect_cli.find_unavailable",
+                        lambda client, coins: ([], ["MATIC"]))
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector"), \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
+        with pytest.raises(ValueError, match="delisted coins: MATIC"):
+            main(["collect", "--coins", "MATIC", "--hours", "1", "--selection-file", str(sel)])
+    assert not sel.exists()
+
+
+def test_restart_from_selection_file_skips_unavailable_but_first_start_is_strict(monkeypatch, tmp_path):
+    sel = tmp_path / "s.csv"
+    argv = ["collect", "--coins", "BTC", "--hours", "1", "--selection-file", str(sel)]
+    _, kwargs = _run_collect(argv, monkeypatch)             # first start: file written, strict sync
+    assert "asset_sync" not in kwargs
+    assert sel.exists()
+
+    _, kwargs = _run_collect(argv, monkeypatch)             # restart: the file existed
     sync = kwargs["asset_sync"]
     assert isinstance(sync, functools.partial)
     assert sync.func is sync_perp_assets and sync.keywords == {"skip_unavailable": True}

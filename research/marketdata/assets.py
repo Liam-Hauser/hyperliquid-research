@@ -53,6 +53,18 @@ def _resolve(client, coins: list[str]) -> dict[str, tuple[str, int, dict]]:
     return found
 
 
+class NoAvailableCoins(ValueError):
+    """Every requested coin is unknown or delisted (a configuration problem, not a transient failure)."""
+
+
+def find_unavailable(client, coins: list[str]) -> tuple[list[str], list[str]]:
+    """(unknown, delisted) among ``coins`` against the live metadata; read-only, no database."""
+    by_name = _resolve(client, coins)
+    unknown = [c for c in coins if c not in by_name]
+    delisted = [c for c in coins if c in by_name and by_name[c][2].get("isDelisted", False)]
+    return unknown, delisted
+
+
 def sync_perp_assets(session: Session, client, coins: list[str], now_ms: int,
                      skip_unavailable: bool = False) -> dict[str, int]:
     """Upsert the given native and/or HIP-3 perps by (asset_type, name). Flushes, does not commit.
@@ -72,7 +84,7 @@ def sync_perp_assets(session: Session, client, coins: list[str], now_ms: int,
         dropped = {*unknown, *delisted}
         coins = [c for c in coins if c not in dropped]
         if not coins:
-            raise ValueError("no available coins left: "
+            raise NoAvailableCoins("no available coins left: "
                              f"unknown: {', '.join(unknown) or '-'}; delisted: {', '.join(delisted) or '-'}")
     elif unknown or delisted:
         parts = []

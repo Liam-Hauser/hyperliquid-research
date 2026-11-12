@@ -30,7 +30,7 @@ from research.marketdata.dashboard import TerminalDashboard, dashboard_supported
 from research.marketdata.inventory import InventoryView, load_inventory, print_plain, run_viewer
 from research.marketdata.stablecoins import resolve_quotes
 from research.marketdata.parsers import DATA_CHANNELS
-from research.marketdata.assets import sync_perp_assets
+from research.marketdata.assets import NoAvailableCoins, find_unavailable, sync_perp_assets
 from research.marketdata.selection import SelectionRow, read_selection, write_selection
 from research.marketdata.universe import UNIVERSES, CoinVolume, list_perp_volumes, select_volume_ladder
 
@@ -43,11 +43,17 @@ DENIED_DATABASES = frozenset({
 })
 # Sanity cap on a run's length (--hours or --until): 31 days.
 MAX_HOURS = 744.0
+# Exit code for configuration errors that need a person (a supervisor must not restart on it).
+EXIT_CONFIG_ERROR = 3
 LOG_KEEP_DAYS = 30
 LOCK_NAME = "collect.lock"
 LOG_FORMAT = "%(asctime)sZ %(levelname)s %(name)s [%(threadName)s] %(message)s"
 
 logger = logging.getLogger(__name__)
+
+
+class _ConfigError(Exception):
+    """A problem only a person can fix; becomes exit code EXIT_CONFIG_ERROR after an ERROR log."""
 
 
 def _coin_list(value: str) -> list[str]:
@@ -380,26 +386,39 @@ def _select_by_volume(args, client) -> tuple[list[CoinVolume], str]:
     return picked, prefix
 
 
-def _resolve_coins(args, client) -> tuple[list[str], str]:
-    """The coins to collect (before stablecoin pairs) and the run-notes prefix. With --selection-file:
-    an existing file wins over --coins/--by-volume; otherwise the fresh selection is written to it."""
+def _resolve_coins(args, client) -> tuple[list[str], str, bool]:
+    """(coins to collect before stablecoin pairs, run-notes prefix, whether they came from an existing
+    selection file). With --selection-file: an existing file wins over --coins/--by-volume; otherwise
+    the fresh selection is validated strictly and only then written to it."""
     path = args.selection_file
     if path is not None and path.exists():
-        rows = read_selection(path)   # ValueError naming the file when it is malformed
+        try:
+            rows = read_selection(path)
+        except ValueError as exc:
+            raise _ConfigError(str(exc)) from None
         logger.info("using %d coins from selection file %s (ignoring --coins/--by-volume)",
                     len(rows), path)
-        return [r.coin for r in rows], f"selection_file={path.name}"
+        return [r.coin for r in rows], f"selection_file={path.name}", True
     if args.by_volume is not None:
         picked, notes_prefix = _select_by_volume(args, client)
         selected = [(c.name, c.universe, c.day_ntl_vlm) for c in picked]
     else:
         notes_prefix = ""
         selected = [(c, "hip3" if ":" in c else "native", None) for c in args.coins]
+        if path is not None:   # a typo must not become the campaign's coin list
+            unknown, delisted = find_unavailable(client, [n for n, _, _ in selected])
+            if unknown or delisted:
+                parts = []
+                if unknown:
+                    parts.append(f"unknown coins: {', '.join(unknown)}")
+                if delisted:
+                    parts.append(f"delisted coins: {', '.join(delisted)}")
+                raise ValueError("; ".join(parts) + f" (selection file {path} not written)")
     if path is not None:
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         write_selection(path, [SelectionRow(n, u, v, stamp) for n, u, v in selected])
         logger.info("wrote %d coins to selection file %s", len(selected), path)
-    return [n for n, _, _ in selected], notes_prefix
+    return [n for n, _, _ in selected], notes_prefix, False
 
 
 def run_collect(args, log_dir: str | Path = "logs") -> int:
@@ -427,7 +446,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
         if args.until is not None:
             logger.info("collecting until %s UTC (%.1f h)", f"{args.until:%Y-%m-%d %H:%M}", duration_s / 3600)
         client = HyperliquidMarketClient(max_retries=5, min_interval_s=0.2)
-        coins, notes_prefix = _resolve_coins(args, client)
+        coins, notes_prefix, from_file = _resolve_coins(args, client)
         quotes, extra = None, []
         if "bbo" in args.channels:
             # Coins priced in another stablecoin also need that stablecoin's USDC spot pair, so the
@@ -453,7 +472,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             ui = TerminalDashboard(handlers[0], visible=not args.no_dashboard, inventory=overview,
                                    quotes=quotes)
         collector_extra = {}
-        if args.selection_file is not None:   # restarts skip coins delisted since the selection
+        if from_file:   # a restart skips coins delisted since the selection; a first start is strict
             collector_extra["asset_sync"] = functools.partial(sync_perp_assets, skip_unavailable=True)
         collector = MarketDataCollector(
             coins, args.channels, session_factory, client,
@@ -466,7 +485,15 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             bbo_only=extra,      # stablecoin pairs: the conversion needs their book only
             **collector_extra,
         )
-        run_id = collector.run()
+        try:
+            run_id = collector.run()
+        except NoAvailableCoins as exc:
+            if not from_file:
+                raise
+            raise _ConfigError(f"{exc} (selection file {args.selection_file})") from None
+    except _ConfigError as exc:
+        logger.error("configuration error, not restarting: %s", exc)
+        raise SystemExit(EXIT_CONFIG_ERROR) from None
     except BaseException:
         logger.exception("collect failed")  # startup or top-level crash lands in the log file too
         raise
