@@ -84,7 +84,7 @@ def test_view_loads_in_background_only_when_opened_and_scrolls():
     calls = []
     release = threading.Event()
 
-    def loader(on_partial, stablecoins):
+    def loader(on_partial, stablecoins, **_):
         calls.append(stablecoins)
         on_partial(_inv(hours=500))
         release.wait(5)
@@ -115,7 +115,7 @@ def test_view_loads_in_background_only_when_opened_and_scrolls():
 
 
 def test_view_shows_load_errors_instead_of_raising():
-    def loader(on_partial, stablecoins):
+    def loader(on_partial, stablecoins, **_):
         raise RuntimeError("database is down\nmore")
 
     view = InventoryView(loader)
@@ -139,7 +139,7 @@ def test_dashboard_i_opens_and_closes_the_overview():
 
     loads = []
 
-    def loader(on_partial, stablecoins):
+    def loader(on_partial, stablecoins, **_):
         loads.append(1)
         return _inv(), {}
 
@@ -232,3 +232,55 @@ def test_overview_lists_stablecoin_pairs_last():
     coverage = {"@230": ("spot", ()), "zed": ("perpetual", ()), "ALPHA": ("perpetual", ())}
     inv = build_inventory(coverage, {}, {"@230": "USDH/USDC"}, T0)
     assert [c.coin for c in inv.coins] == ["ALPHA", "zed", "@230"]
+
+
+def test_close_during_a_load_cancels_it_and_never_shows_the_result():
+    started, release, cancelled = threading.Event(), threading.Event(), []
+
+    def loader(on_partial, stablecoins, register_cancel):
+        register_cancel(lambda: (cancelled.append(1), release.set()))
+        started.set()
+        release.wait(5)
+        return _inv(), {"": "USDC"}
+
+    view = InventoryView(loader)
+    view.open()
+    assert started.wait(5)
+    view.close()
+    view._thread.join(5)
+    assert cancelled == [1] and view.inventory is None              # cancelled, not shown
+
+
+def test_reopen_within_max_age_reuses_the_result_and_r_reloads():
+    loads = []
+
+    def loader(on_partial, stablecoins, register_cancel):
+        loads.append(stablecoins)
+        return _inv(), None                                         # None: stablecoin lookup failed
+
+    view = InventoryView(loader)
+    view.open()
+    view._thread.join(5)
+    view.close()
+    view.open()                                                      # fresh cache: no new load
+    assert len(loads) == 1 and view.inventory is not None
+    assert view.key("r", 10)
+    view._thread.join(5)
+    assert len(loads) == 2 and loads[1] is None                     # stablecoins retried, not cached {}
+    view.max_age_s = 0
+    view.close()
+    view.open()
+    view._thread.join(5)
+    assert len(loads) == 3
+
+
+@pytest.mark.integration
+def test_counts_run_with_a_timeout_one_worker_and_a_cancel_hook(md_session):
+    from sqlalchemy import text
+    hooks = []
+    load_counts(md_session, hooks.append)
+    assert len(hooks) == 1 and callable(hooks[0])
+    assert md_session.execute(text("SHOW statement_timeout")).scalar() == "2min"
+    assert md_session.execute(text("SHOW max_parallel_workers_per_gather")).scalar() == "0"
+    md_session.rollback()                                            # SET LOCAL ends with the transaction
+    assert md_session.execute(text("SHOW max_parallel_workers_per_gather")).scalar() != "0"

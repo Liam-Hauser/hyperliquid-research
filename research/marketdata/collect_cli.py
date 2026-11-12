@@ -239,15 +239,17 @@ def run_collect(args, log_dir: str | Path = "logs") -> int:
         coins, notes_prefix = args.coins, ""
         if args.by_volume is not None:
             coins, notes_prefix = _select_by_volume(args, client)
-        quotes = None
+        quotes, extra = None, []
         if "bbo" in args.channels:
             # Coins priced in another stablecoin also need that stablecoin's USDC spot pair, so the
             # dashboard can show USDC prices. Stored prices stay raw; the pairs are ordinary rows.
             try:
                 quotes = resolve_quotes(client, coins)
-            except ValueError as exc:
-                raise SystemExit(f"stablecoin conversion: {exc}") from None
-            extra = [p for p in quotes.pair_coins if p not in coins]
+            except Exception as exc:  # noqa: BLE001 - display-only: never abort a collection for it
+                logger.warning("stablecoin lookup failed (%s); collecting without USDC conversion pairs",
+                               exc)
+                quotes = None
+            extra = [p for p in quotes.pair_coins if p not in coins] if quotes is not None else []
             for pair in extra:
                 logger.info("also collecting %s (%s) to convert prices to USDC", quotes.labels[pair], pair)
             if extra:
@@ -269,6 +271,7 @@ def run_collect(args, log_dir: str | Path = "logs") -> int:
             spill_path=log_dir / f"unwritten_{stamp}.jsonl",
             ui=ui,
             ui_interval_s=0.2,   # key polling; the dashboard still redraws once a second
+            bbo_only=extra,      # stablecoin pairs: the conversion needs their book only
         )
         run_id = collector.run()
     except BaseException:

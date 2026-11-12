@@ -1000,3 +1000,30 @@ def test_snapshot_cost_is_linear_in_coins():
     per = (_time.perf_counter() - t) / 20
     assert len(snap.coins) == 300 and snap.coins[0].last_msg_ms == 1
     assert per < 0.003                               # was quadratic: ~10 ms at 300 coins
+
+
+def test_bbo_only_coins_subscribe_bbo_and_seed_but_not_trades():
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(trade_msg("ETH", 1_050, tid=9), 1_060),     # ETH is bbo-only: dropped
+        lambda ws: ws.message(trade_msg("BTC", 1_050, tid=8), 1_060),
+    ]
+    collector, tracker, writer, built, _ = make_collector(script, coins=("BTC", "ETH"), bbo_only=["ETH"],
+                                                          raise_after=KeyboardInterrupt())
+    collector.run()
+    assert built[0].subscriptions == [("bbo", "BTC"), ("bbo", "ETH"), ("trades", "BTC")]
+    assert built[0].snapshots == [("l2Book", "BTC"), ("l2Book", "ETH")]
+    assert [row["tid"] for table, row in writer.rows if table.name == "trades"] == [8]
+    assert ("trades", "ETH") not in collector._last_msg_ms            # no staleness for it either
+
+
+def test_subscription_cap_counts_bbo_only_coins_as_two():
+    from research.marketdata.collector import MAX_WS_SUBSCRIPTIONS
+    full = [f"C{i}" for i in range(MAX_WS_SUBSCRIPTIONS // 3)]             # 333 x 3 = 999
+    MarketDataCollector(full, ["bbo", "trades"], FakeSession, object(), duration_s=1,
+                        tracker=FakeTracker(), writer=FakeWriter(), bbo_only=[])
+    with pytest.raises(ValueError, match="subscriptions"):
+        MarketDataCollector(full + ["P1"], ["bbo", "trades"], FakeSession, object(), duration_s=1,
+                            tracker=FakeTracker(), writer=FakeWriter(), bbo_only=["P1"])   # 999 + 2
+    MarketDataCollector(full[:-1] + ["P1"], ["bbo", "trades"], FakeSession, object(), duration_s=1,
+                        tracker=FakeTracker(), writer=FakeWriter(), bbo_only=["P1"])       # 996 + 2

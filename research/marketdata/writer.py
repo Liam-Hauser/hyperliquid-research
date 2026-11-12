@@ -82,7 +82,14 @@ def _insert_rows(session: Any, table: Table, rows: list[dict[str, Any]]) -> None
         with dbapi.cursor() as cursor:
             execute_values(cursor, sql, values, page_size=max(len(values), 1))
     except psycopg2.Error as exc:
-        raise DBAPIError.instance(sql, None, exc, psycopg2.Error) from exc
+        # Mark disconnects the way SQLAlchemy itself would (e.g. "SSL SYSCALL error: EOF" arrives as
+        # a plain DatabaseError), so _is_transient retries them instead of bisecting the batch.
+        try:
+            lost = session.get_bind().dialect.is_disconnect(exc, dbapi, None)
+        except Exception:  # noqa: BLE001
+            lost = False
+        raise DBAPIError.instance(sql, None, exc, psycopg2.Error,
+                                  connection_invalidated=bool(lost)) from exc
 
 
 def _dbapi_connection(session: Any) -> Any:
@@ -92,7 +99,7 @@ def _dbapi_connection(session: Any) -> Any:
         return None
     try:
         raw = connection().connection.dbapi_connection
-    except Exception:  # noqa: BLE001 - not a real Session: fall back to session.execute
+    except (AttributeError, TypeError):   # not a real Session: fall back to session.execute
         return None
     return raw if type(raw).__module__.startswith("psycopg2") else None
 

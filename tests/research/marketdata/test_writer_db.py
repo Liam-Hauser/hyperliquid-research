@@ -187,3 +187,16 @@ def test_fast_path_connection_errors_stay_transient():
     dup = DBAPIError.instance("INSERT", None, psycopg2.IntegrityError("fk"), psycopg2.Error)
     assert isinstance(lost, OperationalError) and _is_transient(lost)
     assert isinstance(dup, IntegrityError) and not _is_transient(dup)
+
+
+def test_disconnects_reported_as_plain_database_errors_are_retried():
+    import psycopg2
+    from sqlalchemy import create_engine
+    from sqlalchemy.exc import DBAPIError
+
+    from research.marketdata.writer import _is_transient
+    dialect = create_engine("postgresql+psycopg2://u:p@localhost/x").dialect   # no connection made
+    eof = psycopg2.DatabaseError("SSL SYSCALL error: EOF detected")
+    assert dialect.is_disconnect(eof, None, None)
+    wrapped = DBAPIError.instance("INSERT", None, eof, psycopg2.Error, connection_invalidated=True)
+    assert _is_transient(wrapped)

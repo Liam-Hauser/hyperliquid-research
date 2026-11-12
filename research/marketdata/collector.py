@@ -154,6 +154,7 @@ class MarketDataCollector:
         spill_path: Any = None,
         db_retry_wait: Callable[[float], Any] | None = None,
         notes_prefix: str = "",
+        bbo_only: Any = (),
         ui: Any = None,
         ui_interval_s: float = 1.0,
     ) -> None:
@@ -168,13 +169,16 @@ class MarketDataCollector:
         if not channels:
             raise ValueError("no channels given")
         self._coins = list(dict.fromkeys(coins))
-        per_coin = len(set(channels)) + (1 if "bbo" in channels else 0)  # + the l2Book seed
-        if len(self._coins) * per_coin > MAX_WS_SUBSCRIPTIONS:
+        self._channels = list(channels)
+        # Coins collected on the bbo channel only (e.g. stablecoin/USDC pairs for conversion).
+        self._bbo_only = set(bbo_only) & set(self._coins) if "bbo" in channels else set()
+        total = sum(len(self._channels_of(c)) + (1 if "bbo" in self._channels_of(c) else 0)
+                    for c in self._coins)                      # + the l2Book seed per bbo coin
+        if total > MAX_WS_SUBSCRIPTIONS:
             raise ValueError(
-                f"{len(self._coins)} coins x {per_coin} websocket subscriptions each exceeds "
+                f"{len(self._coins)} coins need {total} websocket subscriptions, over "
                 f"Hyperliquid's limit of {MAX_WS_SUBSCRIPTIONS} subscriptions per IP"
             )
-        self._channels = list(channels)
         self._session_factory = session_factory
         self._market_client = market_client
         self._duration_s = duration_s
@@ -274,6 +278,8 @@ class MarketDataCollector:
             )
             for channel in self._channels:
                 for coin in self._coins:
+                    if channel not in self._channels_of(coin):
+                        continue
                     self._ws.subscribe(channel, coin)
                     # Staleness clock starts at subscribe time, so a channel that
                     # never delivers anything is still caught.
@@ -314,6 +320,9 @@ class MarketDataCollector:
             self._ws_exc = exc
         finally:
             self._stop.set()
+
+    def _channels_of(self, coin: str) -> list[str]:
+        return ["bbo"] if coin in self._bbo_only else self._channels
 
     def snapshot(self) -> CollectorSnapshot:
         """A display snapshot; reads plain counters without locks (any thread, any time)."""
@@ -578,7 +587,7 @@ class MarketDataCollector:
                     logger.warning("dropping messages for unrequested coin %s", record.coin)
                 continue
             channel = "bbo" if isinstance(record, BboRecord) else "trades"
-            if channel not in self._channels:
+            if channel not in self._channels_of(record.coin):
                 # Never store data outside coverage(): no subscription row backs it.
                 if (channel, record.coin) not in self._unrequested_logged:
                     self._unrequested_logged.add((channel, record.coin))

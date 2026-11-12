@@ -428,11 +428,14 @@ class TerminalDashboard:
         changed = False
         while (key := self._keys()) is not None:
             if key.lower() == "d":
+                if self._shown and self._inventory_open:   # hiding also stops the overview
+                    self._inventory_open = False
+                    self._inventory.close()
                 self._hide() if self._shown else self._show()
             elif key.lower() == "i" and self._inventory is not None and self._shown:
                 self._inventory_open = not self._inventory_open
                 self._inventory.open() if self._inventory_open else self._inventory.close()
-            elif self._inventory_open and self._inventory.key(key, page):
+            elif self._inventory_open and self._inventory.key(key, max(1, height - 10)):
                 pass
             elif key in _SCROLL_KEYS:
                 self._offset += _SCROLL_KEYS[key]

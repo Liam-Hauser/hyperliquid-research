@@ -291,3 +291,30 @@ def test_trades_only_collection_needs_no_stablecoin_pairs(monkeypatch):
         collector_cls.return_value.run.return_value = 1
         main(["collect", "--coins", "flx:GOLD", "--hours", "1", "--channels", "trades"])
     assert collector_cls.call_args[0][0] == ["flx:GOLD"]
+
+
+def test_a_failing_stablecoin_lookup_never_aborts_the_collection(monkeypatch, caplog):
+    def down(client, coins):
+        raise ConnectionError("api unreachable")
+    monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes", down)
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
+        collector_cls.return_value.run.return_value = 1
+        with caplog.at_level(logging.WARNING):
+            main(["collect", "--coins", "flx:GOLD", "--hours", "1"])
+    assert collector_cls.call_args[0][0] == ["flx:GOLD"]
+    assert collector_cls.call_args[1]["bbo_only"] == []
+    assert any("stablecoin lookup failed" in r.getMessage() for r in caplog.records)
+
+
+def test_stablecoin_pairs_are_collected_bbo_only(monkeypatch):
+    from research.marketdata.stablecoins import QuoteInfo
+    quotes = QuoteInfo({"flx:GOLD": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
+    monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes", lambda client, coins: quotes)
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
+        collector_cls.return_value.run.return_value = 1
+        main(["collect", "--coins", "flx:GOLD", "--hours", "1"])
+    assert collector_cls.call_args[1]["bbo_only"] == ["@230"]

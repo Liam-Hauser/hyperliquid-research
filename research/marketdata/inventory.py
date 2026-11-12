@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Trade
 
@@ -89,8 +89,21 @@ def load_coverage(session, now_ms: int) -> dict[str, tuple[str, tuple[tuple[int,
     return {name: (types[name], merge_intervals(iv)) for name, iv in raw.items()}
 
 
-def load_counts(session) -> dict[str, dict[str, tuple[int, int, int]]]:
-    """table -> coin -> (rows, min server_time, max server_time). Scans bbo and trades."""
+COUNT_TIMEOUT_S = 120
+
+
+def load_counts(session, register_cancel: Callable[[Callable[[], None]], None] | None = None
+                ) -> dict[str, dict[str, tuple[int, int, int]]]:
+    """table -> coin -> (rows, min server_time, max server_time). Scans bbo and trades, gently:
+    one Postgres worker (no parallel scan competing with the collector's inserts), a timeout, and
+    ``register_cancel`` receives a function that cancels the running query (used on close)."""
+    session.execute(text(f"SET LOCAL statement_timeout = '{COUNT_TIMEOUT_S}s'"))
+    session.execute(text("SET LOCAL max_parallel_workers_per_gather = 0"))
+    if register_cancel is not None:
+        try:
+            register_cancel(session.connection().connection.dbapi_connection.cancel)
+        except AttributeError:
+            pass
     out: dict[str, dict[str, tuple[int, int, int]]] = {}
     for table in (Bbo, Trade):
         rows = session.execute(
@@ -148,22 +161,25 @@ def build_inventory(coverage, counts, stablecoins, now_ms: int) -> Inventory:
 
 def load_inventory(session_factory, client, *, now_ms: Callable[[], int] | None = None,
                    on_partial: Callable[[Inventory], None] | None = None,
-                   stablecoins: dict[str, str] | None = None) -> tuple[Inventory, dict[str, str]]:
-    """Coverage first (reported through ``on_partial``), then stablecoins and exact counts."""
+                   stablecoins: dict[str, str] | None = None,
+                   register_cancel: Callable[[Callable[[], None]], None] | None = None,
+                   ) -> tuple[Inventory, dict[str, str] | None]:
+    """Coverage first (reported through ``on_partial``), then stablecoins and exact counts.
+    The returned stablecoins are None if the API lookup failed (so the caller retries later)."""
     clock = now_ms or (lambda: int(time.time() * 1000))
     with session_factory() as session:
         coverage = load_coverage(session, clock())
     if on_partial is not None:
         on_partial(build_inventory(coverage, {}, stablecoins or {}, clock()))
-    if stablecoins is None:
+    fetched: dict[str, str] | None = stablecoins
+    if fetched is None:
         try:
-            stablecoins = load_stablecoins(client) if client is not None else {}
+            fetched = load_stablecoins(client) if client is not None else {}
         except Exception:  # noqa: BLE001 - the overview still works without it
             logger.warning("could not load stablecoins from the API", exc_info=True)
-            stablecoins = {}
     with session_factory() as session:
-        counts = load_counts(session)
-    return build_inventory(coverage, counts, stablecoins, clock()), stablecoins
+        counts = load_counts(session, register_cancel)
+    return build_inventory(coverage, counts, fetched or {}, clock()), fetched
 
 
 # -- rendering ------------------------------------------------------------------------------------
@@ -299,15 +315,32 @@ class InventoryView:
     x_offset: int | None = None       # None: follow the latest hours
     y_offset: int = 0
     version: int = 0                  # bumped whenever new data arrives (triggers a redraw)
+    max_age_s: float = 300.0          # reopening within this reuses the last result ("r" reloads)
     _stablecoins: dict[str, str] | None = field(default=None, repr=False)
+    _cache: Inventory | None = field(default=None, repr=False)
+    _cache_at: float = field(default=float("-inf"), repr=False)
+    _generation: int = field(default=0, repr=False)
+    _cancel: Callable[[], None] | None = field(default=None, repr=False)
     _max_x: int = field(default=0, repr=False)
     _thread: threading.Thread | None = field(default=None, repr=False)
 
     def open(self) -> None:
-        self.refresh()
+        """Show the last result if it is recent, otherwise load (in the background)."""
+        if self._cache is not None and time.monotonic() - self._cache_at < self.max_age_s:
+            self.inventory = self._cache
+            self.version += 1
+        else:
+            self.refresh()
 
     def close(self) -> None:
-        """Drop the data; a running load finishes on its own and its result is discarded."""
+        """Stop showing: cancel a running count query; a load that still completes is not shown."""
+        self._generation += 1
+        cancel, self._cancel = self._cancel, None
+        if self.loading and cancel is not None:
+            try:
+                cancel()
+            except Exception:  # noqa: BLE001
+                pass
         self.inventory = None
         self.version += 1
 
@@ -315,22 +348,36 @@ class InventoryView:
         if self.loading:
             return
         self.loading = True
-        self._thread = threading.Thread(target=self._load, name="inventory-load", daemon=True)
+        self._thread = threading.Thread(target=self._load, args=(self._generation,),
+                                        name="inventory-load", daemon=True)
         self._thread.start()
 
-    def _load(self) -> None:
+    def _load(self, generation: int) -> None:
+        def current() -> bool:
+            return generation == self._generation
+
         def partial(inv: Inventory) -> None:
-            if self.inventory is None or not self.inventory.counted:
+            if current() and (self.inventory is None or not self.inventory.counted):
                 self.inventory = inv
                 self.version += 1
+
+        def register(cancel: Callable[[], None]) -> None:
+            self._cancel = cancel
         try:
-            inv, self._stablecoins = self.loader(on_partial=partial, stablecoins=self._stablecoins)
-            self.inventory = inv
+            inv, stablecoins = self.loader(on_partial=partial, stablecoins=self._stablecoins,
+                                           register_cancel=register)
+            if stablecoins is not None:
+                self._stablecoins = stablecoins
+            self._cache, self._cache_at = inv, time.monotonic()
+            if current():
+                self.inventory = inv
         except Exception as exc:  # noqa: BLE001 - shown on screen, never raised into the collector
-            logger.warning("inventory load failed", exc_info=True)
-            base = self.inventory or Inventory((), int(time.time() * 1000))
-            self.inventory = replace(base, error=str(exc).splitlines()[0][:120])
+            if current():
+                logger.warning("inventory load failed", exc_info=True)
+                base = self.inventory or Inventory((), int(time.time() * 1000))
+                self.inventory = replace(base, error=str(exc).splitlines()[0][:120])
         finally:
+            self._cancel = None
             self.loading = False
             self.version += 1
 
