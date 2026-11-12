@@ -21,6 +21,9 @@ from datetime import datetime, timezone
 from typing import Callable, Iterable, TextIO
 
 from research.marketdata.collector import CollectorSnapshot
+
+if False:  # pragma: no cover - typing only
+    from research.marketdata.inventory import InventoryView
 from research.marketdata.units import PX_SCALE, from_fixed
 
 GREEN, YELLOW, RED, CYAN, BOLD, DIM, RESET = "32", "33", "31", "36", "1", "2", "0"
@@ -32,8 +35,10 @@ CPU_WINDOW_S = 5.0      # Windows' process clock ticks in 15.6 ms steps: average
 Segment = tuple[str, str]   # (text, ANSI style codes; "" = plain)
 
 # Box/status characters, with a plain-ASCII set for terminals whose encoding lacks them.
-UNICODE_GLYPHS = {"dot": "●", "full": "█", "empty": "░", "sep": "·", "more": "…", "updown": "↑↓"}
-ASCII_GLYPHS = {"dot": "*", "full": "#", "empty": "-", "sep": "|", "more": "...", "updown": "up/down"}
+UNICODE_GLYPHS = {"dot": "●", "full": "█", "empty": "░", "sep": "·", "more": "…", "updown": "↑↓",
+                  "leftright": "←→", "half": "▒", "gap": "░"}
+ASCII_GLYPHS = {"dot": "*", "full": "#", "empty": "-", "sep": "|", "more": "...", "updown": "up/down",
+                "leftright": "left/right", "half": "+", "gap": "."}
 
 HEADER_ROWS = 7        # title, progress, websocket, database, process, blank, table head
 FOOTER_ROWS = 5 + 5    # position line, blank, events rule, EVENT_LINES events, summary, key hints
@@ -220,7 +225,8 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
     outages = snap.outages + (1 if snap.down_since_ms is not None else 0)
     lines.append(_rule(f"{extras.errors} errors {sep} {outages} outages {sep} {fmt_duration(elapsed)}",
                        width, bar))
-    lines.append([(f" [d] hide dashboard   [{glyphs['updown']}/PgUp/PgDn] scroll   [Ctrl+C] stop", DIM)])
+    lines.append([(f" [d] hide dashboard   [i] data in the database   [{glyphs['updown']}/PgUp/PgDn] scroll"
+                   f"   [Ctrl+C] stop", DIM)])
     return [_line(segs, width, color) for segs in lines]
 
 
@@ -289,7 +295,8 @@ def enable_ansi(stream: TextIO) -> bool:
         return False
 
 
-_SPECIAL_KEYS = {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn", "G": "home", "O": "end"}
+_SPECIAL_KEYS = {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn", "G": "home", "O": "end",
+                 "K": "left", "M": "right"}
 _SCROLL_KEYS = {"up": -1, "k": -1, "down": 1, "j": 1}
 
 
@@ -349,7 +356,8 @@ class TerminalDashboard:
     def __init__(self, console: logging.Handler | None = None, *, stream: TextIO | None = None,
                  key_source: Callable[[], str | None] = windows_key, color: bool = True,
                  visible: bool = True, size: Callable[[], tuple[int, int]] | None = None,
-                 quick_edit_guard: bool = True, redraw_interval_s: float = 1.0) -> None:
+                 quick_edit_guard: bool = True, redraw_interval_s: float = 1.0,
+                 inventory: "InventoryView | None" = None) -> None:
         self._console = console
         self._console_level = console.level if console is not None else logging.NOTSET
         self._stream = stream or sys.stdout
@@ -364,6 +372,9 @@ class TerminalDashboard:
         self._redraw_interval_s = redraw_interval_s
         self._last_draw = float("-inf")
         self._offset = 0
+        self._inventory = inventory      # opened with "i"; loads only while open
+        self._inventory_open = False
+        self._seen_version = -1
         self._saved_input_mode: tuple[int, int] | None = None
         self._size = size or (lambda: tuple(shutil.get_terminal_size((110, 40))))
         self._events = EventBuffer()
@@ -389,6 +400,11 @@ class TerminalDashboard:
         while (key := self._keys()) is not None:
             if key.lower() == "d":
                 self._hide() if self._shown else self._show()
+            elif key.lower() == "i" and self._inventory is not None and self._shown:
+                self._inventory_open = not self._inventory_open
+                self._inventory.open() if self._inventory_open else self._inventory.close()
+            elif self._inventory_open and self._inventory.key(key, page):
+                pass
             elif key in _SCROLL_KEYS:
                 self._offset += _SCROLL_KEYS[key]
             elif key in ("pgup", "pgdn"):
@@ -401,6 +417,8 @@ class TerminalDashboard:
                 continue
             changed = True
         now = time.monotonic()
+        if self._inventory_open and self._inventory.version != self._seen_version:
+            changed = True                      # new data arrived from the loader
         if not self._shown or (not changed and now - self._last_draw < self._redraw_interval_s):
             return
         self._last_draw = now
@@ -412,12 +430,18 @@ class TerminalDashboard:
         extras = Extras(rates, self._cpu(), rss_mb(), events, self._events.errors)
         lines = render(snap, extras, width=max(40, width - 1), height=height, color=self._color,
                        glyphs=self._glyphs, offset=self._offset)
+        if self._inventory_open:
+            self._seen_version = self._inventory.version
+            lines = self._inventory.render(width=max(40, width - 1), height=height,
+                                           glyphs=self._glyphs, color=self._color, status=lines[:4])
         self._write("\x1b[H" + "\x1b[K\n".join(lines) + "\x1b[K\x1b[J")
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        if self._inventory_open:
+            self._inventory.close()
         try:
             if self._shown:
                 self._hide(announce=False)

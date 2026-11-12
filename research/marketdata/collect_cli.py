@@ -7,6 +7,8 @@ All collection logic lives in `research.marketdata.collector`."""
 from __future__ import annotations
 
 import argparse
+import functools
+import shutil
 import logging
 import math
 import os
@@ -23,7 +25,8 @@ from sqlalchemy.orm import sessionmaker
 
 from research.data.hl_market_client import HyperliquidMarketClient
 from research.marketdata.collector import MarketDataCollector
-from research.marketdata.dashboard import TerminalDashboard, dashboard_supported
+from research.marketdata.dashboard import TerminalDashboard, dashboard_supported, glyphs_for, windows_key
+from research.marketdata.inventory import InventoryView, load_inventory, print_plain, run_viewer
 from research.marketdata.parsers import DATA_CHANNELS
 from research.marketdata.universe import UNIVERSES, list_perp_volumes, select_volume_ladder
 
@@ -133,6 +136,30 @@ def add_collect_parser(subparsers) -> None:
                    help=f"comma-separated subset of {','.join(DATA_CHANNELS)} (default: all)")
 
 
+def add_inventory_parser(subparsers) -> None:
+    subparsers.add_parser(
+        "inventory", help="show what market data is in MARKET_DATA_DATABASE_URL (per coin: how much, when)")
+
+
+def run_inventory(args) -> None:
+    """Read-only overview of the market-data database; safe to run while a collector runs."""
+    url = os.environ.get(DB_URL_ENV)
+    if not url:
+        raise SystemExit(f"{DB_URL_ENV} is not set; point it at the hl_general database (see README)")
+    session_factory = sessionmaker(bind=create_engine(url, pool_pre_ping=True), expire_on_commit=False)
+    client = HyperliquidMarketClient(max_retries=2, min_interval_s=0.2)
+    if not dashboard_supported(sys.stdout):
+        print_plain(session_factory, client, sys.stdout)
+        return
+    view = InventoryView(functools.partial(load_inventory, session_factory, client))
+    try:
+        run_viewer(view, stream=sys.stdout, key_source=windows_key,
+                   size=lambda: tuple(shutil.get_terminal_size((120, 40))),
+                   glyphs=glyphs_for(sys.stdout), color=True)
+    except KeyboardInterrupt:
+        pass
+
+
 def _database_url() -> str:
     url = os.environ.get(DB_URL_ENV)
     if not url:
@@ -213,7 +240,10 @@ def run_collect(args, log_dir: str | Path = "logs") -> int:
             coins, notes_prefix = _select_by_volume(args, client)
         session_factory = sessionmaker(bind=create_engine(url, pool_pre_ping=True), expire_on_commit=False)
         if dashboard_supported(sys.stdout):
-            ui = TerminalDashboard(handlers[0], visible=not args.no_dashboard)
+            # "i" opens the data overview: its own session and API client, loaded only while open.
+            overview = InventoryView(functools.partial(
+                load_inventory, session_factory, HyperliquidMarketClient(max_retries=2, min_interval_s=0.2)))
+            ui = TerminalDashboard(handlers[0], visible=not args.no_dashboard, inventory=overview)
         collector = MarketDataCollector(
             coins, args.channels, session_factory, client,
             duration_s=args.hours * 3600,
