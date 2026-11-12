@@ -171,6 +171,8 @@ class MarketDataCollector:
         ui: Any = None,
         ui_interval_s: float = 1.0,
         disk_guard: Any = None,
+        status_writer: Any = None,
+        quotes: Any = None,
     ) -> None:
         unknown = [c for c in channels if c not in DATA_CHANNELS]
         if unknown:
@@ -212,6 +214,11 @@ class MarketDataCollector:
         self.stopped_for_low_disk = False   # set when the disk guard ended the run (the CLI exits 4)
         self._ui = ui                      # optional live display: ui.tick(CollectorSnapshot)
         self._ui_interval_s = ui_interval_s
+        # Headless live view: .maybe_write(snapshot_fn, quotes, now) every loop tick (it decides when a
+        # write is due); `quotes` is the QuoteInfo stored in the file for `watch`. The status tick
+        # hands it this process's cpu/memory via .set_process(cpu_pct, rss_mb) if it has one.
+        self._status_writer = status_writer
+        self._quotes = quotes
         self._coin_bbo: dict[str, int] = {}
         self._coin_trades: dict[str, int] = {}
         self._started_ms: int | None = None
@@ -395,6 +402,15 @@ class MarketDataCollector:
             self._ui = None
             logger.exception("dashboard update failed and was closed; collection continues")
 
+    def _write_status_file(self) -> None:
+        if self._status_writer is None:
+            return
+        try:
+            self._status_writer.maybe_write(self.snapshot, self._quotes, time.monotonic())
+        except Exception:  # noqa: BLE001 - the status file must never stop collection
+            logger.exception("status file update failed and was disabled; collection continues")
+            self._status_writer = None
+
     def _wait(self) -> None:
         """Block until stop or the duration elapses, logging status periodically."""
         start = time.monotonic()
@@ -412,7 +428,8 @@ class MarketDataCollector:
                 if now >= next_ui:
                     self._tick_ui()
                     next_ui = now + self._ui_interval_s if self._ui is not None else float("inf")
-                wake = min(deadline, next_status, next_ui, now + WRITER_CHECK_INTERVAL_S)
+                self._write_status_file()
+                wake = min(deadline, next_status, next_ui, now + self._tick_s())
                 if self._stop.wait(max(0.0, wake - now)):
                     break
                 if time.monotonic() >= next_status:
@@ -425,6 +442,13 @@ class MarketDataCollector:
         finally:
             self._stop.set()
             self._close_ui()  # restore the terminal so the shutdown log is visible
+
+    def _tick_s(self) -> float:
+        """Longest sleep between loop iterations: the writer check, or the status file's period."""
+        every = getattr(self._status_writer, "every_s", None)
+        if isinstance(every, (int, float)) and every > 0:
+            return min(WRITER_CHECK_INTERVAL_S, every / 2)
+        return WRITER_CHECK_INTERVAL_S
 
     def _close_ui(self) -> None:
         close = getattr(self._ui, "close", None)
@@ -465,6 +489,12 @@ class MarketDataCollector:
         from research.marketdata.dashboard import rss_mb   # lazy: dashboard imports this module
 
         mem = rss_mb()
+        set_process = getattr(self._status_writer, "set_process", None)
+        if set_process is not None:   # `watch` shows the collector's own cpu/memory, not its own
+            try:
+                set_process(cpu_pct, mem)
+            except Exception:  # noqa: BLE001 - display data only
+                logger.exception("status file process numbers not updated")
         logger.info(
             "status: %s queued=%d quarantined=%d dropped_unattributed=%d "
             "reconnects=%d connection_id=%s cpu=%.1f%% mem=%s",

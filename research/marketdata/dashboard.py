@@ -25,6 +25,7 @@ from research.marketdata.collector import CollectorSnapshot
 if False:  # pragma: no cover - typing only
     from research.marketdata.inventory import InventoryView
     from research.marketdata.stablecoins import QuoteInfo
+    from research.marketdata.status_file import RemoteExtras
 from research.marketdata.stablecoins import is_spot
 from research.marketdata.units import PX_SCALE, from_fixed
 
@@ -110,6 +111,26 @@ class Extras:
     errors: int = 0
 
 
+@dataclass(frozen=True)
+class RemoteFrame:
+    """What ``watch`` hands the dashboard instead of a live snapshot: a snapshot rebuilt from the
+    collector's status file, with the COLLECTOR's cpu/memory/events (not this process's) and, when
+    the file is too old, its age."""
+    snap: CollectorSnapshot
+    quotes: "QuoteInfo | None"
+    extras: "RemoteExtras"
+    stale_age_s: float | None = None
+
+
+def render_message(message: str, *, width: int, height: int, color: bool,
+                   glyphs: dict[str, str]) -> list[str]:
+    """A frame that is only a message (e.g. ``watch`` before the status file exists)."""
+    lines = [_line(_rule(f"hl collector {glyphs['sep']} watch", width, YELLOW), width, color), "",
+             _line([(f" {message}", YELLOW)], width, color), ""]
+    lines.append(_line([(f" [q] quit", DIM)], width, color))
+    return lines[:max(1, height)]
+
+
 def _usdc_mid(coin: str, mid: float, quotes, by_coin) -> str:
     """``mid`` in USDC: unchanged for USDC-priced coins, times the stablecoin/USDC pair's live mid
     otherwise ("-" until that pair has a book). Display only; stored prices stay raw."""
@@ -125,8 +146,10 @@ def _usdc_mid(coin: str, mid: float, quotes, by_coin) -> str:
 
 def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height: int = 40,
            color: bool = True, glyphs: dict[str, str] = UNICODE_GLYPHS, offset: int = 0,
-           quotes: "QuoteInfo | None" = None) -> list[str]:
-    """Screen lines for one frame."""
+           quotes: "QuoteInfo | None" = None, stale_age_s: float | None = None,
+           remote: bool = False) -> list[str]:
+    """Screen lines for one frame. ``remote``: drawn by ``watch`` from a status file (key hints differ);
+    ``stale_age_s``: the status file's age when it is too old, shown as a red ``STALE`` title."""
     dot, sep = glyphs["dot"], glyphs["sep"]
     now_s = snap.now_ms / 1000
     elapsed = snap.elapsed_s
@@ -138,6 +161,8 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
         state, state_style = "STARTING", YELLOW
     lines: list[list[Segment]] = []
     run = f"run {snap.run_id}" if snap.run_id is not None else "run -"
+    if stale_age_s is not None:
+        state, state_style = f"STALE {fmt_duration(stale_age_s)}", RED
     lines.append(_rule(f"hl collector {sep} {run} {sep} {state}", width, state_style))
 
     # progress
@@ -259,8 +284,10 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
     outages = snap.outages + (1 if snap.down_since_ms is not None else 0)
     lines.append(_rule(f"{extras.errors} errors {sep} {outages} outages {sep} {fmt_duration(elapsed)}",
                        width, bar))
-    lines.append([(f" [d] hide dashboard   [i] data in the database   [{glyphs['updown']}/PgUp/PgDn] scroll"
-                   f"   [Ctrl+C] stop", DIM)])
+    hints = (f" [i] data in the database   [{glyphs['updown']}/PgUp/PgDn] scroll   [q] quit" if remote else
+             f" [d] hide dashboard   [i] data in the database   [{glyphs['updown']}/PgUp/PgDn] scroll"
+             f"   [Ctrl+C] stop")
+    lines.append([(hints, DIM)])
     return [_line(segs, width, color) for segs in lines]
 
 
@@ -418,9 +445,10 @@ class TerminalDashboard:
         self._cpu_pct: float | None = None
 
     # ui protocol
-    def tick(self, source: CollectorSnapshot | Callable[[], CollectorSnapshot]) -> None:
+    def tick(self, source: "CollectorSnapshot | RemoteFrame | str | Callable[[], CollectorSnapshot | RemoteFrame | str]") -> None:
         """Poll keys; redraw at once after a key, else at most every ``redraw_interval_s``.
-        ``source`` may be a zero-argument callable, so the snapshot is only built when drawn."""
+        ``source`` may be a zero-argument callable, so the snapshot is only built when drawn. It may
+        also give a ``RemoteFrame`` (``watch``: collector-side numbers) or a plain message string."""
         if self._closed:
             return
         if not self._started:
@@ -460,19 +488,35 @@ class TerminalDashboard:
         if not self._shown or (not changed and now - self._last_draw < self._redraw_interval_s):
             return
         self._last_draw = now
-        snap = source() if callable(source) else source
-        self._offset = clamp_offset(self._offset, len(snap.coins), page)
-        rates = self._rates(snap)
-        with self._events.lock:   # other threads append under the handler lock
-            events = tuple(self._events.events)
-        extras = Extras(rates, self._cpu(), rss_mb(), events, self._events.errors)
-        lines = render(snap, extras, width=max(40, width - 1), height=height, color=self._color,
-                       glyphs=self._glyphs, offset=self._offset, quotes=self._quotes)
+        frame = source() if callable(source) else source
+        if isinstance(frame, str):
+            lines = render_message(frame, width=max(40, width - 1), height=height, color=self._color,
+                                   glyphs=self._glyphs)
+        else:
+            lines = self._frame_lines(frame, width, height, page)
         if self._inventory_open:
             self._seen_version = self._inventory.version
             lines = self._inventory.render(width=max(40, width - 1), height=height,
                                            glyphs=self._glyphs, color=self._color, status=lines[:4])
         self._write("\x1b[H" + "\x1b[K\n".join(lines) + "\x1b[K\x1b[J")
+
+    def _frame_lines(self, frame: "CollectorSnapshot | RemoteFrame", width: int, height: int,
+                     page: int) -> list[str]:
+        remote = isinstance(frame, RemoteFrame)
+        snap = frame.snap if remote else frame
+        self._offset = clamp_offset(self._offset, len(snap.coins), page)
+        if remote:   # the collector's numbers; rates on the collector's clock (the file ticks slowly)
+            extras = Extras(self._rates(snap, snap.now_ms / 1000), frame.extras.cpu_pct,
+                            frame.extras.rss_mb, frame.extras.events, frame.extras.errors)
+            quotes, stale = frame.quotes, frame.stale_age_s
+        else:
+            with self._events.lock:   # other threads append under the handler lock
+                events = tuple(self._events.events)
+            extras = Extras(self._rates(snap), self._cpu(), rss_mb(), events, self._events.errors)
+            quotes, stale = self._quotes, None
+        return render(snap, extras, width=max(40, width - 1), height=height, color=self._color,
+                      glyphs=self._glyphs, offset=self._offset, quotes=quotes, stale_age_s=stale,
+                      remote=remote)
 
     def close(self) -> None:
         if self._closed:
@@ -539,8 +583,8 @@ class TerminalDashboard:
         except Exception:  # noqa: BLE001 - a broken terminal must not stop collection
             pass
 
-    def _rates(self, snap: CollectorSnapshot) -> dict[str, float]:
-        now = time.monotonic()
+    def _rates(self, snap: CollectorSnapshot, now: float | None = None) -> dict[str, float]:
+        now = time.monotonic() if now is None else now
         counts = {c.coin: c.bbo_count for c in snap.coins}
         self._history.append((now, counts))
         while len(self._history) > 1 and now - self._history[0][0] > RATE_WINDOW_S:
@@ -549,7 +593,7 @@ class TerminalDashboard:
         span = now - then
         if span <= 0:
             return {}
-        return {coin: (n - old.get(coin, 0)) / span for coin, n in counts.items()}
+        return {coin: max(0.0, (n - old.get(coin, 0)) / span) for coin, n in counts.items()}
 
     def _cpu(self) -> float | None:
         wall, cpu = time.monotonic(), time.process_time()
@@ -568,5 +612,5 @@ def dashboard_supported(stream: TextIO) -> bool:
         return False
 
 
-__all__ = ["Extras", "TerminalDashboard", "dashboard_supported", "render", "fmt_duration",
+__all__ = ["Extras", "RemoteFrame", "TerminalDashboard", "render_message", "dashboard_supported", "render", "fmt_duration",
            "fmt_price", "rss_mb"]

@@ -27,9 +27,16 @@ from sqlalchemy.orm import sessionmaker
 from research.data.hl_market_client import HyperliquidMarketClient
 from research.marketdata.collector import MarketDataCollector
 from research.marketdata.diskguard import DiskGuard
-from research.marketdata.dashboard import TerminalDashboard, dashboard_supported, glyphs_for, windows_key
+from research.marketdata.dashboard import (
+    EventBuffer, Extras, FOOTER_ROWS, HEADER_ROWS, RemoteFrame, TerminalDashboard, dashboard_supported,
+    glyphs_for, render, windows_key,
+)
 from research.marketdata.inventory import InventoryView, load_inventory, print_plain, run_viewer
 from research.marketdata.stablecoins import resolve_quotes
+from research.marketdata.status_file import (
+    DEFAULT_PATH as DEFAULT_STATUS_FILE, STALE_AFTER_S, StatusFileWriter, extras_from_json,
+    read_status_file, snapshot_from_json,
+)
 from research.marketdata.parsers import DATA_CHANNELS
 from research.marketdata.assets import NoAvailableCoins, find_unavailable, sync_perp_assets
 from research.marketdata.selection import SelectionRow, read_selection, write_selection
@@ -248,6 +255,10 @@ def add_collect_parser(subparsers) -> None:
                         "it is never drawn when output is not an interactive terminal")
     p.add_argument("--exclude", type=_coin_list, default=None,
                    help="with --by-volume: comma-separated perp names never to pick")
+    p.add_argument("--status-file", default=DEFAULT_STATUS_FILE, metavar="PATH",
+                   help="write the live state here every 2 s for `research.cli watch` (also when no "
+                        f"dashboard is shown, e.g. a headless server); default {DEFAULT_STATUS_FILE}, "
+                        "'' disables")
     when = p.add_mutually_exclusive_group(required=True)
     when.add_argument("--hours", type=_hours,
                       help=f"how long to collect (hours, > 0, at most {MAX_HOURS:g} = 31 days)")
@@ -493,6 +504,8 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
     handlers = _setup_logging(log_dir / f"collect_{stamp}.log")
     ui = None
     low_disk = False
+    events = None
+    status_writer = None
     try:
         if args.until is not None:
             logger.info("collecting until %s UTC (%.1f h)", f"{args.until:%Y-%m-%d %H:%M}", duration_s / 3600)
@@ -530,6 +543,13 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             ui = TerminalDashboard(handlers[0], visible=not args.no_dashboard, inventory=overview,
                                    quotes=quotes)
         collector_extra = {}
+        status_path = getattr(args, "status_file", DEFAULT_STATUS_FILE)
+        if status_path:   # written headless too: `watch` draws the same dashboard from this file
+            events = EventBuffer()   # recent WARNING+ lines for the file (the log file has them all)
+            logging.getLogger().addHandler(events)
+            status_writer = StatusFileWriter(status_path, events=events)
+            collector_extra["status_writer"] = status_writer
+            collector_extra["quotes"] = quotes
         if from_file:   # a restart skips coins delisted since the selection; a first start is strict
             collector_extra["asset_sync"] = functools.partial(sync_perp_assets, skip_unavailable=True)
         collector = MarketDataCollector(
@@ -561,6 +581,10 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
         if ui is not None:
             ui.close()   # restore the terminal before anything else is printed
         root = logging.getLogger()
+        if events is not None:
+            root.removeHandler(events)
+        if status_writer is not None:
+            status_writer.close()   # the last state reaches the file (watch then shows it STALE)
         for handler in handlers:
             root.removeHandler(handler)
             handler.close()
@@ -570,3 +594,127 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
                      "until space is freed", run_id, EXIT_DISK_LOW)
         raise SystemExit(EXIT_DISK_LOW)
     return run_id
+
+
+# -- watch: the dashboard of a headless collector, drawn from its status file ---------------------
+
+def add_watch_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "watch", help="live dashboard of a running collector, read from its status file "
+                      "(works over SSH; the collector need not show a dashboard)")
+    p.add_argument("--status-file", default=DEFAULT_STATUS_FILE, metavar="PATH",
+                   help=f"the collector's --status-file (default {DEFAULT_STATUS_FILE})")
+
+
+class StatusWatcher:
+    """Callable for ``TerminalDashboard.tick``: the latest ``RemoteFrame`` from the status file, or a
+    message string. Reads the file at most once per ``min_interval_s``; a missing or half-written
+    file keeps the previous good frame (or a message) and is simply read again later."""
+
+    def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time,
+                 monotonic: Callable[[], float] = time.monotonic, min_interval_s: float = 1.0) -> None:
+        self.path = Path(path)
+        self._clock = clock
+        self._monotonic = monotonic
+        self._min_interval_s = min_interval_s
+        self._read_at = float("-inf")
+        self._written_at_ms: float | None = None
+        self._parsed: tuple | None = None     # (snapshot, quotes, extras) of the last good file
+        self._message = "no status file yet"
+
+    def __call__(self) -> RemoteFrame | str:
+        now = self._monotonic()
+        if now - self._read_at >= self._min_interval_s:
+            self._read_at = now
+            self._refresh()
+        if self._parsed is None:
+            return self._message
+        snap, quotes, extras = self._parsed
+        age = self._clock() - self._written_at_ms / 1000
+        return RemoteFrame(snap, quotes, extras, age if age > STALE_AFTER_S else None)
+
+    def _refresh(self) -> None:
+        doc = read_status_file(self.path)
+        if doc is None:
+            if self._parsed is None:
+                self._message = (f"status file {self.path} unreadable, retrying" if self.path.exists()
+                                 else f"no status file yet ({self.path}): is the collector running?")
+            return
+        try:
+            snap, quotes = snapshot_from_json(doc)
+            parsed = (snap, quotes, extras_from_json(doc))
+            written_at = float(doc["written_at"])
+        except (KeyError, TypeError, ValueError):
+            if self._parsed is None:
+                self._message = f"{self.path} is not a collector status file; waiting"
+            return
+        self._parsed, self._written_at_ms = parsed, written_at
+
+
+def _overview_view(environ=None) -> InventoryView:
+    """InventoryView for the `i` key: reads MARKET_DATA_DATABASE_URL only when opened; without the
+    variable it shows a message instead of loading."""
+    url = (os.environ if environ is None else environ).get(DB_URL_ENV)
+    if not url:
+        def missing(**_kw):
+            raise RuntimeError(f"{DB_URL_ENV} is not set: no database overview here")
+        return InventoryView(missing)
+    built: dict = {}
+
+    def load(**kw):   # engine and API client are built on first use (nothing connects at startup)
+        if not built:
+            built["factory"] = sessionmaker(bind=create_engine(url, pool_pre_ping=True),
+                                            expire_on_commit=False)
+            built["client"] = HyperliquidMarketClient(max_retries=2, min_interval_s=0.2)
+        return load_inventory(built["factory"], built["client"], **kw)
+    return InventoryView(load)
+
+
+_QUIT_KEYS = ("q", "Q", "\x1b", "\x03")
+
+
+def run_watch(args, *, stream=None, key_source: Callable[[], str | None] = windows_key,
+              size: Callable[[], tuple[int, int]] | None = None,
+              source: Callable[[], "RemoteFrame | str"] | None = None, view: InventoryView | None = None,
+              poll_s: float = 0.2, redraw_interval_s: float = 1.0,
+              sleep: Callable[[float], None] = time.sleep) -> int:
+    """Draw the collector's dashboard from its status file until q/Esc/Ctrl+C. Keys are polled every
+    ``poll_s`` (0.2 s); the file is read and the screen redrawn about once a second. Not a terminal:
+    print one plain frame and return (exit code 1 if there is no readable status file)."""
+    stream = stream or sys.stdout
+    source = source or StatusWatcher(args.status_file or DEFAULT_STATUS_FILE)
+    if not dashboard_supported(stream):
+        frame = source()
+        if isinstance(frame, str):
+            print(frame, file=stream)
+            return 1
+        ex = frame.extras
+        lines = render(frame.snap, Extras({}, ex.cpu_pct, ex.rss_mb, ex.events, ex.errors),
+                       width=shutil.get_terminal_size((120, 40)).columns,
+                       height=len(frame.snap.coins) + HEADER_ROWS + FOOTER_ROWS, color=False,
+                       glyphs=glyphs_for(stream), quotes=frame.quotes, stale_age_s=frame.stale_age_s,
+                       remote=True)
+        print("\n".join(line.rstrip() for line in lines), file=stream)
+        return 0
+    quit_requested = False
+
+    def keys() -> str | None:
+        nonlocal quit_requested
+        key = key_source()
+        if key in _QUIT_KEYS:
+            quit_requested = True
+            return None
+        return key
+
+    dash = TerminalDashboard(None, stream=stream, key_source=keys, size=size,
+                             redraw_interval_s=redraw_interval_s, inventory=view if view is not None else _overview_view())
+    try:
+        while not quit_requested:
+            dash.tick(source)
+            if not quit_requested:
+                sleep(poll_s)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        dash.close()
+    return 0

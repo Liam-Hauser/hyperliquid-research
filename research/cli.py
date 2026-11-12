@@ -17,7 +17,8 @@ from research.engine.simulation import SimulationEngine
 from research.ideas.base import Idea
 from research.ideas.simple_quoter import SimpleQuoterIdea
 from research.marketdata.collect_cli import (
-    add_collect_parser, add_export_parser, add_inventory_parser, run_collect, run_export, run_inventory,
+    add_collect_parser, add_export_parser, add_inventory_parser, add_watch_parser, run_collect, run_export,
+    run_inventory, run_watch,
 )
 from research.reporting.report import write_report
 from research.timeutil import parse_date_ms as _parse_date_ms
@@ -76,6 +77,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     add_collect_parser(subparsers)
     add_inventory_parser(subparsers)
     add_export_parser(subparsers)
+    add_watch_parser(subparsers)
 
     return parser
 
@@ -132,6 +134,11 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.command == "export":
         run_export(args)
+        return
+    if args.command == "watch":
+        code = run_watch(args)
+        if code:
+            raise SystemExit(code)
         return
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     # Created once and reused across every session this invocation opens --
