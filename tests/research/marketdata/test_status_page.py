@@ -60,8 +60,9 @@ def test_html_shows_state_numbers_and_coin_rows():
     assert "123 GB" in html                                             # disk free
     assert "3.2%" in html or "3.3%" in html                             # collector cpu
     assert "412 MB" in html                                             # collector memory
-    for coin in ("BTC", "xyz:NVDA", "@230"):
-        assert coin in html or "USDH/USDC" in html
+    for coin in ("BTC", "xyz:NVDA", "USDH/USDC"):      # @230 is shown by its label
+        assert f"&nbsp;{coin}" in html or f"</span> {coin}</td>" in html
+    assert ">@230<" not in html and "</span> @230</td>" not in html
     assert "73748" in html and "73749" in html                          # bid, ask
     assert "USDH" in html                                               # stable column
     assert "5,000" in html                                              # bbo count
@@ -77,8 +78,7 @@ def test_html_uses_stablecoin_labels_and_converts_to_usdc():
     html = render_status_html(make_doc(snap), 1.0)
     assert "USDH/USDC" in html and ">@230<" not in html
     assert "mid USDC" in html
-    assert "231" in html and "231" in html          # mid in the pair's quote currency
-    assert "<td>231</td>" in html and "<td>231</td>" in html
+    assert html.count("<td>231</td>") == 2           # mid, and mid USDC (the pair trades at 1.0)
 
 
 def test_html_stablecoin_pairs_are_listed_last():
@@ -172,11 +172,45 @@ def test_rate_tracker_averages_over_its_window_and_is_bounded():
         t.update(snap(3_000, 20))
     assert len(t._history) <= 3
     t.update(snap(15_000, 300))
-    r = t.update(snap(20_000, 400))                             # old points fall out of the window
-    assert r["BTC"] == pytest.approx((400 - 300) / 5)
-    assert len(t._history) == 2
+    r = t.update(snap(20_000, 400))                  # baseline: the newest point at/beyond the window
+    assert r["BTC"] == pytest.approx((400 - 20) / 17)
+    t.update(snap(30_000, 500))                      # 20 000 is now the baseline
+    assert t.update(snap(31_000, 520))["BTC"] == pytest.approx((520 - 400) / 11)
+    assert len(t._history) <= 4
     t.update(snap(5_000, 1))                                    # collector restarted: clock went back
     assert len(t._history) == 1
+
+
+def test_rate_tracker_at_the_pages_real_refresh_cadence():
+    t = RateTracker()                                            # default window = 10 s
+    snap = lambda ms, n: make_snap(1, now_ms=ms, coins=[CoinSnapshot("BTC", None, n, 0, None)])
+    assert t.update(snap(1_000_000, 0)) == {}                    # first request: no rate yet
+    now_ms, n = 1_000_000, 0
+    for gap_s in (10.2, 11.0, 12.0, 10.0, 10.5, 10.1):           # refresh + load time, +/- jitter
+        now_ms += int(gap_s * 1000)
+        n += int(gap_s * 40)                                     # 40 bbo/s
+        assert t.update(snap(now_ms, n))["BTC"] == pytest.approx(40.0, rel=0.01)
+    assert len(t._history) <= 3
+
+
+def test_first_request_shows_dashes_not_zero_rates():
+    html = render_status_html(make_doc(), 1.0, rates={})
+    assert "bbo/s" in html and "<td>0.0</td>" not in html
+    assert html.count("<td>-</td>") >= 3
+
+
+def test_server_page_shows_real_rates_across_refreshes(tmp_path):
+    srv = make_server("127.0.0.1", 0, tmp_path / "s.json")
+    try:
+        def doc(now_ms, n):
+            snap = make_snap(1, now_ms=now_ms, coins=[CoinSnapshot("BTC", None, n, 0, None)])
+            return make_doc(snap)
+        first = srv.page(doc(1_000_000, 100))
+        assert "<td>0.0</td>" not in first and "bbo/s" in first
+        second = srv.page(doc(1_011_000, 100 + 11 * 25))
+        assert "<td>25.0</td>" in second
+    finally:
+        srv.server_close()
 
 
 # -- the server ------------------------------------------------------------------------------------
@@ -302,6 +336,37 @@ def test_server_does_not_log_requests(served, capsys):
     fetch(base + "/nope")
     out = capsys.readouterr()
     assert out.out == "" and out.err == ""
+
+
+def test_missing_or_invalid_write_time_is_stale_not_running(tmp_path):
+    srv = make_server("127.0.0.1", 0, tmp_path / "s.json")
+    try:
+        for bad in ("missing", None, "soon", float("nan"), float("inf")):
+            doc = make_doc()
+            if bad == "missing":
+                del doc["written_at"]
+            else:
+                doc["written_at"] = bad
+            html = srv.page(doc)
+            assert "STALE" in html and "st-red" in html and "status time unknown" in html, bad
+            assert "RUNNING" not in html, bad
+        assert "RUNNING" in srv.page(make_doc())
+    finally:
+        srv.server_close()
+    assert "status time unknown" in render_status_html(make_doc(), None)
+    assert "STALE" in render_status_html(make_doc(), float("nan"))
+
+
+def test_server_bind_does_no_reverse_dns(tmp_path, monkeypatch):
+    def no_dns(*a, **k):
+        raise AssertionError("getfqdn (reverse DNS) must not be called")
+    monkeypatch.setattr(socket, "getfqdn", no_dns)
+    srv = make_server("127.0.0.1", 0, tmp_path / "s.json")
+    try:
+        assert srv.server_name == "127.0.0.1"
+        assert srv.server_port == srv.server_address[1] != 0
+    finally:
+        srv.server_close()
 
 
 def test_server_threads_are_daemons_and_reuse_is_safe(tmp_path):

@@ -18,6 +18,7 @@ import collections
 import html as _html
 import ipaddress
 import json
+import math
 import logging
 import os
 import socket
@@ -63,8 +64,10 @@ def allowed_bind(host: str) -> bool:
 # -- bbo/s (the file holds counters, not rates) -------------------------------------------------------
 
 class RateTracker:
-    """bbo/s per coin over the last ``window_s`` seconds of the COLLECTOR's clock (``snap.now_ms``),
-    built from the snapshots the page has seen. Bounded: a stale file that is read again and again
+    """bbo/s per coin over at least the last ``window_s`` seconds of the COLLECTOR's clock
+    (``snap.now_ms``), built from the snapshots the page has seen (the baseline is the newest point
+    at or beyond the window, so a page that refreshes every ``window_s`` still has one; the first
+    request has none and gets ``{}``). Bounded: a stale file that is read again and again
     replaces its own newest point instead of adding one."""
 
     def __init__(self, window_s: float = RATE_WINDOW_S) -> None:
@@ -83,7 +86,9 @@ class RateTracker:
                 h[-1] = (h[-1][0], counts)
             else:
                 h.append((now, counts))
-            while len(h) > 1 and now - h[0][0] > self.window_s:
+            # Keep the newest point that is at least window_s old (the baseline), drop older ones:
+            # a page refreshed every ~10 s must still find its previous point, never evict it.
+            while len(h) > 1 and now - h[1][0] >= self.window_s:
                 h.popleft()
             then, old = h[0]
         span = now - then
@@ -148,7 +153,9 @@ def _card(label: str, value: str, cls: str = "") -> str:
 
 def _state(snap: CollectorSnapshot, age_s: float | None) -> tuple[str, str, str]:
     """(label, css class, detail) of the collector."""
-    if age_s is not None and age_s > STALE_AFTER_S:
+    if age_s is None or not math.isfinite(age_s):
+        return "STALE", "st-red", "status time unknown: the status file has no valid write time"
+    if age_s > STALE_AFTER_S:
         return (f"STALE {fmt_duration(age_s)}", "st-red",
                 f"status file last written {fmt_duration(age_s)} ago: the collector is not running "
                 f"(or its status file is not being updated)")
@@ -166,7 +173,8 @@ def _fmt_rate(rate: float | None) -> str:
 def render_status_html(status: dict | None, age_s: float | None,
                        rates: dict[str, float] | None = None) -> str:
     """The whole page for one status document (``None``: no file yet) whose age is ``age_s``.
-    ``rates`` (coin -> bbo/s) adds a bbo/s column when given. Pure: no clock, no I/O. Every piece of
+    ``rates`` (coin -> bbo/s) adds a bbo/s column when given ("-" for a coin without a rate yet).
+    ``age_s`` None with a document means the write time is unknown: shown as STALE. Pure: no clock, no I/O. Every piece of
     text from the document is HTML-escaped."""
     if status is None:
         return _message_page("no status file yet: is the collector running?")
@@ -240,7 +248,7 @@ def render_status_html(status: dict | None, age_s: float | None,
             f'{_e(msg)}</li>' for stamp, level, msg in extras.events[-EVENT_LINES:]) + "</ul>")
     else:
         out.append('<div class="d">none</div>')
-    age = "" if age_s is None else f" &middot; file age {_e(fmt_duration(age_s))}"
+    age = "" if age_s is None or not math.isfinite(age_s) else f" &middot; file age {_e(fmt_duration(age_s))}"
     out.append(f'<footer>read-only &middot; refreshes every {REFRESH_S} s{age}</footer>')
     return _page("".join(out), f"hl collector {label}")
 
@@ -276,7 +284,7 @@ def _coin_table(snap: CollectorSnapshot, quotes, rates: dict[str, float] | None)
         if convert:
             cells.append(f"<td>{_e(usdc)}</td>")
         if rates is not None:
-            cells.append(f"<td>{_fmt_rate(rates.get(c.coin, 0.0))}</td>")
+            cells.append(f"<td>{_fmt_rate(rates.get(c.coin))}</td>")
         cells += [f"<td>{c.bbo_count:,}</td>", f"<td>{c.trade_count:,}</td>",
                   f'<td class="{"y" if health == "y" else ""}">{"-" if age is None else _e(fmt_duration(age))}</td>']
         rows.append("<tr>" + "".join(cells) + "</tr>")
@@ -348,13 +356,22 @@ class _StatusServer(ThreadingHTTPServer):
     status_file: Path
     rates: RateTracker
 
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind calls socket.getfqdn(host): a reverse DNS lookup that can stall for
+        # seconds at startup on a Tailscale address. The name is only informational here.
+        self.socket.bind(self.server_address)
+        self.server_address = self.socket.getsockname()
+        self.server_name = str(self.server_address[0])
+        self.server_port = self.server_address[1]
+
     def page(self, status: dict | None) -> str:
         """HTML for ``status`` using its age on this machine's clock."""
         age = None
         rates = None
         if status is not None:
             try:
-                age = max(0.0, time.time() - float(status["written_at"]) / 1000)
+                raw = time.time() - float(status["written_at"]) / 1000
+                age = max(0.0, raw) if math.isfinite(raw) else None    # max() would turn nan into 0
                 rates = self.rates.update(snapshot_from_json(status)[0])
             except (KeyError, TypeError, ValueError, IndexError):
                 age = None
