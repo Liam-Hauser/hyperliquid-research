@@ -173,7 +173,9 @@ class DailyFileHandler(logging.FileHandler):
         super().emit(record)
 
     def _prune(self) -> None:
-        files = sorted(self._base.parent.glob(f"{self._base.stem}.*{self._base.suffix}"))
+        # The new day's file is not created yet (the stream opens lazily): count it among the kept ones.
+        files = sorted({*self._base.parent.glob(f"{self._base.stem}.*{self._base.suffix}"),
+                        Path(self.baseFilename)})
         for old in files[:-self._keep_days] if len(files) > self._keep_days else []:
             try:
                 old.unlink()
@@ -394,6 +396,8 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
     handlers = _setup_logging(log_dir / f"collect_{stamp}.log")
     ui = None
     try:
+        if args.until is not None:
+            logger.info("collecting until %s UTC (%.1f h)", f"{args.until:%Y-%m-%d %H:%M}", duration_s / 3600)
         client = HyperliquidMarketClient(max_retries=5, min_interval_s=0.2)
         coins, notes_prefix = args.coins, ""
         if args.by_volume is not None:
