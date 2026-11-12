@@ -96,7 +96,7 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
     """Screen lines for one frame."""
     dot, sep = glyphs["dot"], glyphs["sep"]
     now_s = snap.now_ms / 1000
-    elapsed = (snap.now_ms - snap.started_ms) / 1000 if snap.started_ms else 0.0
+    elapsed = snap.elapsed_s
     if snap.connected:
         state, state_style = "RUNNING", GREEN
     elif snap.down_since_ms is not None:
@@ -286,12 +286,19 @@ def windows_key() -> str | None:
         import msvcrt
     except ImportError:
         return None
-    if msvcrt.kbhit():
-        return msvcrt.getwch()
-    return None
+    if not msvcrt.kbhit():
+        return None
+    key = msvcrt.getwch()
+    if key in ("\x00", "\xe0"):   # function/arrow keys arrive as a prefix + code (F10 = "\x00" "D")
+        msvcrt.getwch()
+        return None
+    return key
 
 
 # -- events from the log ------------------------------------------------------------------------
+
+_CONTROL_TO_SPACE = {i: " " for i in [*range(32), 127]}
+
 
 class EventBuffer(logging.Handler):
     """Keeps the last few WARNING+ records for the events box and counts ERROR+ records.
@@ -314,7 +321,9 @@ class EventBuffer(logging.Handler):
         if msg.startswith(self.SKIP_PREFIXES):
             return
         stamp = time.strftime("%H:%M:%S", time.gmtime(record.created))
-        self.events.append((stamp, record.levelno, msg.splitlines()[0] if msg else ""))
+        first = msg.split("\n", 1)[0]
+        # No raw control characters (exchange-supplied text could carry ESC or CR) on the screen.
+        self.events.append((stamp, record.levelno, first.translate(_CONTROL_TO_SPACE)))
 
 
 # -- the terminal driver ------------------------------------------------------------------------
@@ -327,7 +336,8 @@ class TerminalDashboard:
 
     def __init__(self, console: logging.Handler | None = None, *, stream: TextIO | None = None,
                  key_source: Callable[[], str | None] = windows_key, color: bool = True,
-                 visible: bool = True, size: Callable[[], tuple[int, int]] | None = None) -> None:
+                 visible: bool = True, size: Callable[[], tuple[int, int]] | None = None,
+                 quick_edit_guard: bool = True) -> None:
         self._console = console
         self._console_level = console.level if console is not None else logging.NOTSET
         self._stream = stream or sys.stdout
@@ -338,6 +348,8 @@ class TerminalDashboard:
         self._started = False
         self._closed = False
         self._glyphs = glyphs_for(self._stream)
+        self._quick_edit_guard = quick_edit_guard
+        self._saved_input_mode: tuple[int, int] | None = None
         self._size = size or (lambda: tuple(shutil.get_terminal_size((110, 40))))
         self._events = EventBuffer()
         self._history: collections.deque[tuple[float, dict[str, int]]] = collections.deque()
@@ -351,6 +363,7 @@ class TerminalDashboard:
         if not self._started:
             self._started = True
             logging.getLogger().addHandler(self._events)
+            self._disable_quick_edit()
             if self._want_visible:
                 self._show()
         while (key := self._keys()) is not None:
@@ -360,7 +373,9 @@ class TerminalDashboard:
         if not self._shown:
             return
         width, height = self._size()
-        extras = Extras(rates, self._cpu(), rss_mb(), tuple(self._events.events), self._events.errors)
+        with self._events.lock:   # other threads append under the handler lock
+            events = tuple(self._events.events)
+        extras = Extras(rates, self._cpu(), rss_mb(), events, self._events.errors)
         lines = render(snap, extras, width=max(40, width - 1), height=height, color=self._color,
                        glyphs=self._glyphs)
         self._write("\x1b[H" + "\x1b[K\n".join(lines) + "\x1b[K\x1b[J")
@@ -369,9 +384,12 @@ class TerminalDashboard:
         if self._closed:
             return
         self._closed = True
-        if self._shown:
-            self._hide(announce=False)
-        logging.getLogger().removeHandler(self._events)
+        try:
+            if self._shown:
+                self._hide(announce=False)
+        finally:
+            logging.getLogger().removeHandler(self._events)
+            self._restore_quick_edit()
 
     # internals
     def _show(self) -> None:
@@ -382,11 +400,41 @@ class TerminalDashboard:
 
     def _hide(self, announce: bool = True) -> None:
         self._shown = False
-        self._write("\x1b[?25h\x1b[?1049l")                     # restore screen and cursor
-        if self._console is not None:
+        if self._console is not None:   # first: a Ctrl+C during the write below must not leave it muted
             self._console.setLevel(self._console_level)
+        self._write("\x1b[?25h\x1b[?1049l")                     # restore screen and cursor
         if announce:
             self._write("dashboard hidden -- press d to show it again\n")
+
+    def _disable_quick_edit(self) -> None:
+        """Classic cmd/conhost pauses all console output while text is selected (QuickEdit), which
+        would block the collector's main loop on a write; turn it off until close(). Windows
+        Terminal does not pause on selection; this is a no-op where it doesn't apply."""
+        if os.name != "nt" or not self._quick_edit_guard:
+            return
+        try:
+            import ctypes
+            kernel32 = ctypes.WinDLL("kernel32")
+            handle = kernel32.GetStdHandle(-10)               # stdin: QuickEdit is an input mode
+            mode = ctypes.c_uint32()
+            if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                return
+            quick_edit, extended = 0x0040, 0x0080
+            if mode.value & quick_edit and kernel32.SetConsoleMode(
+                    handle, (mode.value & ~quick_edit) | extended):
+                self._saved_input_mode = (handle, mode.value)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _restore_quick_edit(self) -> None:
+        saved, self._saved_input_mode = self._saved_input_mode, None
+        if saved is None:
+            return
+        try:
+            import ctypes
+            ctypes.WinDLL("kernel32").SetConsoleMode(saved[0], saved[1])
+        except Exception:  # noqa: BLE001
+            pass
 
     def _write(self, text: str) -> None:
         try:

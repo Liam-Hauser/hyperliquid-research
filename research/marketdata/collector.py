@@ -71,6 +71,7 @@ class CollectorSnapshot:
     run_id: int | None
     now_ms: int
     started_ms: int | None
+    elapsed_s: float             # on the same monotonic clock as the run's deadline
     duration_s: float
     channels: list[str]
     coins_requested: list[str]
@@ -190,10 +191,10 @@ class MarketDataCollector:
         self._notes_prefix = notes_prefix
         self._ui = ui                      # optional live display: ui.tick(CollectorSnapshot)
         self._ui_interval_s = ui_interval_s
-        self._ui_failed = False
         self._coin_bbo: dict[str, int] = {}
         self._coin_trades: dict[str, int] = {}
         self._started_ms: int | None = None
+        self._wait_start: float | None = None   # monotonic; the duration counts from here
         self._connected_since_ms: int | None = None
         self._down_since_ms: int | None = None
         self._outages = 0
@@ -326,6 +327,7 @@ class MarketDataCollector:
         ws = self._ws
         return CollectorSnapshot(
             run_id=self._run_id, now_ms=self._clock_ms(), started_ms=self._started_ms,
+            elapsed_s=(time.monotonic() - self._wait_start) if self._wait_start is not None else 0.0,
             duration_s=self._duration_s, channels=list(self._channels),
             coins_requested=list(self._coins), connected=self._connection_id is not None,
             connected_since_ms=self._connected_since_ms, down_since_ms=self._down_since_ms,
@@ -335,16 +337,20 @@ class MarketDataCollector:
         )
 
     def _tick_ui(self) -> None:
+        if self._ui is None:
+            return
         try:
             self._ui.tick(self.snapshot())
         except Exception:  # noqa: BLE001 - a display bug must never stop collection
-            if not self._ui_failed:
-                self._ui_failed = True
-                logger.exception("dashboard update failed; collection continues")
+            # Close it rather than leave a frozen frame that looks live over a muted console.
+            self._close_ui()
+            self._ui = None
+            logger.exception("dashboard update failed and was closed; collection continues")
 
     def _wait(self) -> None:
         """Block until stop or the duration elapses, logging status periodically."""
         start = time.monotonic()
+        self._wait_start = start
         deadline = start + self._duration_s
         next_status = start + self._status_every_s
         next_ui = start if self._ui is not None else float("inf")
@@ -357,7 +363,7 @@ class MarketDataCollector:
                     break
                 if now >= next_ui:
                     self._tick_ui()
-                    next_ui = now + self._ui_interval_s
+                    next_ui = now + self._ui_interval_s if self._ui is not None else float("inf")
                 wake = min(deadline, next_status, next_ui, now + WRITER_CHECK_INTERVAL_S)
                 if self._stop.wait(max(0.0, wake - now)):
                     break

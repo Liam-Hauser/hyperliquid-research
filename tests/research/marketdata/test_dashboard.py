@@ -15,7 +15,8 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 def snap(**kw):
     base = dict(
-        run_id=12, now_ms=3_600_000 + 1_000_000, started_ms=1_000_000, duration_s=86_400.0,
+        run_id=12, now_ms=3_600_000 + 1_000_000, started_ms=1_000_000, elapsed_s=3_600.0,
+        duration_s=86_400.0,
         channels=["bbo", "trades"], coins_requested=["BTC", "para:CRWD"], connected=True,
         connected_since_ms=1_000_000, down_since_ms=None, reconnects=0, outages=0, outage_ms=0,
         writer={"written": {"bbo": 1_204_331, "trades": 98_412}, "queued": 12, "quarantined": 0,
@@ -198,4 +199,54 @@ def test_ascii_fallback_when_the_terminal_encoding_lacks_the_glyphs():
     out = Cp1252()
     dash = TerminalDashboard(None, stream=out, key_source=Keys(), size=lambda: (110, 40))
     dash.tick(snap())
+    dash.close()
     assert "hl collector | run 12 | RUNNING" in ANSI.sub("", out.getvalue())
+
+
+def test_function_keys_never_toggle(monkeypatch):
+    import sys
+    import types
+
+    from research.marketdata import dashboard as d
+    pending = ["\x00", "D", "\xe0", "d", "d"]            # F10, Ctrl+F7-ish, then a real 'd'
+    fake = types.SimpleNamespace(kbhit=lambda: bool(pending), getwch=lambda: pending.pop(0))
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    assert d.windows_key() is None
+    assert d.windows_key() is None
+    assert d.windows_key() == "d"
+    assert d.windows_key() is None
+
+
+def test_close_restores_console_even_if_interrupted_mid_write():
+    class Interrupting(io.StringIO):
+        armed = False
+
+        def write(self, text):
+            if self.armed:
+                raise KeyboardInterrupt
+            return super().write(text)
+
+    out = Interrupting()
+    console = logging.StreamHandler(io.StringIO())
+    console.setLevel(logging.INFO)
+    dash = TerminalDashboard(console, stream=out, key_source=Keys(), size=lambda: (110, 40))
+    dash.tick(snap())
+    out.armed = True
+    try:
+        dash.close()
+    except KeyboardInterrupt:
+        pass
+    assert console.level == logging.INFO
+    assert dash._events not in logging.getLogger().handlers
+
+
+def test_event_messages_are_stripped_of_control_characters():
+    buf = EventBuffer()
+    record = logging.LogRecord("x", logging.WARNING, __file__, 1, "bad \x1b[2J\rtext\x07", None, None)
+    buf.emit(record)
+    assert buf.events[-1][2] == "bad  [2J text "
+
+
+def test_elapsed_comes_from_the_snapshot():
+    lines = plain(render(snap(elapsed_s=7_200.0), Extras({}), width=110, color=False))
+    assert "elapsed 2h00m / 24h00m" in "\n".join(lines)

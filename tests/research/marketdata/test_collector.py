@@ -949,11 +949,40 @@ def test_snapshot_counts_per_coin_outages_and_connection_state():
 
 
 def test_ui_ticks_while_running_and_a_failing_ui_never_stops_collection(caplog):
-    ui = RecordingUi(fail=True)
+    ui = RecordingUi()
     collector, tracker, *_ = make_collector([lambda ws: ws.connect(1_000)], ui=ui, ui_interval_s=0.01,
                                             duration_s=0.2)
+    collector.run()
+    assert len(ui.snaps) >= 3
+    failing = RecordingUi(fail=True)
+    collector, tracker, *_ = make_collector([lambda ws: ws.connect(1_000)], ui=failing,
+                                            ui_interval_s=0.01, duration_s=0.2)
     with caplog.at_level(logging.ERROR):
         collector.run()
-    assert len(ui.snaps) >= 3
     assert tracker.named("end_run")[0][3] == "shutdown"
     assert len([r for r in caplog.records if "dashboard" in r.getMessage()]) == 1   # logged once
+
+
+def test_failing_ui_is_closed_and_not_ticked_again():
+    class Failing:
+        def __init__(self):
+            self.ticks, self.closed = 0, 0
+
+        def tick(self, snap):
+            self.ticks += 1
+            raise RuntimeError("render bug")
+
+        def close(self):
+            self.closed += 1
+
+    ui = Failing()
+    collector, *_ = make_collector([lambda ws: ws.connect(1_000)], ui=ui, ui_interval_s=0.01, duration_s=0.15)
+    collector.run()
+    assert ui.ticks == 1 and ui.closed >= 1
+
+
+def test_snapshot_elapsed_uses_the_run_clock_not_wall_time():
+    collector, *_ = make_collector([lambda ws: ws.connect(1_000)], raise_after=KeyboardInterrupt())
+    assert collector.snapshot().elapsed_s == 0.0      # before run(): nothing elapsed
+    collector.run()
+    assert collector.snapshot().elapsed_s >= 0.0
