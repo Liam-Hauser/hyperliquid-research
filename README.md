@@ -136,12 +136,42 @@ the collector's CPU and memory, a row per coin (bid, ask, spread, mid, BBO updat
 the last message) and the latest warnings/errors. Green means healthy, yellow quiet or degraded (a coin
 silent for 5+ minutes, past outages), red broken (disconnected, writer errors). Press `d` to hide it or show
 it again; `--no-dashboard` starts it hidden. While hidden, nothing is drawn and the normal console log
-returns; the full log always goes to `logs/collect_<time>.log`. A redraw costs about 1 ms of CPU.
+returns; the full log always goes to `logs/collect_<time>.log`. A redraw costs a few ms of CPU.
 
-**Resource use** (measured 2026-11-12, 8 most liquid perps, ~40-70 messages/s): the collector uses about
-3% of one CPU core (about 0.2% of a 12-thread laptop) and ~70-100 MB of RAM, flat over time; Postgres adds
-about 2-3% of one core. Rows are committed in batches every 2 s, so a hard kill (power loss, `taskkill /f`)
-can lose up to the last 2 s of rows; Ctrl+C and a normal end lose nothing.
+Dashboard keys: `↑`/`↓` (or `j`/`k`), `PgUp`/`PgDn`, `Home`/`End` scroll the coin table when it doesn't fit;
+`i` opens the **data overview** (below) and `i` again returns; `d` hides/shows; Ctrl+C stops.
+
+**Data overview.** Per coin in the database: type, stablecoin, bbo and trade rows, first/last row, hours covered,
+number of gaps, and an hourly timeline (green collected, yellow partly, red gap, blank not collected) that
+scrolls sideways with `←`/`→` (`End` jumps back to the latest hours) and down with `↑`/`↓`/`PgUp`/`PgDn`; `r`
+refreshes. Open it with `i` during a collection, or on its own (read-only, safe while a collector runs):
+
+```
+python -m research.cli inventory
+```
+
+It only queries while open: coverage comes from the bookkeeping tables at once; exact row counts follow from one
+GROUP BY over `bbo`/`trades` (a few seconds of Postgres CPU on a large database). Closed, it runs nothing.
+
+**Stablecoins.** Native perps and most HIP-3 dexes settle in USDC; some HIP-3 dexes (flx, vntl, km: USDH; hyna:
+USDE; cash: USDT0) settle in another stablecoin, so their prices are in it. When such a coin is collected (with
+`bbo`), the collector automatically also collects that stablecoin's USDC spot pair (e.g. `@230` = USDH/USDC,
+stored as an ordinary `spot` asset) and the dashboard shows a `stable` column and a `mid USDC` column (the mid
+times the pair's live mid). **Stored prices are never converted**; to convert history, join a coin's rows with
+its pair's `bbo_frame`. Stablecoin pairs are always listed last. (As of 2026-11-12 every market on those dexes is
+delisted, so today all live perps are USDC-priced.)
+
+**Resource use** (measured 2026-11-12 on this laptop):
+
+| load | collector CPU (one core) | notes |
+|---|---|---|
+| 8 liquid perps, ~40-70 messages/s | ~3% | ~70-100 MB RAM, flat |
+| 150 perps by volume, ~630 rows/s, dashboard + overview opened mid-run | ~9% | write queue drains within seconds of the subscribe burst |
+
+Postgres adds roughly as much again. Rows are committed in batches every 2 s, so a hard kill (power loss,
+`taskkill /f`) can lose up to the last 2 s of rows; Ctrl+C and a normal end lose nothing. Hyperliquid allows 1000
+websocket subscriptions per IP; with bbo + trades each coin uses 3 (incl. the starting-book snapshot), so at most
+333 coins per run.
 
 Ctrl+C stops cleanly (buffered rows are flushed and every open row is closed). The run id is printed at the end.
 On Windows Ctrl+C can take up to ~60 s to take effect: press it **once** and wait -- a second press aborts whichever
