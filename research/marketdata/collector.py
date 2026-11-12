@@ -54,6 +54,9 @@ def _epoch_ms() -> int:
 
 
 RUN_NOTES_MAX = 256  # length of runs.notes
+# Hyperliquid's documented per-IP websocket subscription limit. Subscriptions over it would be
+# rejected by the exchange yet still get a connection_subscriptions row: a silent gap. Refuse up front.
+MAX_WS_SUBSCRIPTIONS = 1000
 
 class MarketDataCollector:
     """Collect ``channels`` for ``coins`` for ``duration_s`` seconds.
@@ -131,6 +134,12 @@ class MarketDataCollector:
         if not channels:
             raise ValueError("no channels given")
         self._coins = list(dict.fromkeys(coins))
+        per_coin = len(set(channels)) + (1 if "bbo" in channels else 0)  # + the l2Book seed
+        if len(self._coins) * per_coin > MAX_WS_SUBSCRIPTIONS:
+            raise ValueError(
+                f"{len(self._coins)} coins x {per_coin} websocket subscriptions each exceeds "
+                f"Hyperliquid's limit of {MAX_WS_SUBSCRIPTIONS} subscriptions per IP"
+            )
         self._channels = list(channels)
         self._session_factory = session_factory
         self._market_client = market_client
@@ -165,6 +174,7 @@ class MarketDataCollector:
         self._num_trades = 0
         self._trades_seen: set[str] = set()  # coins with a trades message on this connection
         self._book_seeded: set[str] = set()  # coins whose l2Book snapshot was taken on this connection
+        self._bad_book_logged = False
         self._latest_bbo: dict[str, BboRecord] = {}
         self._last_msg_ms: dict[tuple[str, str], int] = {}  # read by the status tick
         self._unknown_coins_logged: set[str] = set()
@@ -502,12 +512,22 @@ class MarketDataCollector:
     def _on_book_snapshot(self, msg: dict, recv_ms: int) -> None:
         """Store the first l2Book per (connection, coin) as a bbo row (the starting book state),
         then unsubscribe l2Book on this connection; later l2Book messages are ignored."""
-        record = parse_book_top(msg)
-        coin_id = self._coin_ids.get(record.coin)
-        if coin_id is None or "bbo" not in self._channels or record.coin in self._book_seeded:
+        data = msg.get("data")
+        coin = data.get("coin") if isinstance(data, dict) else None
+        coin_id = self._coin_ids.get(coin) if isinstance(coin, str) else None
+        if coin_id is None or "bbo" not in self._channels or coin in self._book_seeded:
             return
-        self._book_seeded.add(record.coin)
-        self._ws.unsubscribe_current("l2Book", record.coin)
+        # Mark and unsubscribe before parsing: a malformed snapshot must not leave the
+        # (heavy) l2Book stream subscribed, raising on every block, for the whole run.
+        self._book_seeded.add(coin)
+        self._ws.unsubscribe_current("l2Book", coin)
+        try:
+            record = parse_book_top(msg)
+        except Exception:  # noqa: BLE001 - one bad snapshot: no seed row, carry on
+            if not self._bad_book_logged:
+                self._bad_book_logged = True
+                logger.exception("malformed l2Book snapshot for %s; no starting bbo row", coin)
+            return
         connection_id = self._connection_id
         if connection_id is None:
             self._drop_unattributed()

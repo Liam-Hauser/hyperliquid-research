@@ -228,3 +228,10 @@ def test_by_volume_with_too_few_coins_fails_cleanly(monkeypatch):
             main(["collect", "--hours", "1", "--by-volume", "3"])
     assert "only 1" in str(exc.value.code)
     collector_cls.assert_not_called()
+
+
+def test_by_volume_warns_about_exclude_names_that_match_nothing(monkeypatch, caplog):
+    with caplog.at_level(logging.WARNING):
+        _run_by_volume(monkeypatch, ["--by-volume", "2", "--exclude", "btc,MID"])
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("btc" in w and "MID" not in w for w in warnings)

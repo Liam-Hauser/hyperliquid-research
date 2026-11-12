@@ -890,3 +890,28 @@ def test_l2book_ignored_when_bbo_not_requested_or_coin_unknown():
     collector.run()
     assert _bbo_rows(writer) == []
     assert getattr(built[0], "snapshots", []) == []
+
+
+def test_malformed_l2book_still_unsubscribes_and_logs_once(caplog):
+    bad = {"channel": "l2Book", "data": {"coin": "BTC", "levels": [[], []]}}   # no "time"
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(bad, 1_010),
+        lambda ws: ws.message(bad, 1_020),
+    ]
+    collector, tracker, writer, built, _ = make_collector(script, raise_after=KeyboardInterrupt())
+    with caplog.at_level(logging.ERROR):
+        collector.run()
+    assert built[0].unsubscribed == [("l2Book", "BTC")]
+    assert _bbo_rows(writer) == []
+    assert len([r for r in caplog.records if "l2Book" in r.getMessage()]) == 1
+
+
+def test_too_many_subscriptions_rejected_before_anything_starts():
+    from research.marketdata.collector import MAX_WS_SUBSCRIPTIONS
+    coins = [f"C{i}" for i in range(MAX_WS_SUBSCRIPTIONS // 3 + 1)]   # x (bbo, trades, l2Book)
+    with pytest.raises(ValueError, match="subscriptions"):
+        MarketDataCollector(coins, ["bbo", "trades"], FakeSession, object(), duration_s=1,
+                            tracker=FakeTracker(), writer=FakeWriter())
+    MarketDataCollector(coins, ["trades"], FakeSession, object(), duration_s=1,
+                        tracker=FakeTracker(), writer=FakeWriter())          # 1 per coin: fine

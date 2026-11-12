@@ -169,9 +169,14 @@ def _check_selection_flags(args) -> None:
 def _select_by_volume(args, client) -> tuple[list[str], str]:
     """Return (coins, run-notes prefix) for --by-volume; exits cleanly if too few coins qualify."""
     universes = args.universe or list(UNIVERSES)
+    available = list_perp_volumes(client, universes=universes)
+    unmatched = sorted(set(args.exclude or ()) - {c.name for c in available})
+    if unmatched:
+        logger.warning("--exclude names matching no live perp (names are case-sensitive): %s",
+                       ", ".join(unmatched))
     try:
         picked = select_volume_ladder(
-            list_perp_volumes(client, universes=universes), args.by_volume,
+            available, args.by_volume,
             min_volume_usd=args.min_volume, max_volume_usd=args.max_volume, exclude=args.exclude or ())
     except ValueError as exc:
         raise SystemExit(f"--by-volume: {exc}") from None

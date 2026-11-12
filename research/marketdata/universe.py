@@ -19,7 +19,10 @@ UNIVERSES = ("native", "hip3")
 class CoinVolume:
     name: str            # wire name: bare for native ("BTC"), dex-prefixed for HIP-3 ("xyz:NVDA")
     universe: str        # "native" or "hip3"
-    day_ntl_vlm: float   # rolling 24 h notional volume in USD (metaAndAssetCtxs dayNtlVlm)
+    # Rolling 24 h notional volume (metaAndAssetCtxs dayNtlVlm), in the dex's collateral token:
+    # USDC for native perps; a HIP-3 dex may use another (USD-pegged) token, so cross-dex
+    # comparisons are approximately, not exactly, in USD.
+    day_ntl_vlm: float
 
 
 def _volume(value) -> float:
