@@ -102,6 +102,7 @@ def test_view_loads_in_background_only_when_opened_and_scrolls():
     release.set()
     view._thread.join(5)
     assert not view.loading and len(calls) == 1
+    view.zoom = 3                                        # hourly cells: 500 h needs sideways scrolling
     view.render(width=120, height=20, glyphs=ASCII_GLYPHS, color=False)
     assert view.key("left", 10) and view.x_offset == view._max_x - 6
     assert view.key("right", 10) and view.x_offset is None          # back to following the latest
@@ -284,3 +285,46 @@ def test_counts_run_with_a_timeout_one_worker_and_a_cancel_hook(md_session):
     assert md_session.execute(text("SHOW max_parallel_workers_per_gather")).scalar() == "0"
     md_session.rollback()                                            # SET LOCAL ends with the transaction
     assert md_session.execute(text("SHOW max_parallel_workers_per_gather")).scalar() != "0"
+
+
+
+def test_zoom_shows_a_short_clean_run_as_fully_collected():
+    from research.marketdata.inventory import ZOOMS, auto_zoom
+    start = T0 + 2 * 60_000 + 57_000                              # like run 16: hh:02:57 for 30 min
+    run = CoinInventory("BTC", "perpetual", "USDC", ((start, start + 30 * 60_000),), 1, 1, start,
+                        start + 30 * 60_000)
+    inv = Inventory((run,), start + 30 * 60_000 + 1, counted=True)
+    assert ZOOMS[auto_zoom(inv, 140)][1] == "1m"                   # 33 minutes fit at 1 minute per cell
+    hourly, *_ = render_inventory(inv, width=140, height=20, x_offset=None, y_offset=0,
+                                  glyphs=ASCII_GLYPHS, color=False)
+    assert next(l for l in plain(hourly) if l.startswith(" BTC")).rstrip().endswith("+")   # 1 partial hour
+    minutes, *_ = render_inventory(inv, width=140, height=20, x_offset=None, y_offset=0,
+                                   glyphs=ASCII_GLYPHS, color=False, bucket_ms=60_000)
+    text = plain(minutes)
+    timeline = next(l for l in text if l.startswith(" BTC")).split()[-1]
+    assert timeline == "+" + "#" * 30          # first minute 5% covered; the last 95% (counts as full)
+    assert any("|" in l and "1 cell = 1m" not in l and "coin" in l for l in text)
+    assert any("1 cell = 1m" in l for l in text)
+
+
+def test_zoom_keys_step_from_the_level_shown_and_clamp():
+    view = InventoryView(lambda **kw: (_inv(hours=500), {}))
+    view.inventory = _inv(hours=500)
+    view.render(width=120, height=20, glyphs=ASCII_GLYPHS, color=False)
+    auto = view._shown_zoom
+    assert view.key("+", 10) and view.zoom == auto - 1 and view.x_offset is None
+    assert view.key("-", 10) and view.key("-", 10) and view.zoom == min(4, auto + 1)
+    for _ in range(10):
+        view.key("-", 10)
+    assert view.zoom == 4
+    for _ in range(10):
+        view.key("+", 10)
+    assert view.zoom == 0
+
+
+def test_timeline_header_labels_fit_each_zoom():
+    from research.marketdata.inventory import _timeline_header
+    minutes = _timeline_header(T0 // 60_000, 0, 130, 60_000)
+    assert minutes.startswith("|10-04") and "|01:00" in minutes and "|02:00" in minutes
+    days = _timeline_header(T0 // (24 * H), 0, 40, 24 * H)
+    assert days.startswith("|10-04") and days.count("|") >= 2

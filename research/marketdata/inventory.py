@@ -205,24 +205,72 @@ def _fmt_hours(ms: int) -> str:
     return f"{hours:.1f}h" if hours < 100 else f"{hours:.0f}h"
 
 
-def hour_cells(intervals, first_hour: int, n_hours: int) -> list[float]:
-    """Covered fraction of each hour [first_hour + k, +1) in hour units since the epoch."""
-    cells = [0.0] * n_hours
+# Timeline zoom levels: one character covers this many ms ("+" zooms in, "-" out).
+ZOOMS = ((60_000, "1m"), (300_000, "5m"), (900_000, "15m"), (HOUR_MS, "1h"), (24 * HOUR_MS, "1d"))
+_LABEL_EVERY_MS = (HOUR_MS, 3 * HOUR_MS, 6 * HOUR_MS, 12 * HOUR_MS, 24 * HOUR_MS, 7 * 24 * HOUR_MS,
+                   30 * 24 * HOUR_MS)
+
+
+def bucket_cells(intervals, first: int, n: int, bucket_ms: int) -> list[float]:
+    """Covered fraction of each bucket [first + k, +1) (bucket units since the epoch)."""
+    cells = [0.0] * n
     for start, end in intervals:
-        h = max(start // HOUR_MS, first_hour)
-        while h * HOUR_MS < end and h < first_hour + n_hours:
-            lo, hi = max(start, h * HOUR_MS), min(end, (h + 1) * HOUR_MS)
+        b = max(start // bucket_ms, first)
+        while b * bucket_ms < end and b < first + n:
+            lo, hi = max(start, b * bucket_ms), min(end, (b + 1) * bucket_ms)
             if hi > lo:
-                cells[h - first_hour] += (hi - lo) / HOUR_MS
-            h += 1
+                cells[b - first] += (hi - lo) / bucket_ms
+            b += 1
     return cells
+
+
+def hour_cells(intervals, first_hour: int, n_hours: int) -> list[float]:
+    return bucket_cells(intervals, first_hour, n_hours, HOUR_MS)
+
+
+def _left_header(coins) -> str:
+    name_w = max([len(c.label or c.coin) for c in coins] + [4])
+    return (f" {'coin':<{name_w}} {'type':<6} {'stable':<6} {'bbo':>7} {'trades':>7} "
+            f"{'first (UTC)':<11} {'last (UTC)':<11} {'covered':>7} {'gaps':>4} ")
+
+
+def auto_zoom(inv: Inventory, width: int) -> int:
+    """Index into ZOOMS of the finest level at which all the data fits on screen (else the coarsest)."""
+    tl_width = max(10, width - len(_left_header(inv.coins)) - 1)
+    starts = [c.intervals[0][0] for c in inv.coins if c.intervals]
+    span = inv.loaded_ms - min(starts) if starts else 0
+    for i, (bucket, _) in enumerate(ZOOMS):
+        if span // bucket + 2 <= tl_width:
+            return i
+    return len(ZOOMS) - 1
+
+
+def _timeline_header(first: int, x: int, shown: int, bucket_ms: int) -> str:
+    """Time labels ("|14:00", or "|11-12" at midnight / when zoomed out), at least 7 cells apart."""
+    every = next((e for e in _LABEL_EVERY_MS if e >= bucket_ms and e // bucket_ms >= 7),
+                 _LABEL_EVERY_MS[-1])
+    header = [" "] * shown
+    k = 0
+    while k < shown:
+        t = (first + x + k) * bucket_ms
+        if t % every == 0 or k == 0:
+            stamp = datetime.fromtimestamp(t / 1000, timezone.utc)
+            daily = every >= 24 * HOUR_MS or (stamp.hour == 0 and stamp.minute == 0) or k == 0
+            label = "|" + stamp.strftime("%m-%d" if daily else "%H:%M")
+            for j, ch in enumerate(label):
+                if k + j < shown:
+                    header[k + j] = ch
+            k += len(label)
+        else:
+            k += 1
+    return "".join(header)
 
 
 def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset: int | None,
                      y_offset: int, glyphs: dict[str, str], color: bool, status: list[str] = (),
-                     loading: bool = False) -> tuple[list[str], int, int, int]:
-    """Screen lines, the clamped (x_offset, y_offset) and the largest x_offset.
-    ``x_offset`` None = show the latest hours."""
+                     loading: bool = False, bucket_ms: int = HOUR_MS) -> tuple[list[str], int, int, int]:
+    """Screen lines, the clamped (x_offset, y_offset) and the largest x_offset (in timeline cells
+    of ``bucket_ms`` each). ``x_offset`` None = show the latest cells."""
     from research.marketdata.dashboard import _line, _rule   # shared helpers; avoid an import cycle
 
     lines: list[list[tuple[str, str]]] = []
@@ -244,26 +292,15 @@ def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset
     lines.append([(f" {len(coins)} coins   {counts}   as of {_fmt_time(inv.loaded_ms)} UTC", "")])
 
     name_w = max([len(c.label or c.coin) for c in coins] + [4])
-    left = (f" {'coin':<{name_w}} {'type':<6} {'stable':<6} {'bbo':>7} {'trades':>7} "
-            f"{'first (UTC)':<11} {'last (UTC)':<11} {'covered':>7} {'gaps':>4} ")
+    left = _left_header(coins)
     tl_width = max(10, width - len(left) - 1)
     starts = [c.intervals[0][0] for c in coins if c.intervals]
-    first_hour = (min(starts) // HOUR_MS) if starts else inv.loaded_ms // HOUR_MS
-    n_hours = max(1, inv.loaded_ms // HOUR_MS - first_hour + 1)
-    max_x = max(0, n_hours - tl_width)
+    first = (min(starts) // bucket_ms) if starts else inv.loaded_ms // bucket_ms
+    n_cells = max(1, inv.loaded_ms // bucket_ms - first + 1)
+    max_x = max(0, n_cells - tl_width)
     x = max_x if x_offset is None else max(0, min(x_offset, max_x))
-    shown_hours = min(tl_width, n_hours - x)
-
-    # timeline header: a day label at each UTC midnight in view
-    header = [" "] * shown_hours
-    for k in range(shown_hours):
-        hour = first_hour + x + k
-        if hour % 24 == 0 or k == 0:
-            label = datetime.fromtimestamp(hour * 3600, timezone.utc).strftime("%m-%d")
-            for j, ch in enumerate("|" + label):
-                if k + j < shown_hours:
-                    header[k + j] = ch
-    lines.append([(left, BOLD), ("".join(header), DIM)])
+    shown = min(tl_width, n_cells - x)
+    lines.append([(left, BOLD), (_timeline_header(first, x, shown, bucket_ms), DIM)])
 
     page = max(1, height - len(status) - len(lines) - 3)
     y = max(0, min(y_offset, max(0, len(coins) - page)))
@@ -273,12 +310,12 @@ def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset
                f"{_fmt_rows(c.trade_rows):>7} {_fmt_time(c.first_ms):<11} {_fmt_time(c.last_ms):<11} "
                f"{_fmt_hours(c.covered_ms):>7} {c.gaps:>4} ")
         segs = [(row, "")]
-        cells = hour_cells(c.intervals, first_hour + x, shown_hours)
-        lo = c.intervals[0][0] // HOUR_MS if c.intervals else None
-        hi = (c.intervals[-1][1] - 1) // HOUR_MS if c.intervals else None   # end is exclusive
+        cells = bucket_cells(c.intervals, first + x, shown, bucket_ms)
+        lo = c.intervals[0][0] // bucket_ms if c.intervals else None
+        hi = (c.intervals[-1][1] - 1) // bucket_ms if c.intervals else None   # end is exclusive
         run_style, run = None, []
         for k, frac in enumerate(cells):
-            hour = first_hour + x + k
+            hour = first + x + k
             if frac >= FULL_COVER:
                 ch, style = glyphs["full"], GREEN
             elif frac > 0:
@@ -296,9 +333,10 @@ def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset
             segs.append(("".join(run), run_style or ""))
         lines.append(segs)
     pos = f" coins {y + 1}-{min(len(coins), y + page)} of {len(coins)}" if len(coins) > page else ""
-    span = (f"   hours {x + 1}-{x + shown_hours} of {n_hours}" if n_hours > shown_hours else "")
-    lines.append([(pos + span, DIM)])
-    keys = (f" [i] back   [r] refresh   [{glyphs['updown']}] coins   [{glyphs['leftright']}] time"
+    zoom = dict(ZOOMS).get(bucket_ms, f"{bucket_ms // 1000}s")
+    span = (f"   cells {x + 1}-{x + shown} of {n_cells}" if n_cells > shown else "")
+    lines.append([(pos + span + f"   1 cell = {zoom}", DIM)])
+    keys = (f" [i] back   [r] refresh   [{glyphs['updown']}] coins   [{glyphs['leftright']}] time   [+/-] zoom"
             f"   {glyphs['full']} collected  {glyphs['half']} partial  {glyphs['gap']} gap")
     lines.append([(keys, DIM)])
     return [*status, *[_line(s, width, color) for s in lines]], x, y, max_x
@@ -316,6 +354,8 @@ class InventoryView:
     y_offset: int = 0
     version: int = 0                  # bumped whenever new data arrives (triggers a redraw)
     max_age_s: float = 300.0          # reopening within this reuses the last result ("r" reloads)
+    zoom: int | None = None           # index into ZOOMS; None = fit all data on screen
+    _shown_zoom: int = 3              # the level last drawn (what +/- step from)
     _stablecoins: dict[str, str] | None = field(default=None, repr=False)
     _cache: Inventory | None = field(default=None, repr=False)
     _cache_at: float = field(default=float("-inf"), repr=False)
@@ -383,7 +423,12 @@ class InventoryView:
 
     def key(self, key: str, page: int) -> bool:
         """Handle a key; True if it was a scroll/refresh key for this view."""
-        if key in ("left", "h"):           # 6 hours back in time
+        current = self.zoom if self.zoom is not None else self._shown_zoom
+        if key in ("+", "="):              # zoom in: finer cells, keep following the latest
+            self.zoom, self.x_offset = max(0, current - 1), None
+        elif key in ("-", "_"):            # zoom out
+            self.zoom, self.x_offset = min(len(ZOOMS) - 1, current + 1), None
+        elif key in ("left", "h"):         # 6 cells back in time
             start = self._max_x if self.x_offset is None else self.x_offset
             self.x_offset = max(0, start - 6)
         elif key in ("right", "l"):        # forward; reaching the end follows the latest hours again
@@ -411,9 +456,13 @@ class InventoryView:
 
     def render(self, *, width: int, height: int, glyphs: dict[str, str], color: bool,
                status: list[str] = ()) -> list[str]:
-        lines, x, y, self._max_x = render_inventory(self.inventory, width=width, height=height,
+        inv = self.inventory
+        zoom = self.zoom if self.zoom is not None else (auto_zoom(inv, width) if inv is not None else 3)
+        self._shown_zoom = zoom
+        lines, x, y, self._max_x = render_inventory(inv, width=width, height=height,
                                        x_offset=self.x_offset, y_offset=self.y_offset, glyphs=glyphs,
-                                       color=color, status=list(status), loading=self.loading)
+                                       color=color, status=list(status), loading=self.loading,
+                                       bucket_ms=ZOOMS[zoom][0])
         if self.x_offset is not None:
             self.x_offset = x
         self.y_offset = y
@@ -454,5 +503,6 @@ def print_plain(session_factory, client, stream, width: int = 160) -> None:
     from research.marketdata.dashboard import ASCII_GLYPHS
     inv, _ = load_inventory(session_factory, client)
     lines, *_ = render_inventory(inv, width=width, height=10_000, x_offset=None, y_offset=0,
-                                 glyphs=ASCII_GLYPHS, color=False)
+                                 glyphs=ASCII_GLYPHS, color=False,
+                                 bucket_ms=ZOOMS[auto_zoom(inv, width)][0])
     stream.write("\n".join(lines) + "\n")

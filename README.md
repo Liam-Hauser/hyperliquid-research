@@ -143,8 +143,9 @@ Dashboard keys: `↑`/`↓` (or `j`/`k`), `PgUp`/`PgDn`, `Home`/`End` scroll the
 
 **Data overview.** Per coin in the database: type, stablecoin, bbo and trade rows, first/last row, hours covered,
 number of gaps, and an hourly timeline (green collected, yellow partly, red gap, blank not collected) that
-scrolls sideways with `←`/`→` (`End` jumps back to the latest hours) and down with `↑`/`↓`/`PgUp`/`PgDn`; `r`
-refreshes. Open it with `i` during a collection, or on its own (read-only, safe while a collector runs):
+scrolls sideways with `←`/`→` (`End` jumps back to the latest cells) and down with `↑`/`↓`/`PgUp`/`PgDn`; `r`
+refreshes. `+`/`-` zoom the timeline between 1 minute, 5 minutes, 15 minutes, 1 hour and 1 day per cell; it opens
+at the finest zoom that fits all the data (a cell is green when at least 90% of it was collected). Open it with `i` during a collection, or on its own (read-only, safe while a collector runs):
 
 ```
 python -m research.cli inventory
