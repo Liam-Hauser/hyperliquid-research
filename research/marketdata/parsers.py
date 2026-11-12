@@ -6,10 +6,13 @@ converted to fixed-point integers. No I/O, no database access.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
-from research.marketdata.units import PX_SCALE, SZ_SCALE, to_fixed
+from research.marketdata.units import PX_SCALE, SZ_SCALE, from_fixed, to_fixed
+
+logger = logging.getLogger(__name__)
 
 DATA_CHANNELS = ("bbo", "trades")
 
@@ -62,21 +65,38 @@ def _non_negative(value: int, what: str) -> int:
     return value
 
 
-def _parse_level(level: dict[str, Any] | None) -> tuple[int | None, int | None, int | None]:
+_noise_warned: set[tuple[str, str]] = set()   # (coin, field) already reported
+
+
+def _wire_fixed(value: Any, scale: int, coin: str, field: str) -> int:
+    """Exact fixed point; float noise printed by the exchange (seen live: W level size
+    "1289066.8999999999" = 1289066.9) is snapped to its true value and reported once per coin+field."""
+    try:
+        return to_fixed(value, scale)
+    except ValueError:
+        fixed = to_fixed(value, scale, float_noise_ok=True)   # still raises if it is not just noise
+        if (coin, field) not in _noise_warned:
+            _noise_warned.add((coin, field))
+            logger.warning("%s %s %r had exchange float noise; stored as %s (reported once per coin)",
+                           coin, field, value, from_fixed(fixed, scale))
+        return fixed
+
+
+def _parse_level(level: dict[str, Any] | None, coin: str = "?") -> tuple[int | None, int | None, int | None]:
     """Return (px, sz, n) for one bbo side; a null side yields all None."""
     if level is None:
         return None, None, None
     return (
-        _non_negative(to_fixed(level["px"], PX_SCALE), "px"),
-        _non_negative(to_fixed(level["sz"], SZ_SCALE), "sz"),
+        _non_negative(_wire_fixed(level["px"], PX_SCALE, coin, "px"), "px"),
+        _non_negative(_wire_fixed(level["sz"], SZ_SCALE, coin, "sz"), "sz"),
         _non_negative(_integer(level["n"], "n"), "n"),
     )
 
 
 def _parse_bbo(data: dict[str, Any]) -> BboRecord:
     bid, ask = data["bbo"]
-    bid_px, bid_sz, bid_n = _parse_level(bid)
-    ask_px, ask_sz, ask_n = _parse_level(ask)
+    bid_px, bid_sz, bid_n = _parse_level(bid, data.get("coin", "?"))
+    ask_px, ask_sz, ask_n = _parse_level(ask, data.get("coin", "?"))
     return BboRecord(
         coin=data["coin"],
         server_time=_integer(data["time"], "time"),
@@ -96,8 +116,8 @@ def _parse_trade(trade: dict[str, Any]) -> TradeRecord:
         tid=_integer(trade["tid"], "tid"),
         server_time=_integer(trade["time"], "time"),
         side=trade["side"],
-        px=_non_negative(to_fixed(trade["px"], PX_SCALE), "px"),
-        sz=_non_negative(to_fixed(trade["sz"], SZ_SCALE), "sz"),
+        px=_non_negative(_wire_fixed(trade["px"], PX_SCALE, trade.get("coin", "?"), "trade px"), "px"),
+        sz=_non_negative(_wire_fixed(trade["sz"], SZ_SCALE, trade.get("coin", "?"), "trade sz"), "sz"),
         hash=trade.get("hash"),
         buyer=users[0] if len(users) > 0 else None,
         seller=users[1] if len(users) > 1 else None,
@@ -112,8 +132,8 @@ def parse_book_top(msg: dict[str, Any]) -> BboRecord | None:
         return None
     data = msg["data"]
     bids, asks = data["levels"]
-    bid_px, bid_sz, bid_n = _parse_level(bids[0] if bids else None)
-    ask_px, ask_sz, ask_n = _parse_level(asks[0] if asks else None)
+    bid_px, bid_sz, bid_n = _parse_level(bids[0] if bids else None, data.get("coin", "?"))
+    ask_px, ask_sz, ask_n = _parse_level(asks[0] if asks else None, data.get("coin", "?"))
     return BboRecord(
         coin=data["coin"],
         server_time=_integer(data["time"], "time"),

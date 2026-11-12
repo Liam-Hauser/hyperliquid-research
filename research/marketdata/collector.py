@@ -84,6 +84,18 @@ class CollectorSnapshot:
     writer: dict[str, Any]
     dropped_unattributed: int
     coins: list[CoinSnapshot]
+    malformed: int = 0           # unparseable messages dropped
+
+
+def _message_coin(msg: dict) -> Any:
+    """The coin a websocket message is about, for log lines ("?" if it can't be told)."""
+    data = msg.get("data")
+    if isinstance(data, dict):
+        return data.get("coin", "?")
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        return data[0].get("coin", "?")
+    return "?"
+
 
 RUN_NOTES_MAX = 256  # length of runs.notes
 # Hyperliquid's documented per-IP websocket subscription limit. Subscriptions over it would be
@@ -223,6 +235,8 @@ class MarketDataCollector:
         self._trades_seen: set[str] = set()  # coins with a trades message on this connection
         self._book_seeded: set[str] = set()  # coins whose l2Book snapshot was taken on this connection
         self._bad_book_logged = False
+        self._malformed = 0                       # unparseable messages dropped (shown on the dashboard)
+        self._malformed_logged: set[Any] = set()
         self._latest_bbo: dict[str, BboRecord] = {}
         self._last_msg_ms: dict[tuple[str, str], int] = {}  # read by the status tick
         self._unknown_coins_logged: set[str] = set()
@@ -343,7 +357,7 @@ class MarketDataCollector:
             connected_since_ms=self._connected_since_ms, down_since_ms=self._down_since_ms,
             reconnects=ws.reconnect_count if ws is not None else 0, outages=self._outages,
             outage_ms=self._outage_ms, writer=self._writer.stats(),
-            dropped_unattributed=self._dropped_unattributed, coins=coins,
+            dropped_unattributed=self._dropped_unattributed, coins=coins, malformed=self._malformed,
         )
 
     def _tick_ui(self) -> None:
@@ -576,6 +590,15 @@ class MarketDataCollector:
             records = parse_message(msg)
         except HyperliquidWsError as exc:
             logger.error("exchange error message: %s", exc)
+            return
+        except (ValueError, TypeError, KeyError, ArithmeticError) as exc:   # decimal errors are Arithmetic
+            # A malformed message is dropped (never stored half-parsed); say which coin, once per coin.
+            self._malformed += 1
+            coin = _message_coin(msg)
+            if coin not in self._malformed_logged:
+                self._malformed_logged.add(coin)
+                logger.error("dropping unparseable %s message for %s: %s (logged once per coin)",
+                             msg.get("channel"), coin, exc)
             return
         connection_id = self._connection_id  # one id for the whole message
         snapshot_coins: set[str] = set()

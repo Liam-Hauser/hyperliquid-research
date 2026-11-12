@@ -27,9 +27,28 @@ PX_SCALE = 10**8
 SZ_SCALE = 10**8
 
 
-def to_fixed(value: str | int, scale: int = PX_SCALE) -> int:
+# Relative tolerance for float noise in exchange-printed numbers: float64 carries ~16 significant
+# digits, so a sum printed as "1289066.8999999999" is off its true value (1289066.9) by ~1e-16
+# relative. 1e-14 accepts that noise and nothing a real price or size could need.
+FLOAT_NOISE_REL = Decimal("1e-14")
+
+
+def to_fixed(value: str | int, scale: int = PX_SCALE, *, float_noise_ok: bool = False) -> int:
     """Convert a wire value (decimal string or int) to an exact integer at
-    ``scale``. Raises ValueError if it is not exactly representable."""
+    ``scale``. Raises ValueError if it is not exactly representable.
+
+    With ``float_noise_ok`` a value off the grid by only float noise (at most FLOAT_NOISE_REL
+    relative, e.g. "1289066.8999999999") snaps to the nearest grid point, which is its true value;
+    anything further off still raises."""
+    if float_noise_ok:
+        try:
+            return to_fixed(value, scale)
+        except ValueError:
+            exact = Decimal(value) * scale
+            snapped = exact.to_integral_value()
+            if abs(snapped - exact) <= abs(exact) * FLOAT_NOISE_REL:
+                return int(snapped)
+            raise
     with localcontext() as ctx:
         # Trap Inexact: with the default 28-digit precision a long input would
         # otherwise be silently rounded by the multiplication below.

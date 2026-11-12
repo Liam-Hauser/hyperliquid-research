@@ -22,3 +22,19 @@ def test_to_fixed_rejects_unrepresentable():
 def test_from_fixed():
     assert from_fixed(7_374_800_000_000) == 73748.0
     assert from_fixed(None) is None
+
+
+def test_float_noise_from_the_exchange_snaps_to_the_grid_only_when_asked():
+    import pytest
+
+    from research.marketdata.units import SZ_SCALE, to_fixed
+    # Seen live 2026-11-12 on W (szDecimals 1): the true size is 1289066.9
+    assert to_fixed("1289066.8999999999", SZ_SCALE, float_noise_ok=True) == 128_906_690_000_000
+    assert to_fixed("1095081.6000000001", SZ_SCALE, float_noise_ok=True) == 109_508_160_000_000
+    with pytest.raises(ValueError):
+        to_fixed("1289066.8999999999", SZ_SCALE)                     # strict by default
+    with pytest.raises(ValueError):                                   # a real 9th decimal is not noise
+        to_fixed("0.123456789", SZ_SCALE, float_noise_ok=True)
+    with pytest.raises(ValueError):
+        to_fixed("1.000000004", SZ_SCALE, float_noise_ok=True)
+    assert to_fixed("73748.0", SZ_SCALE, float_noise_ok=True) == 7_374_800_000_000   # exact stays exact

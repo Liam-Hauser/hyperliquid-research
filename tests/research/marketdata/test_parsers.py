@@ -144,3 +144,18 @@ def test_book_top_empty_side_is_none():
 def test_book_top_ignores_other_channels_and_parse_message_ignores_l2book():
     assert parse_book_top({"channel": "bbo", "data": {}}) is None
     assert parse_message(_l2([], [])) == []
+
+
+def test_bbo_with_exchange_float_noise_in_a_size_is_recovered_and_warned_once(caplog):
+    import logging
+
+    from research.marketdata import parsers
+    parsers._noise_warned.clear()
+    msg = {"channel": "bbo", "data": {"coin": "W", "time": 5, "bbo": [
+        {"px": "0.0207", "sz": "1289066.8999999999", "n": 12}, {"px": "0.0208", "sz": "50.0", "n": 1}]}}
+    with caplog.at_level(logging.WARNING):
+        (rec,) = parse_message(msg)
+        parse_message(msg)
+    assert rec.bid_sz == 128_906_690_000_000
+    warnings = [r.getMessage() for r in caplog.records if "float noise" in r.getMessage()]
+    assert len(warnings) == 1 and "W" in warnings[0] and "1289066.8999999999" in warnings[0]

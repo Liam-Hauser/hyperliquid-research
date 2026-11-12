@@ -1027,3 +1027,17 @@ def test_subscription_cap_counts_bbo_only_coins_as_two():
                             tracker=FakeTracker(), writer=FakeWriter(), bbo_only=["P1"])   # 999 + 2
     MarketDataCollector(full[:-1] + ["P1"], ["bbo", "trades"], FakeSession, object(), duration_s=1,
                         tracker=FakeTracker(), writer=FakeWriter(), bbo_only=["P1"])       # 996 + 2
+
+
+def test_unparseable_message_is_logged_with_its_coin_and_counted(caplog):
+    bad = bbo_msg("BTC", 1_100)
+    bad["data"]["bbo"][0]["px"] = "not-a-number"
+    script = [lambda ws: ws.connect(1_000), lambda ws: ws.message(bad, 1_110), lambda ws: ws.message(bad, 1_120),
+              lambda ws: ws.message(bbo_msg("BTC", 1_200), 1_210)]
+    collector, tracker, writer, *_ = make_collector(script, raise_after=KeyboardInterrupt())
+    with caplog.at_level(logging.ERROR):
+        collector.run()
+    errors = [r.getMessage() for r in caplog.records if "unparseable" in r.getMessage()]
+    assert len(errors) == 1 and "BTC" in errors[0]                     # logged once per coin
+    assert collector.snapshot().malformed == 2
+    assert [r["server_time"] for t, r in writer.rows if t.name == "bbo"] == [1_200]   # good ones still stored

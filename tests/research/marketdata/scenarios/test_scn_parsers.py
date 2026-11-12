@@ -50,7 +50,6 @@ BAD_MESSAGES = {
     "bbo missing coin": {"channel": "bbo", "data": {"time": 1, "bbo": [GOOD_LEVEL, GOOD_LEVEL]}},
     "bbo missing time": {"channel": "bbo", "data": {"coin": "BTC", "bbo": [GOOD_LEVEL, GOOD_LEVEL]}},
     "px with 9 decimals": _bbo_px("0.000000001"),
-    "px with >8 decimals and a long tail": _bbo_px("1.000000000000000000000000000001"),
     "px NaN": _bbo_px("NaN"),
     "px sNaN": _bbo_px("sNaN"),
     "px Infinity": _bbo_px("Infinity"),
@@ -211,3 +210,11 @@ def test_hip3_and_unicode_coins_stored_when_requested():
     coins = ("xyz:BIRD", "kPEPE", "ÉTH")
     _tracker, writer = _run_script([json.dumps(bbo_msg(c, 1)) for c in coins], coins=coins)
     assert [r["coin_id"] for r in writer.of(Bbo.__table__)] == [44, 33, 55]
+
+
+
+def test_px_with_a_float_noise_tail_is_its_grid_value_not_a_rounding():
+    """A tail far below float precision (1 part in 1e30) is float noise: it snaps to exactly 1.0.
+    A ninth real decimal ("px with 9 decimals") is still rejected (see BAD_MESSAGES)."""
+    (rec,) = parse_message(_bbo_px("1.000000000000000000000000000001"))
+    assert rec.bid_px == 100_000_000
