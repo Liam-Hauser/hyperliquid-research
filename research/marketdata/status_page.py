@@ -31,7 +31,7 @@ from typing import Any
 
 from research.marketdata.collector import CollectorSnapshot
 from research.marketdata.dashboard import RATE_WINDOW_S, STALE_S, _usdc_mid, fmt_duration, fmt_price
-from research.marketdata.stablecoins import is_spot
+from research.marketdata.coins import is_spot
 from research.marketdata.status_file import (
     DEFAULT_PATH, STALE_AFTER_S, extras_from_json, read_status_file, snapshot_from_json,
 )

@@ -22,7 +22,7 @@ def test_collect_parses_args(patched, market_client, capsys):
     assert args[1] == ["bbo", "trades"]
     assert kwargs["duration_s"] == 36.0
     assert args[3] is market_client.return_value
-    market_client.assert_called_once_with(max_retries=5, min_interval_s=0.2)
+    market_client.assert_called_once_with(max_retries=5)
     patched.return_value.run.assert_called_once_with()
     assert "7" in capsys.readouterr().out
 
@@ -143,7 +143,7 @@ def test_refused_database_urls_create_no_files(patched, monkeypatch, url, named)
     """A deny-listed, database-less or invalid MARKET_DATA_DATABASE_URL exits non-zero, naming the
     database, before any log/quarantine/spill file is created and before the collector is built."""
     monkeypatch.setenv("MARKET_DATA_DATABASE_URL", url)
-    with patch("research.marketdata.collect_cli.create_engine") as engine:
+    with patch("research.db.create_engine") as engine:
         with pytest.raises(SystemExit) as exc:
             main(["collect", "--coins", "BTC", "--hours", "1"])
     assert exc.value.code not in (0, None)
@@ -322,7 +322,7 @@ def _guarded_paths(patched, monkeypatch, url, data_dir):
     looked_up = []
     monkeypatch.setattr("research.marketdata.collect_cli._postgres_data_dir",
                         lambda engine: looked_up.append(1) or data_dir)
-    with patch("research.marketdata.collect_cli.create_engine"):
+    with patch("research.db.create_engine"):
         main(["collect", "--coins", "BTC", "--hours", "1"])
     guard = patched.call_args.kwargs["disk_guard"]
     return [Path(p) for p in guard._paths], looked_up
@@ -396,7 +396,7 @@ def test_startup_survives_an_unreadable_postgres_data_dir_and_guards_the_log_dir
         return real_is_dir(self)
 
     monkeypatch.setattr(Path, "is_dir", is_dir)
-    with patch("research.marketdata.collect_cli.create_engine", return_value=_engine(str(pgdata))):
+    with patch("research.db.create_engine", return_value=_engine(str(pgdata))):
         main(["collect", "--coins", "BTC", "--hours", "1"])
     assert [Path(p) for p in patched.call_args.kwargs["disk_guard"]._paths] == [Path("logs")]
 
@@ -406,7 +406,7 @@ def test_disk_guard_stop_exits_with_a_dedicated_code(patched):
 
     assert EXIT_DISK_LOW == 4
     patched.return_value.stopped_for_low_disk = True
-    with patch("research.marketdata.collect_cli.create_engine"), \
+    with patch("research.db.create_engine"), \
             patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None):
         with pytest.raises(SystemExit) as exc:
             main(["collect", "--coins", "BTC", "--hours", "1"])
@@ -415,13 +415,13 @@ def test_disk_guard_stop_exits_with_a_dedicated_code(patched):
 
 def test_a_normal_end_does_not_raise_systemexit(patched):
     patched.return_value.stopped_for_low_disk = False
-    with patch("research.marketdata.collect_cli.create_engine"), \
+    with patch("research.db.create_engine"), \
             patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None):
         main(["collect", "--coins", "BTC", "--hours", "1"])
 
 
 def test_collector_engine_has_connect_timeout_and_tcp_keepalives_but_no_statement_timeout(patched, db_url):
-    with patch("research.marketdata.collect_cli.create_engine") as engine_fn, \
+    with patch("research.db.create_engine") as engine_fn, \
             patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None):
         main(["collect", "--coins", "BTC", "--hours", "1"])
     (url,), kwargs = engine_fn.call_args

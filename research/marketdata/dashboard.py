@@ -26,7 +26,7 @@ if False:  # pragma: no cover - typing only
     from research.marketdata.inventory import InventoryView
     from research.marketdata.stablecoins import QuoteInfo
     from research.marketdata.status_file import RemoteExtras
-from research.marketdata.stablecoins import is_spot
+from research.marketdata.coins import is_spot
 from research.marketdata.units import PX_SCALE, from_fixed
 
 GREEN, YELLOW, RED, CYAN, BOLD, DIM, RESET = "32", "33", "31", "36", "1", "2", "0"

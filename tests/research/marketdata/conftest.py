@@ -130,7 +130,7 @@ def isolated(monkeypatch, tmp_path):
 
 @pytest.fixture
 def market_client():
-    with patch("research.marketdata.collect_cli.HyperliquidMarketClient") as client_cls:
+    with patch("research.marketdata.collect_cli.default_client") as client_cls:
         yield client_cls
 
 

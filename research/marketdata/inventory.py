@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 from sqlalchemy import func, select, text
 
+from research.marketdata.coins import dex_of, is_spot
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Trade
 
 logger = logging.getLogger(__name__)
@@ -136,19 +137,19 @@ def load_stablecoins(client) -> dict[str, str]:
 
 
 def stablecoin_of(coin: str, stablecoins: dict[str, str]) -> str | None:
-    return stablecoins.get(coin.split(":", 1)[0] if ":" in coin else "")
+    return stablecoins.get(dex_of(coin))
 
 
 def build_inventory(coverage, counts, stablecoins, now_ms: int) -> Inventory:
     coins = []
     names = set(coverage) | set(counts.get("bbo", {})) | set(counts.get("trades", {}))
-    for name in sorted(names, key=lambda n: (n.startswith("@") or "/" in n, n.lower())):  # pairs last
+    for name in sorted(names, key=lambda n: (is_spot(n), n.lower())):  # pairs last
         kind, intervals = coverage.get(name, ("?", ()))
         bbo = counts.get("bbo", {}).get(name) if counts else None
         trades = counts.get("trades", {}).get(name) if counts else None
         lows = [x[1] for x in (bbo, trades) if x] or [i[0] for i in intervals[:1]]
         highs = [x[2] for x in (bbo, trades) if x] or [i[1] for i in intervals[-1:]]
-        spot = name.startswith("@") or "/" in name
+        spot = is_spot(name)
         coins.append(CoinInventory(
             coin=name, asset_type=kind, label=stablecoins.get(name) if spot else None,
             stablecoin="USDC" if spot else stablecoin_of(name, stablecoins),

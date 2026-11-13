@@ -10,7 +10,7 @@ from sqlalchemy import String, func, select, tuple_
 from sqlalchemy.orm import Session
 
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Trade
-from research.marketdata.units import PX_SCALE, SZ_SCALE
+from research.marketdata.units import PX_SCALE, SZ_SCALE, to_float
 
 # server_time (exchange clock) vs Connection.init_time (our clock) tolerance.
 _CLOCK_SKEW_MS = 60_000
@@ -70,8 +70,7 @@ def _frame(rows, columns: dict[str, tuple[str, int | None]]) -> pd.DataFrame:
     data = {}
     for i, (name, (dtype, scale)) in enumerate(columns.items()):
         values = [row[i] for row in rows]
-        series = pd.Series(values, dtype=dtype)
-        data[name] = series / scale if scale is not None else series
+        data[name] = pd.Series(values, dtype=dtype) if scale is None else pd.Series(to_float(values, scale))
     return pd.DataFrame(data, columns=list(columns))
 
 

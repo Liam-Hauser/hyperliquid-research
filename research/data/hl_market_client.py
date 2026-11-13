@@ -164,3 +164,8 @@ class HyperliquidMarketClient:
             "req": {"coin": f"{dex}:{ticker}", "interval": interval,
                      "startTime": start_ms, "endTime": end_ms},
         })
+
+
+def default_client(max_retries: int = 2) -> HyperliquidMarketClient:
+    """The client for one-off market-data lookups: paced to stay well inside the rate limit."""
+    return HyperliquidMarketClient(max_retries=max_retries, min_interval_s=0.2)

@@ -15,7 +15,7 @@ from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session
 
 from research.marketdata.schema import Asset
-from research.marketdata.stablecoins import is_spot
+from research.marketdata.coins import dex_of, is_spot
 
 logger = logging.getLogger(__name__)
 
@@ -38,10 +38,10 @@ def _resolve(client, coins: list[str]) -> dict[str, tuple[str, int, dict]]:
         for entry in meta["universe"]:
             found[entry["name"]] = ("spot", SPOT_INDEX_BASE + entry["index"],
                                     {"szDecimals": sz[entry["tokens"][0]], "maxLeverage": None})
-    if any(":" not in c for c in coins):
+    if any(not dex_of(c) for c in coins):
         for index, entry in enumerate(client.meta()["universe"]):
             found[entry["name"]] = ("perpetual", index, entry)
-    dexes = list(dict.fromkeys(c.split(":", 1)[0] for c in coins if ":" in c))
+    dexes = list(dict.fromkeys(filter(None, map(dex_of, coins))))
     if dexes:
         dex_index = {e["name"]: i for i, e in enumerate(client.perp_dexs()) if e is not None}
         for dex in dexes:

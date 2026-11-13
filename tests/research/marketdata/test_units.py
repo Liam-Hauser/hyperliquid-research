@@ -1,6 +1,10 @@
+from decimal import Decimal
+
+import numpy as np
 import pytest
 
-from research.marketdata.units import PX_SCALE, SZ_SCALE, from_fixed, to_fixed
+from research.marketdata.schema import Bbo, Trade
+from research.marketdata.units import PX_SCALE, SCALES, SZ_SCALE, from_fixed, to_fixed, to_float
 
 
 def test_scales():
@@ -46,3 +50,24 @@ def test_to_fixed_never_rounds_long_inputs():
         to_fixed("1.000000000000000000000000000001")
     with pytest.raises(ValueError):
         to_fixed("12345678901234567890.123456789")
+
+
+def test_to_float_is_exact_above_2_53():
+    out = to_float([2**60 + 1, None, -5], 10**8)
+    assert out.dtype == np.float64
+    assert out[0] == float(Decimal(2**60 + 1) / 10**8)
+    assert np.isnan(out[1])
+    assert out[2] == -5e-8
+
+
+def test_to_float_takes_arrays_and_converts_whole_and_fractional_parts():
+    out = to_float(np.array([9_724_858_600_000_000, 128_906_690_000_000, 1]), SZ_SCALE)
+    assert out.tolist() == [97248586.0, 1289066.9, 1e-8]
+
+
+def test_scales_cover_every_fixed_point_column():
+    fixed = {c.name for table in (Bbo, Trade) for c in table.__table__.columns
+             if c.type.__class__.__name__ == "BigInteger"
+             and c.name.endswith(("_px", "_sz", "px", "sz", "_at_recv"))}
+    assert fixed and fixed <= set(SCALES)
+    assert all(SCALES[name] == (SZ_SCALE if name.endswith("sz") else PX_SCALE) for name in fixed)

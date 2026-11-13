@@ -2,7 +2,7 @@ import pytest
 import requests
 import requests_mock
 
-from research.data.hl_market_client import HyperliquidMarketClient
+from research.data.hl_market_client import HyperliquidMarketClient, default_client
 
 URL = "https://api.hyperliquid.xyz/info"
 
@@ -170,3 +170,9 @@ def test_request_timeout_is_configurable_and_defaults_to_30_seconds():
         HyperliquidMarketClient().perp_dexs()
         HyperliquidMarketClient(timeout_s=90).perp_dexs()
     assert [r.timeout for r in m.request_history] == [30, 90]
+
+
+def test_default_client_is_paced_and_retries():
+    client = default_client()
+    assert (client.min_interval_s, client.max_retries) == (0.2, 2)
+    assert default_client(max_retries=5).max_retries == 5

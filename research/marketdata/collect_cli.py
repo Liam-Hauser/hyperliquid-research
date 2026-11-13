@@ -19,13 +19,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from dotenv import load_dotenv
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
-from sqlalchemy.orm import sessionmaker
 
-from research.data.hl_market_client import HyperliquidMarketClient
+from research import db
+from research.data.hl_market_client import default_client
+from research.marketdata.coins import dex_of
 from research.marketdata.collector import MarketDataCollector
 from research.marketdata.diskguard import DiskGuard
 from research.marketdata.dashboard import (
@@ -43,10 +43,8 @@ from research.marketdata.parsers import DATA_CHANNELS
 from research.marketdata.assets import NoAvailableCoins, find_unavailable, sync_perp_assets
 from research.marketdata.selection import SelectionRow, read_selection, write_selection
 from research.marketdata.universe import UNIVERSES, CoinVolume, list_perp_volumes, select_volume_ladder
+from research.timeutil import parse_time
 
-load_dotenv()  # at import (like research.data.reference_db), so tests that unset the env var stay unset
-
-DB_URL_ENV = "MARKET_DATA_DATABASE_URL"
 # Databases that belong to other systems or are test databases: never collect into these.
 DENIED_DATABASES = frozenset({
     "mm_test", "mm_test_pytest", "research_test", "perp_pairs", "perp_pairs_test", "hl_general_test",
@@ -111,15 +109,11 @@ def _hours(value: str) -> float:
 
 def _until(value: str) -> datetime:
     """An end time like 2026-11-26T12:00 or "2026-11-26 12:00" (UTC unless it carries an offset/Z)."""
-    text = value.strip().replace(" ", "T")
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
     try:
-        moment = datetime.fromisoformat(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError(
-            f"not a date/time: {value!r} (use e.g. 2026-11-26T12:00, UTC)") from None
-    return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
+        ms = parse_time(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    return datetime.fromtimestamp(ms / 1000, timezone.utc)
 
 
 def _duration_s(args, now: datetime) -> float:
@@ -342,12 +336,9 @@ def run_export(args) -> None:
         raise SystemExit("give --run N, or both --start and --end")
     if ranged and args.end <= args.start:
         raise SystemExit(f"--end ({args.end:%Y-%m-%d %H:%M}) must be after --start ({args.start:%Y-%m-%d %H:%M})")
-    url = os.environ.get(DB_URL_ENV)
-    if not url:
-        raise SystemExit(f"{DB_URL_ENV} is not set; point it at the hl_general database (see README)")
-    session_factory = sessionmaker(bind=create_engine(url, pool_pre_ping=True), expire_on_commit=False)
+    session_factory = db.session_factory()
     try:
-        stablecoins = load_stablecoins(HyperliquidMarketClient(max_retries=2, min_interval_s=0.2))
+        stablecoins = load_stablecoins(default_client())
     except Exception as exc:  # noqa: BLE001 - only fills the stablecoin column
         print(f"(stablecoin lookup failed: {exc}; that column stays blank)", file=sys.stderr)
         stablecoins = {}
@@ -382,11 +373,8 @@ def add_inventory_parser(subparsers) -> None:
 
 def run_inventory(args) -> None:
     """Read-only overview of the market-data database; safe to run while a collector runs."""
-    url = os.environ.get(DB_URL_ENV)
-    if not url:
-        raise SystemExit(f"{DB_URL_ENV} is not set; point it at the hl_general database (see README)")
-    session_factory = sessionmaker(bind=create_engine(url, pool_pre_ping=True), expire_on_commit=False)
-    client = HyperliquidMarketClient(max_retries=2, min_interval_s=0.2)
+    session_factory = db.session_factory()
+    client = default_client()
     if not dashboard_supported(sys.stdout):
         print_plain(session_factory, client, sys.stdout)
         return
@@ -400,17 +388,15 @@ def run_inventory(args) -> None:
 
 
 def _database_url() -> str:
-    url = os.environ.get(DB_URL_ENV)
-    if not url:
-        raise SystemExit(f"{DB_URL_ENV} is not set; point it at the hl_general database (see README)")
+    url = db.database_url()
     try:
         database = make_url(url).database
     except ArgumentError:
-        raise SystemExit(f"{DB_URL_ENV} is not a valid database URL") from None
+        raise SystemExit(f"{db.MARKET_DB_ENV} is not a valid database URL") from None
     if not database:
-        raise SystemExit(f"{DB_URL_ENV} names no database; it must end in /hl_general (see README)")
+        raise SystemExit(f"{db.MARKET_DB_ENV} names no database; it must end in /hl_general (see README)")
     if database in DENIED_DATABASES:
-        raise SystemExit(f"refusing to collect into database {database!r} ({DB_URL_ENV}); "
+        raise SystemExit(f"refusing to collect into database {database!r} ({db.MARKET_DB_ENV}); "
                          f"it is on the deny-list {sorted(DENIED_DATABASES)}")
     return url
 
@@ -493,7 +479,7 @@ def _resolve_coins(args, client) -> tuple[list[str], str, bool]:
         selected = [(c.name, c.universe, c.day_ntl_vlm) for c in picked]
     else:
         notes_prefix = ""
-        selected = [(c, "hip3" if ":" in c else "native", None) for c in args.coins]
+        selected = [(c, "hip3" if dex_of(c) else "native", None) for c in args.coins]
         if path is not None:   # a typo must not become the campaign's coin list
             unknown, delisted = find_unavailable(client, [n for n, _, _ in selected])
             if unknown or delisted:
@@ -561,7 +547,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
     try:
         if args.until is not None:
             logger.info("collecting until %s UTC (%.1f h)", f"{args.until:%Y-%m-%d %H:%M}", duration_s / 3600)
-        client = HyperliquidMarketClient(max_retries=5, min_interval_s=0.2)
+        client = default_client(max_retries=5)
         coins, notes_prefix, from_file = _resolve_coins(args, client)
         quotes, extra = None, []
         if "bbo" in args.channels:
@@ -580,18 +566,17 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
                 coins = [*coins, *extra]
                 notes_prefix = " ".join(filter(None, [notes_prefix, "stables=" + ",".join(
                     f"{quotes.labels[p].split('/')[0]}:{p}" for p in extra)]))
-        engine = create_engine(url, pool_pre_ping=True, connect_args=dict(DB_CONNECT_ARGS))
-        session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+        session_factory = db.session_factory(url, connect_args=dict(DB_CONNECT_ARGS))
         guarded = [log_dir]
         if make_url(url).host in LOCAL_DB_HOSTS:   # a remote server's disk is not ours to guard
-            data_dir = _postgres_data_dir(engine)
+            data_dir = _postgres_data_dir(session_factory.kw["bind"])
             if data_dir is not None:
                 guarded.append(data_dir)
         disk_guard = DiskGuard(guarded)
         if dashboard_supported(sys.stdout):
             # "i" opens the data overview: its own session and API client, loaded only while open.
             overview = InventoryView(functools.partial(
-                load_inventory, session_factory, HyperliquidMarketClient(max_retries=2, min_interval_s=0.2)))
+                load_inventory, session_factory, default_client()))
             ui = TerminalDashboard(console, visible=not args.no_dashboard, inventory=overview,
                                    quotes=quotes)
         collector_extra = {}
@@ -763,18 +748,17 @@ def run_status_page(args, *, sleep: Callable[[float], None] = time.sleep,
 def _overview_view(environ=None) -> InventoryView:
     """InventoryView for the `i` key: reads MARKET_DATA_DATABASE_URL only when opened; without the
     variable it shows a message instead of loading."""
-    url = (os.environ if environ is None else environ).get(DB_URL_ENV)
+    url = (os.environ if environ is None else environ).get(db.MARKET_DB_ENV)
     if not url:
         def missing(**_kw):
-            raise RuntimeError(f"{DB_URL_ENV} is not set: no database overview here")
+            raise RuntimeError(f"{db.MARKET_DB_ENV} is not set: no database overview here")
         return InventoryView(missing)
     built: dict = {}
 
     def load(**kw):   # engine and API client are built on first use (nothing connects at startup)
         if not built:
-            built["factory"] = sessionmaker(bind=create_engine(url, pool_pre_ping=True),
-                                            expire_on_commit=False)
-            built["client"] = HyperliquidMarketClient(max_retries=2, min_interval_s=0.2)
+            built["factory"] = db.session_factory(url)
+            built["client"] = default_client()
         return load_inventory(built["factory"], built["client"], **kw)
     return InventoryView(load)
 

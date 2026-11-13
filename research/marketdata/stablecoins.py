@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from research.marketdata.coins import dex_of, is_spot
+
 USDC = "USDC"
 
 
@@ -29,10 +31,6 @@ class QuoteInfo:
         return None if stable in (None, USDC) else self.pair_of.get(stable)
 
 
-def _dex(coin: str) -> str:
-    return coin.split(":", 1)[0] if ":" in coin else ""
-
-
 def resolve_quotes(client, coins: list[str]) -> QuoteInfo:
     """Stablecoin per coin and the USDC spot pair for each non-USDC one.
 
@@ -44,10 +42,10 @@ def resolve_quotes(client, coins: list[str]) -> QuoteInfo:
     if usdc is None:
         raise ValueError(f"spotMeta lists no {USDC} token")
     collateral: dict[str, str] = {}
-    for dex in dict.fromkeys(_dex(c) for c in coins if not is_spot(c)):
+    for dex in dict.fromkeys(dex_of(c) for c in coins if not is_spot(c)):
         meta = client.meta(dex or None)
         collateral[dex] = tokens.get(meta.get("collateralToken", usdc), "?")
-    stable_of = {c: collateral[_dex(c)] for c in coins if not is_spot(c)}
+    stable_of = {c: collateral[dex_of(c)] for c in coins if not is_spot(c)}
     by_tokens = {tuple(u["tokens"]): u["name"] for u in spot["universe"]}
     by_name = {name: i for i, name in tokens.items()}
     pair_of, labels, missing = {}, {}, []
@@ -61,8 +59,3 @@ def resolve_quotes(client, coins: list[str]) -> QuoteInfo:
     if missing:
         raise ValueError(f"no {USDC} spot pair to convert from: {', '.join(missing)}")
     return QuoteInfo(stable_of, pair_of, labels)
-
-
-def is_spot(coin: str) -> bool:
-    """Spot wire names are "@<index>" or "BASE/QUOTE" (e.g. "PURR/USDC"); perps never are."""
-    return coin.startswith("@") or "/" in coin

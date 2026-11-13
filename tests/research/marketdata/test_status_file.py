@@ -501,7 +501,7 @@ def test_i_with_a_database_url_loads_through_load_inventory(tmp_path):
         seen["called"] = True
         raise RuntimeError("stop here")
     with patch.object(collect_cli, "load_inventory", fake_load), \
-            patch.object(collect_cli, "HyperliquidMarketClient"), patch.object(collect_cli, "create_engine"):
+            patch.object(collect_cli, "default_client"), patch("research.db.create_engine"):
         view = collect_cli._overview_view({"MARKET_DATA_DATABASE_URL": "postgresql://u:p@localhost/hl_general"})
         view.open()
         view._thread.join(5)

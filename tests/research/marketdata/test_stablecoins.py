@@ -1,7 +1,7 @@
 """Stablecoin per coin and the USDC spot pair that converts it; no network."""
 import pytest
 
-from research.marketdata.stablecoins import QuoteInfo, is_spot, resolve_quotes
+from research.marketdata.stablecoins import QuoteInfo, resolve_quotes
 
 SPOT = {
     "tokens": [{"index": 0, "name": "USDC", "szDecimals": 8}, {"index": 360, "name": "USDH", "szDecimals": 2},
@@ -46,8 +46,3 @@ def test_all_usdc_needs_no_pairs_and_spot_coins_are_skipped():
 def test_unknown_collateral_without_a_usdc_pair_fails_clearly():
     with pytest.raises(ValueError, match="no USDC spot pair"):
         resolve_quotes(Client(), ["odd:X"])
-
-
-def test_is_spot():
-    assert is_spot("@230") and is_spot("PURR/USDC")
-    assert not is_spot("BTC") and not is_spot("xyz:NVDA")

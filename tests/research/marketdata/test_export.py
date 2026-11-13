@@ -141,10 +141,10 @@ def test_selection_from_logs_takes_the_block_right_before_the_run(tmp_path):
 
 
 def test_huge_sizes_beyond_2_pow_53_fixed_point_convert_exactly():
-    from research.marketdata.export import _scaled
+    from research.marketdata.export import _float_column
     # Seen live in run 17: a level size of 97,248,586 units = 9_724_858_600_000_000 at 1e-8 (> 2**53).
     values = [9_724_858_600_000_000, 2**63 - 1, 128_906_690_000_000, 1, None]
-    out = _scaled(values, 10**8).to_pylist()
+    out = _float_column(values, "sz").to_pylist()
     assert out[0] == 97248586.0 and out[2] == 1289066.9 and out[3] == 1e-8 and out[4] is None
     assert out[1] == float(2**63 - 1) / 1e8
 
@@ -352,9 +352,9 @@ def cli(md_session_factory, monkeypatch, tmp_path):
     monkeypatch.setenv("MARKET_DATA_DATABASE_URL", "postgresql://u:p@localhost:5432/not_used")
 
     def run(*args):
-        with patch("research.marketdata.collect_cli.create_engine"), \
-                patch("research.marketdata.collect_cli.sessionmaker", return_value=md_session_factory), \
-                patch("research.marketdata.collect_cli.HyperliquidMarketClient"), \
+        with patch("research.db.create_engine"), \
+                patch("research.db.sessionmaker", return_value=md_session_factory), \
+                patch("research.marketdata.collect_cli.default_client"), \
                 patch("research.marketdata.inventory.load_stablecoins", return_value={"": "USDC"}):
             main(["export", *args])
     return run

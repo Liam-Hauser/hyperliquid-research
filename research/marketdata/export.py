@@ -32,9 +32,9 @@ from sqlalchemy.exc import DBAPIError
 
 from research.marketdata.inventory import merge_intervals
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run, Trade
-from research.marketdata.stablecoins import is_spot
+from research.marketdata.coins import dex_of, is_spot
 from research.marketdata.tracker import last_activity
-from research.marketdata.units import PX_SCALE, SZ_SCALE
+from research.marketdata.units import SCALES, to_float
 
 CHUNK_ROWS = 200_000
 ACTIVE_WINDOW_MS = 5 * 60_000     # a collector run with a row this recent is still running
@@ -93,18 +93,10 @@ def _stream(session, query, chunk_rows: int):
         yield rows
 
 
-def _scaled(values: list[int | None], scale: int):
-    """Fixed-point ints -> float64 in normal units, vectorised (nulls stay null).
-
-    Split into whole and fractional parts first: a large size (e.g. 97,248,586 units =
-    9.7e15 at 1e-8, above 2**53) does not convert to float exactly, but both parts do, so the
-    result is the float nearest the true value (and pyarrow's safe cast never refuses it)."""
+def _float_column(values: list[int | None], column: str):
+    """A fixed-point column as float64 in normal units; nulls stay null in the parquet file."""
     import pyarrow as pa
-    import pyarrow.compute as pc
-    ints = pa.array(values, pa.int64())
-    whole = pc.divide(ints, scale)                      # integer division: values are >= 0
-    frac = pc.subtract(ints, pc.multiply(whole, scale))
-    return pc.add(whole.cast(pa.float64()), pc.divide(frac.cast(pa.float64()), float(scale)))
+    return pa.array(to_float(values, SCALES[column]), from_pandas=True)
 
 
 EXPORT_FILES = ("bbo.parquet", "trades.parquet", "coverage.csv", "coins.csv", "README.md")
@@ -335,8 +327,10 @@ def _export(session_factory, scope_fn, out: Path, *, selection_file: str | Path 
                 _track_chunk("bbo", coin_col, server)
                 writer.write_table(pa.table({
                     "coin": coin_col, "server_time": server, "local_recv_time": recv, "connection_id": conn,
-                    "bid_px": _scaled(bid_px, PX_SCALE), "bid_sz": _scaled(bid_sz, SZ_SCALE), "bid_n": bid_n,
-                    "ask_px": _scaled(ask_px, PX_SCALE), "ask_sz": _scaled(ask_sz, SZ_SCALE), "ask_n": ask_n,
+                    "bid_px": _float_column(bid_px, "bid_px"), "bid_sz": _float_column(bid_sz, "bid_sz"),
+                    "bid_n": bid_n,
+                    "ask_px": _float_column(ask_px, "ask_px"), "ask_sz": _float_column(ask_sz, "ask_sz"),
+                    "ask_n": ask_n,
                     "is_snapshot": [i in first_ids for i in ids],
                 }, schema=bbo_schema))
                 n += len(rows)
@@ -368,10 +362,11 @@ def _export(session_factory, scope_fn, out: Path, *, selection_file: str | Path 
                 _track_chunk("trades", coin_col, server)
                 writer.write_table(pa.table({
                     "coin": coin_col, "tid": tid, "server_time": server, "local_recv_time": recv,
-                    "connection_id": conn, "side": side, "px": _scaled(px, PX_SCALE),
-                    "sz": _scaled(sz, SZ_SCALE), "hash": hsh, "buyer": buyer, "seller": seller,
-                    "mid_at_recv": _scaled(mid, PX_SCALE), "best_bid_at_recv": _scaled(bbid, PX_SCALE),
-                    "best_ask_at_recv": _scaled(bask, PX_SCALE),
+                    "connection_id": conn, "side": side, "px": _float_column(px, "px"),
+                    "sz": _float_column(sz, "sz"), "hash": hsh, "buyer": buyer, "seller": seller,
+                    "mid_at_recv": _float_column(mid, "mid_at_recv"),
+                    "best_bid_at_recv": _float_column(bbid, "best_bid_at_recv"),
+                    "best_ask_at_recv": _float_column(bask, "best_ask_at_recv"),
                 }, schema=trade_schema))
                 n += len(rows)
                 progress(f"trades: {n:,} rows")
@@ -388,9 +383,8 @@ def _export(session_factory, scope_fn, out: Path, *, selection_file: str | Path 
         for coin_id, (name, kind, szd) in sorted(assets.items(), key=lambda kv: (is_spot(kv[1][0]), kv[1][0].lower())):
             merged = merge_intervals(intervals.get(name, []))
             lo, hi = bounds.get(name, [None, None])
-            dex = name.split(":", 1)[0] if ":" in name else ""
             w.writerow([name, {"perpetual": "native"}.get(kind, kind),
-                        stable.get(name, "USDC") if is_spot(name) else stable.get(dex, ""), szd,
+                        stable.get(name, "USDC") if is_spot(name) else stable.get(dex_of(name), ""), szd,
                         counts["bbo"].get(name, 0), counts["trades"].get(name, 0), _utc(lo), _utc(hi),
                         round(sum(e - s for s, e in merged) / 60_000, 1), _gaps(merged, lo_ms, hi_ms),
                         "" if name not in picked else f"{picked[name]:.0f}"])
