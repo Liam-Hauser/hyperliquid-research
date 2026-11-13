@@ -38,3 +38,11 @@ def test_float_noise_from_the_exchange_snaps_to_the_grid_only_when_asked():
     with pytest.raises(ValueError):
         to_fixed("1.000000004", SZ_SCALE, float_noise_ok=True)
     assert to_fixed("73748.0", SZ_SCALE, float_noise_ok=True) == 7_374_800_000_000   # exact stays exact
+
+
+def test_to_fixed_never_rounds_long_inputs():
+    """A value whose 10^8-scaled form needs more than 28 digits must raise, not be silently rounded."""
+    with pytest.raises(ValueError):
+        to_fixed("1.000000000000000000000000000001")
+    with pytest.raises(ValueError):
+        to_fixed("12345678901234567890.123456789")

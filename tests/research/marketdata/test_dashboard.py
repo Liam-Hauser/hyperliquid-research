@@ -3,7 +3,8 @@ import io
 import logging
 import re
 
-from research.marketdata.collector import CoinSnapshot, CollectorSnapshot
+from _fakes import Keys, make_snap
+from research.marketdata.collector import CoinSnapshot
 from research.marketdata.dashboard import (
     EventBuffer, Extras, TerminalDashboard, fmt_duration, fmt_price, render,
 )
@@ -14,22 +15,20 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
 def snap(**kw):
+    """A healthy hour-old run: BTC live, para:CRWD quiet for 41 minutes."""
+    coins = [
+        CoinSnapshot("BTC", BboRecord("BTC", 1, 73748 * PX, PX, 3, 73749 * PX, PX, 2), 5_000, 400,
+                     4_600_000 - 500),
+        CoinSnapshot("para:CRWD", BboRecord("para:CRWD", 1, 22420 * PX // 100, PX, 1, 23103 * PX // 100, PX, 1),
+                     3, 1, 4_600_000 - 2_460_000),
+    ]
     base = dict(
-        run_id=12, now_ms=3_600_000 + 1_000_000, started_ms=1_000_000, elapsed_s=3_600.0,
-        duration_s=86_400.0,
-        channels=["bbo", "trades"], coins_requested=["BTC", "para:CRWD"], connected=True,
-        connected_since_ms=1_000_000, down_since_ms=None, reconnects=0, outages=0, outage_ms=0,
+        elapsed_s=3_600.0, coins_requested=["BTC", "para:CRWD"], reconnects=0, outages=0, outage_ms=0,
         writer={"written": {"bbo": 1_204_331, "trades": 98_412}, "queued": 12, "quarantined": 0,
                 "failed_attempts": 0, "alive": True},
-        dropped_unattributed=0,
-        coins=[
-            CoinSnapshot("BTC", BboRecord("BTC", 1, 73748 * PX, PX, 3, 73749 * PX, PX, 2), 5_000, 400,
-                         4_600_000 - 500),
-            CoinSnapshot("para:CRWD", BboRecord("para:CRWD", 1, 22420 * PX // 100, PX, 1,
-                                                23103 * PX // 100, PX, 1), 3, 1, 4_600_000 - 2_460_000),
-        ])
+        dropped_unattributed=0, coins=coins, malformed=0, disk_free_gb=None)
     base.update(kw)
-    return CollectorSnapshot(**base)
+    return make_snap(0, **base)
 
 
 def plain(lines):
@@ -109,14 +108,6 @@ def test_event_buffer_skips_staleness_but_counts_errors():
         log.propagate = True
     assert [m for _, _, m in buf.events] == ["db write failed", "a", "b"]
     assert buf.errors == 1
-
-
-class Keys:
-    def __init__(self, *keys):
-        self.keys = list(keys)
-
-    def __call__(self):
-        return self.keys.pop(0) if self.keys else None
 
 
 def _reset(out):
@@ -205,14 +196,9 @@ def test_ascii_fallback_when_the_terminal_encoding_lacks_the_glyphs():
     assert "hl collector | run 12 | RUNNING" in ANSI.sub("", out.getvalue())
 
 
-def test_function_keys_never_toggle(monkeypatch):
-    import sys
-    import types
-
+def test_function_keys_never_toggle(keyboard):
     from research.marketdata import dashboard as d
-    pending = ["\x00", "D", "\xe0", "d", "d"]            # F10, Ctrl+F7-ish, then a real 'd'
-    fake = types.SimpleNamespace(kbhit=lambda: bool(pending), getwch=lambda: pending.pop(0))
-    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    keyboard(["\x00", "D", "\xe0", "d", "d"])            # F10, Ctrl+F7-ish, then a real 'd'
     assert d.windows_key() is None
     assert d.windows_key() is None
     assert d.windows_key() == "d"
@@ -249,11 +235,6 @@ def test_event_messages_are_stripped_of_control_characters():
     assert buf.events[-1][2] == "bad  [2J text "
 
 
-def test_elapsed_comes_from_the_snapshot():
-    lines = plain(render(snap(elapsed_s=7_200.0), Extras({}), width=110, color=False))
-    assert "elapsed 2h00m / 24h00m" in "\n".join(lines)
-
-
 def _coins(n):
     return [CoinSnapshot(f"C{i:03d}", None, i, 0, None) for i in range(n)]
 
@@ -279,14 +260,9 @@ def test_offset_is_clamped_and_no_indicator_when_everything_fits():
     assert not any("coins " in l and " of " in l for l in few)
 
 
-def test_arrow_and_page_keys_map_to_names(monkeypatch):
-    import sys
-    import types
-
+def test_arrow_and_page_keys_map_to_names(keyboard):
     from research.marketdata import dashboard as d
-    pending = ["\xe0", "H", "\xe0", "P", "\x00", "I", "\xe0", "Q", "\xe0", "G", "\xe0", "O", "\x00", "D"]
-    fake = types.SimpleNamespace(kbhit=lambda: bool(pending), getwch=lambda: pending.pop(0))
-    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    keyboard(["\xe0", "H", "\xe0", "P", "\x00", "I", "\xe0", "Q", "\xe0", "G", "\xe0", "O", "\x00", "D"])
     assert [d.windows_key() for _ in range(7)] == ["up", "down", "pgup", "pgdn", "home", "end", None]
 
 

@@ -10,6 +10,7 @@ import urllib.request
 
 import pytest
 
+from _fakes import PX, QUOTES, big_snap, make_snap
 from research.cli import build_arg_parser, main
 from research.marketdata import status_page
 from research.marketdata.collector import CoinSnapshot
@@ -18,7 +19,6 @@ from research.marketdata.status_page import (
     RateTracker, allowed_bind, make_server, render_status_html, server_class_for,
 )
 from research.marketdata.status_file import snapshot_from_json, snapshot_to_json
-from test_status_file import PX, QUOTES, big_snap, make_snap
 
 
 def make_doc(snap=None, quotes=QUOTES, *, written_at_ms=None, events=(), errors=0):
@@ -441,9 +441,16 @@ def test_localhost_binds_the_ipv4_loopback_explicitly(tmp_path):
 
 # -- CLI -------------------------------------------------------------------------------------------
 
-def test_parser_defaults():
-    args = build_arg_parser().parse_args(["status-page"])
+def test_parser_defaults_and_the_status_file_flag_of_collect_watch_and_status_page():
+    parser = build_arg_parser()
+    args = parser.parse_args(["status-page"])
     assert (args.host, args.port, args.status_file) == ("127.0.0.1", 8787, "logs/status.json")
+    base = ["collect", "--coins", "BTC", "--hours", "1"]
+    assert parser.parse_args(base).status_file == "logs/status.json"
+    assert parser.parse_args([*base, "--status-file", ""]).status_file == ""
+    assert parser.parse_args([*base, "--status-file", "x/s.json"]).status_file == "x/s.json"
+    assert parser.parse_args(["watch"]).status_file == "logs/status.json"
+    assert parser.parse_args(["watch", "--status-file", "a.json"]).status_file == "a.json"
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.10", "::", "8.8.8.8"])

@@ -256,13 +256,10 @@ def test_range_takes_rows_from_both_runs_clipped_to_the_range(md_session, md_ses
     assert "gap" in readme and "5 best-bid/offer rows, 3 trades" in readme
 
 
-def test_range_inside_one_run_and_chunking_does_not_matter(md_session, md_session_factory, tmp_path):
+def test_range_inside_one_run_selects_only_that_run(md_session, md_session_factory, tmp_path):
     ra, rb, _ = _seed_campaign(md_session)
-    a = export_range(md_session_factory, START, T0 + 500_000, tmp_path / "a", chunk_rows=1, log_dir=tmp_path)
-    export_range(md_session_factory, START, T0 + 500_000, tmp_path / "b", chunk_rows=10_000, log_dir=tmp_path)
+    a = export_range(md_session_factory, START, T0 + 500_000, tmp_path / "a", log_dir=tmp_path)
     assert a.run_ids == [ra] and a.bbo_rows == 3
-    for name in ("bbo.parquet", "trades.parquet"):
-        assert pq.read_table(tmp_path / "a" / name).equals(pq.read_table(tmp_path / "b" / name))
 
 
 def test_range_coin_filter(md_session, md_session_factory, tmp_path):

@@ -1,4 +1,8 @@
+import logging
 import os
+import sys
+import types
+from unittest.mock import patch
 
 import pytest
 from dotenv import load_dotenv
@@ -8,6 +12,7 @@ from sqlalchemy.orm import sessionmaker
 
 load_dotenv()
 
+DB_URL = "postgresql://u:p@localhost:5432/hl_general"   # CLI tests only: never connected to
 TEST_DB_NAME = "hl_general_test"
 REQUIRED_TABLES = {
     "assets",
@@ -100,3 +105,48 @@ def _all_usdc(monkeypatch):
     from research.marketdata.stablecoins import QuoteInfo
     monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes",
                         lambda client, coins: QuoteInfo({c: "USDC" for c in coins}, {}))
+
+
+@pytest.fixture
+def db_url(monkeypatch):
+    """MARKET_DATA_DATABASE_URL for the CLI tests (a name the deny-list accepts; no connection is made)."""
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    return DB_URL
+
+
+@pytest.fixture
+def isolated(monkeypatch, tmp_path):
+    """Run in a temp cwd (logs/ lands there) and leave the root logger as found."""
+    monkeypatch.chdir(tmp_path)
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    yield
+    for h in list(root.handlers):
+        if h not in handlers:
+            root.removeHandler(h)
+            h.close()
+    root.setLevel(level)
+
+
+@pytest.fixture
+def market_client():
+    with patch("research.marketdata.collect_cli.HyperliquidMarketClient") as client_cls:
+        yield client_cls
+
+
+@pytest.fixture
+def patched(market_client):
+    """collect_cli with the collector (and the market client) patched out; yields the collector class."""
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls:
+        collector_cls.return_value.run.return_value = 5
+        yield collector_cls
+
+
+@pytest.fixture
+def keyboard(monkeypatch):
+    """Fake msvcrt: ``keyboard(chars)`` queues the characters ``dashboard.windows_key`` reads."""
+    def feed(chars):
+        pending = list(chars)
+        fake = types.SimpleNamespace(kbhit=lambda: bool(pending), getwch=lambda: pending.pop(0))
+        monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    return feed

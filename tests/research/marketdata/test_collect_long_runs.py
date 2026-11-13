@@ -7,7 +7,6 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -16,23 +15,9 @@ from research.marketdata.collect_cli import (
     LOCK_ENV, DailyFileHandler, _InstanceLock, _until, default_lock_path, run_collect,
 )
 
-DB_URL = "postgresql://u:p@localhost:5432/hl_general"
 NOW = datetime(2026, 11, 26, 10, 0, 0, tzinfo=timezone.utc)
 
-
-@pytest.fixture(autouse=True)
-def _isolated(monkeypatch, tmp_path):
-    """Run in a temp cwd (logs/ lands there) and leave the root logger as found."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    root = logging.getLogger()
-    handlers, level = list(root.handlers), root.level
-    yield
-    for h in list(root.handlers):
-        if h not in handlers:
-            root.removeHandler(h)
-            h.close()
-    root.setLevel(level)
+pytestmark = pytest.mark.usefixtures("isolated", "db_url")
 
 
 @pytest.fixture
@@ -44,14 +29,6 @@ def frozen_now(monkeypatch):
 
     monkeypatch.setattr("research.marketdata.collect_cli.datetime", FrozenDatetime)
     return NOW
-
-
-@pytest.fixture
-def patched():
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
-        collector_cls.return_value.run.return_value = 5
-        yield collector_cls
 
 
 def _stamp(moment: datetime) -> str:

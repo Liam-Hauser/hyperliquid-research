@@ -5,6 +5,7 @@ import threading
 
 import pytest
 
+from _fakes import Keys, make_snap
 from research.marketdata.dashboard import ASCII_GLYPHS, UNICODE_GLYPHS, TerminalDashboard
 from research.marketdata.inventory import (
     HOUR_MS, CoinInventory, Inventory, InventoryView, build_inventory, hour_cells, load_counts,
@@ -127,17 +128,7 @@ def test_view_shows_load_errors_instead_of_raising():
     assert "could not load: database is down" in text
 
 
-class Keys:
-    def __init__(self):
-        self.keys = []
-
-    def __call__(self):
-        return self.keys.pop(0) if self.keys else None
-
-
 def test_dashboard_i_opens_and_closes_the_overview():
-    from test_dashboard import snap
-
     loads = []
 
     def loader(on_partial, stablecoins, **_):
@@ -148,20 +139,20 @@ def test_dashboard_i_opens_and_closes_the_overview():
     out, keys = io.StringIO(), Keys()
     dash = TerminalDashboard(None, stream=out, key_source=keys, size=lambda: (130, 40),
                              redraw_interval_s=0, inventory=view)
-    dash.tick(snap())
+    dash.tick(make_snap())
     assert loads == []                                   # closed: nothing loaded
     keys.keys.append("i")
-    dash.tick(snap())
+    dash.tick(make_snap())
     view._thread.join(5)
     out.truncate(0)
     out.seek(0)
-    dash.tick(snap())
+    dash.tick(make_snap())
     frame = ANSI.sub("", out.getvalue().split("\x1b[H")[-1])
     assert "data in the database" in frame and "RUNNING" in frame and " C0 " in frame
     keys.keys.append("i")
     out.truncate(0)
     out.seek(0)
-    dash.tick(snap())
+    dash.tick(make_snap())
     assert view.inventory is None and "coin" in ANSI.sub("", out.getvalue())
     dash.close()
 

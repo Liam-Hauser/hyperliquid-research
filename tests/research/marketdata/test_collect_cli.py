@@ -7,38 +7,23 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from research.cli import main
+from research.marketdata.stablecoins import QuoteInfo
+from research.marketdata.universe import CoinVolume
 
-DB_URL = "postgresql://u:p@localhost:5432/hl_general"
-
-
-@pytest.fixture(autouse=True)
-def _isolated(monkeypatch, tmp_path):
-    """Run in a temp cwd (logs/ lands there) and leave the root logger as found."""
-    monkeypatch.chdir(tmp_path)
-    root = logging.getLogger()
-    handlers, level = list(root.handlers), root.level
-    yield
-    for h in list(root.handlers):
-        if h not in handlers:
-            root.removeHandler(h)
-            h.close()
-    root.setLevel(level)
+pytestmark = pytest.mark.usefixtures("isolated", "db_url")
 
 
-def test_collect_parses_args(monkeypatch, tmp_path, capsys):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient") as client_cls:
-        collector_cls.return_value.run.return_value = 7
-        main(["collect", "--coins", "BTC,ETH", "--hours", "0.01"])
+def test_collect_parses_args(patched, market_client, capsys):
+    patched.return_value.run.return_value = 7
+    main(["collect", "--coins", "BTC,ETH", "--hours", "0.01"])
 
-    args, kwargs = collector_cls.call_args
+    args, kwargs = patched.call_args
     assert args[0] == ["BTC", "ETH"]
     assert args[1] == ["bbo", "trades"]
     assert kwargs["duration_s"] == 36.0
-    assert args[3] is client_cls.return_value
-    client_cls.assert_called_once_with(max_retries=5, min_interval_s=0.2)
-    collector_cls.return_value.run.assert_called_once_with()
+    assert args[3] is market_client.return_value
+    market_client.assert_called_once_with(max_retries=5, min_interval_s=0.2)
+    patched.return_value.run.assert_called_once_with()
     assert "7" in capsys.readouterr().out
 
     quarantine = Path(kwargs["quarantine_path"])
@@ -47,84 +32,131 @@ def test_collect_parses_args(monkeypatch, tmp_path, capsys):
     assert len(list(Path("logs").glob("collect_*.log"))) == 1
 
 
-def test_collect_keeps_coin_case_and_custom_channels(monkeypatch):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
-        collector_cls.return_value.run.return_value = 1
-        main(["collect", "--coins", "kPEPE", "--hours", "1", "--channels", "trades"])
-    args, kwargs = collector_cls.call_args
+def test_collect_keeps_coin_case_and_custom_channels(patched):
+    main(["collect", "--coins", "kPEPE", "--hours", "1", "--channels", "trades"])
+    args, kwargs = patched.call_args
     assert args[0] == ["kPEPE"]
     assert args[1] == ["trades"]
     assert kwargs["duration_s"] == 3600.0
 
 
-def test_collect_logs_to_file_with_utc_format(monkeypatch):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
-        collector_cls.return_value.run.side_effect = lambda: (logging.getLogger("x").info("hello-log") or 3)
-        main(["collect", "--coins", "BTC", "--hours", "1"])
+@pytest.mark.parametrize("coins, expected", [
+    (" BTC , ETH ", ["BTC", "ETH"]),
+    ("BTC,ETH,", ["BTC", "ETH"]),
+    ("BTC,,ETH", ["BTC", "ETH"]),
+    (",BTC", ["BTC"]),
+    ("xyz:BIRD,kPEPE", ["xyz:BIRD", "kPEPE"]),
+    ("ETH,BTC,ETH, BTC,SOL", ["ETH", "BTC", "SOL"]),
+])
+def test_coin_list_whitespace_empty_items_and_duplicates(patched, coins, expected):
+    """Spaces, trailing commas and empty items in --coins are ignored, duplicates dropped with the
+    order kept; names keep their case."""
+    main(["collect", "--coins", coins, "--hours", "1"])
+    args, _kw = patched.call_args
+    assert args[0] == expected
+
+
+@pytest.mark.parametrize("coins", ["", " ", ",", ",,", " , "])
+def test_no_coins_rejected(patched, coins):
+    """--coins with no actual coin is a usage error (exit 2), collector never built."""
+    with pytest.raises(SystemExit) as exc:
+        main(["collect", "--coins", coins, "--hours", "1"])
+    assert exc.value.code == 2
+    patched.assert_not_called()
+
+
+@pytest.mark.parametrize("hours", ["0", "-1", "-0.5", "abc", "nan", "", "1e-400"])
+def test_bad_hours_rejected(patched, hours):
+    """--hours that is zero, negative, non-numeric, NaN, empty or underflows to 0 is exit 2."""
+    with pytest.raises(SystemExit) as exc:
+        main(["collect", "--coins", "BTC", "--hours", hours])
+    assert exc.value.code == 2
+    patched.assert_not_called()
+
+
+@pytest.mark.parametrize("hours", ["inf", "-inf", "Infinity", "nan", "744.0001", "1000"])
+def test_infinite_or_over_a_week_hours_rejected(patched, capsys, hours):
+    """--hours must be finite and at most 744 (31 days): otherwise exit 2 with a clear message."""
+    with pytest.raises(SystemExit) as exc:
+        main(["collect", "--coins", "BTC", "--hours", hours])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "--hours" in err
+    if hours in ("744.0001", "1000"):
+        assert "744" in err
+
+
+def test_31_days_is_the_maximum(patched):
+    """--hours 744 is accepted (exactly 31 days)."""
+    main(["collect", "--coins", "BTC", "--hours", "744"])
+    assert patched.call_args[1]["duration_s"] == 744 * 3600
+
+
+@pytest.mark.parametrize("channels, bad", [("l2Book", "l2Book"), ("bbo,l2Book", "l2Book"), ("bbo,BBO", "BBO"),
+                                           ("trade", "trade"), (",", None), ("", None)])
+def test_unknown_or_empty_channels_rejected(patched, capsys, channels, bad):
+    """Unknown (incl. wrong case) channels are rejected naming them; empty lists are rejected."""
+    with pytest.raises(SystemExit) as exc:
+        main(["collect", "--coins", "BTC", "--hours", "1", "--channels", channels])
+    assert exc.value.code == 2
+    if bad:
+        assert bad in capsys.readouterr().err
+    patched.assert_not_called()
+
+
+def test_duplicate_channels_deduplicated(patched):
+    """--channels bbo,trades,bbo is passed on as [bbo, trades] (like --coins, order kept)."""
+    main(["collect", "--coins", "BTC", "--hours", "1", "--channels", "bbo,trades,bbo, trades"])
+    assert patched.call_args[0][1] == ["bbo", "trades"]
+    main(["collect", "--coins", "BTC", "--hours", "1", "--channels", "bbo,,bbo,"])
+    assert patched.call_args[0][1] == ["bbo"]
+
+
+def test_collect_logs_to_file_with_utc_format(patched):
+    patched.return_value.run.side_effect = lambda: (logging.getLogger("x").info("hello-log") or 3)
+    main(["collect", "--coins", "BTC", "--hours", "1"])
     (log_file,) = Path("logs").glob("collect_*.log")
     text = log_file.read_text()
     assert "hello-log" in text
     assert "Z" in text.splitlines()[0] or "+0000" in text.splitlines()[0]
 
 
-def test_collect_requires_db_url(monkeypatch):
+def test_collect_requires_db_url(patched, monkeypatch):
     monkeypatch.delenv("MARKET_DATA_DATABASE_URL", raising=False)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls:
-        with pytest.raises(SystemExit) as exc:
-            main(["collect", "--coins", "BTC", "--hours", "1"])
+    with pytest.raises(SystemExit) as exc:
+        main(["collect", "--coins", "BTC", "--hours", "1"])
     assert exc.value.code not in (0, None)
     assert "MARKET_DATA_DATABASE_URL" in str(exc.value.code)
-    collector_cls.assert_not_called()
+    patched.assert_not_called()
 
 
-@pytest.mark.parametrize("db", ["mm_test", "mm_test_pytest", "research_test", "perp_pairs",
-                                "perp_pairs_test", "hl_general_test"])
-def test_collect_rejects_denied_db(monkeypatch, db):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", f"postgresql://u:p@localhost:5432/{db}")
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls:
+@pytest.mark.parametrize("url, named", [
+    *((f"postgresql://u:p@localhost:5432/{db}", db) for db in
+      ("mm_test", "mm_test_pytest", "research_test", "perp_pairs", "perp_pairs_test", "hl_general_test")),
+    ("postgresql+psycopg2://u:p@localhost/mm_test?sslmode=require", "mm_test"),
+    ("postgresql://u:p@localhost:5432", None),  # no database: would silently use the server default
+    ("postgresql://u:p@localhost:5432/", None),
+    ("not a url", None),
+    ("", None),
+])
+def test_refused_database_urls_create_no_files(patched, monkeypatch, url, named):
+    """A deny-listed, database-less or invalid MARKET_DATA_DATABASE_URL exits non-zero, naming the
+    database, before any log/quarantine/spill file is created and before the collector is built."""
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", url)
+    with patch("research.marketdata.collect_cli.create_engine") as engine:
         with pytest.raises(SystemExit) as exc:
             main(["collect", "--coins", "BTC", "--hours", "1"])
     assert exc.value.code not in (0, None)
-    assert db in str(exc.value.code)
-    collector_cls.assert_not_called()
+    if named:
+        assert named in str(exc.value.code)
+    patched.assert_not_called()
+    engine.assert_not_called()
+    assert not Path("logs").exists()
 
 
-def test_collect_rejects_bad_channel(monkeypatch, capsys):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls:
-        with pytest.raises(SystemExit) as exc:
-            main(["collect", "--coins", "BTC", "--hours", "1", "--channels", "bbo,l2Book"])
-    assert exc.value.code == 2
-    assert "l2Book" in capsys.readouterr().err
-    collector_cls.assert_not_called()
-
-
-@pytest.mark.parametrize("hours", ["0", "-1", "abc"])
-def test_collect_rejects_bad_hours(monkeypatch, hours):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with pytest.raises(SystemExit) as exc:
-        main(["collect", "--coins", "BTC", "--hours", hours])
-    assert exc.value.code == 2
-
-
-def test_collect_rejects_empty_coins(monkeypatch):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with pytest.raises(SystemExit) as exc:
-        main(["collect", "--coins", ",", "--hours", "1"])
-    assert exc.value.code == 2
-
-
-def test_collect_passes_spill_path_with_same_stamp(monkeypatch):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
-        collector_cls.return_value.run.return_value = 1
-        main(["collect", "--coins", "BTC", "--hours", "1"])
-    _args, kwargs = collector_cls.call_args
+def test_collect_passes_spill_path_with_same_stamp(patched):
+    main(["collect", "--coins", "BTC", "--hours", "1"])
+    _args, kwargs = patched.call_args
     spill, quarantine = Path(kwargs["spill_path"]), Path(kwargs["quarantine_path"])
     assert spill.parent == Path("logs") and spill.suffix == ".jsonl"
     assert spill.name.startswith("unwritten_")
@@ -132,70 +164,50 @@ def test_collect_passes_spill_path_with_same_stamp(monkeypatch):
 
 
 @pytest.mark.parametrize("where", ["construct", "run"])
-def test_collect_crash_is_logged_to_file(monkeypatch, where):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
-        if where == "construct":
-            collector_cls.side_effect = ValueError("unknown coins: NOPE")
-        else:
-            collector_cls.return_value.run.side_effect = ValueError("unknown coins: NOPE")
-        with pytest.raises(ValueError, match="NOPE"):
-            main(["collect", "--coins", "NOPE", "--hours", "1"])
+def test_collect_crash_is_logged_to_file(patched, where):
+    if where == "construct":
+        patched.side_effect = ValueError("unknown coins: NOPE")
+    else:
+        patched.return_value.run.side_effect = ValueError("unknown coins: NOPE")
+    with pytest.raises(ValueError, match="NOPE"):
+        main(["collect", "--coins", "NOPE", "--hours", "1"])
     (log_file,) = Path("logs").glob("collect_*.log")
     text = log_file.read_text(encoding="utf-8")
     assert "collect failed" in text
     assert "ValueError: unknown coins: NOPE" in text  # traceback included
 
 
-def test_collect_dedupes_coins_preserving_order(monkeypatch):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
-        collector_cls.return_value.run.return_value = 1
-        main(["collect", "--coins", "ETH,BTC,ETH, BTC,SOL", "--hours", "1"])
-    args, _kwargs = collector_cls.call_args
-    assert args[0] == ["ETH", "BTC", "SOL"]
-
-
-from research.marketdata.universe import CoinVolume  # noqa: E402
-
 VOLUMES = [CoinVolume("BTC", "native", 2e9), CoinVolume("xyz:NVDA", "hip3", 1e9),
            CoinVolume("MID", "native", 1e6), CoinVolume("para:CRWD", "hip3", 660.0)]
 
 
-def _run_by_volume(monkeypatch, argv, volumes=VOLUMES):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient") as client_cls, \
-            patch("research.marketdata.collect_cli.list_perp_volumes", return_value=volumes) as lister:
-        collector_cls.return_value.run.return_value = 3
+def _run_by_volume(patched, argv, volumes=VOLUMES):
+    with patch("research.marketdata.collect_cli.list_perp_volumes", return_value=volumes) as lister:
         main(["collect", "--hours", "1", *argv])
-    return collector_cls, client_cls, lister
+    return lister
 
 
-def test_by_volume_selects_ladder_and_passes_it_to_the_collector(monkeypatch):
-    collector_cls, client_cls, lister = _run_by_volume(monkeypatch, ["--by-volume", "3"])
-    lister.assert_called_once_with(client_cls.return_value, universes=["native", "hip3"])
-    args, kwargs = collector_cls.call_args
+def test_by_volume_selects_ladder_and_passes_it_to_the_collector(patched, market_client):
+    lister = _run_by_volume(patched, ["--by-volume", "3"])
+    lister.assert_called_once_with(market_client.return_value, universes=["native", "hip3"])
+    args, kwargs = patched.call_args
     assert args[0] == ["BTC", "MID", "para:CRWD"]
-    assert args[3] is client_cls.return_value            # one client for selection and collection
+    assert args[3] is market_client.return_value            # one client for selection and collection
     assert kwargs["notes_prefix"].startswith("by_volume=3 universe=native,hip3")
 
 
-def test_by_volume_filters_universe_bounds_and_exclude(monkeypatch):
-    collector_cls, client_cls, lister = _run_by_volume(
-        monkeypatch, ["--by-volume", "2", "--universe", "hip3", "--max-volume", "1.5e9",
-                      "--min-volume", "100", "--exclude", "MID"])
-    lister.assert_called_once_with(client_cls.return_value, universes=["hip3"])
+def test_by_volume_filters_universe_bounds_and_exclude(patched, market_client):
+    lister = _run_by_volume(patched, ["--by-volume", "2", "--universe", "hip3", "--max-volume", "1.5e9",
+                                      "--min-volume", "100", "--exclude", "MID"])
+    lister.assert_called_once_with(market_client.return_value, universes=["hip3"])
     # lister is mocked, so the universe filter is not re-applied here; bounds and exclude are.
-    assert collector_cls.call_args[0][0] == ["xyz:NVDA", "para:CRWD"]
-    note = collector_cls.call_args[1]["notes_prefix"]
+    assert patched.call_args[0][0] == ["xyz:NVDA", "para:CRWD"]
+    note = patched.call_args[1]["notes_prefix"]
     assert "universe=hip3" in note and "min_volume=100" in note and "max_volume=1.5e+09" in note
 
 
-def test_by_volume_logs_each_pick_with_volume(monkeypatch, tmp_path):
-    _run_by_volume(monkeypatch, ["--by-volume", "2"])
+def test_by_volume_logs_each_pick_with_volume(patched):
+    _run_by_volume(patched, ["--by-volume", "2"])
     (log,) = Path("logs").glob("collect_*.log")
     text = log.read_text(encoding="utf-8")
     assert "BTC" in text and "para:CRWD" in text and "hip3" in text
@@ -211,200 +223,169 @@ def test_by_volume_logs_each_pick_with_volume(monkeypatch, tmp_path):
     ["--by-volume", "3", "--universe", "hip4"],
     ["--by-volume", "3", "--min-volume", "-1"], ["--by-volume", "3", "--max-volume", "inf"],
 ])
-def test_by_volume_bad_arguments_are_rejected(monkeypatch, argv):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls:
-        with pytest.raises(SystemExit) as exc:
-            main(["collect", "--hours", "1", *argv])
+def test_by_volume_bad_arguments_are_rejected(patched, argv):
+    with pytest.raises(SystemExit) as exc:
+        main(["collect", "--hours", "1", *argv])
     assert exc.value.code != 0
-    collector_cls.assert_not_called()
+    patched.assert_not_called()
 
 
-def test_by_volume_with_too_few_coins_fails_cleanly(monkeypatch):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient"), \
-            patch("research.marketdata.collect_cli.list_perp_volumes", return_value=VOLUMES[:1]):
+def test_by_volume_with_too_few_coins_fails_cleanly(patched):
+    with patch("research.marketdata.collect_cli.list_perp_volumes", return_value=VOLUMES[:1]):
         with pytest.raises(SystemExit) as exc:
             main(["collect", "--hours", "1", "--by-volume", "3"])
     assert "only 1" in str(exc.value.code)
-    collector_cls.assert_not_called()
+    patched.assert_not_called()
 
 
-def test_by_volume_warns_about_exclude_names_that_match_nothing(monkeypatch, caplog):
+def test_by_volume_warns_about_exclude_names_that_match_nothing(patched, caplog):
     with caplog.at_level(logging.WARNING):
-        _run_by_volume(monkeypatch, ["--by-volume", "2", "--exclude", "btc,MID"])
+        _run_by_volume(patched, ["--by-volume", "2", "--exclude", "btc,MID"])
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any("btc" in w and "MID" not in w for w in warnings)
 
 
-def _run_with_dashboard(monkeypatch, argv, supported):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient"), \
-            patch("research.marketdata.collect_cli.dashboard_supported", return_value=supported), \
+def _run_with_dashboard(argv, supported):
+    with patch("research.marketdata.collect_cli.dashboard_supported", return_value=supported), \
             patch("research.marketdata.collect_cli.TerminalDashboard") as dash_cls:
-        collector_cls.return_value.run.return_value = 1
         main(["collect", "--coins", "BTC", "--hours", "1", *argv])
-    return collector_cls, dash_cls
+    return dash_cls
 
 
-def test_dashboard_on_by_default_in_a_terminal_and_closed_at_the_end(monkeypatch):
+def test_dashboard_on_by_default_in_a_terminal_and_closed_at_the_end(patched, monkeypatch):
     monkeypatch.setattr("research.marketdata.collect_cli._stderr_is_terminal", lambda: True)
-    collector_cls, dash_cls = _run_with_dashboard(monkeypatch, [], supported=True)
-    assert collector_cls.call_args[1]["ui"] is dash_cls.return_value
+    dash_cls = _run_with_dashboard([], supported=True)
+    assert patched.call_args[1]["ui"] is dash_cls.return_value
     assert dash_cls.call_args[1]["visible"] is True
     assert isinstance(dash_cls.call_args[0][0], logging.StreamHandler)     # the console handler
     dash_cls.return_value.close.assert_called_once_with()
 
 
-def test_no_dashboard_starts_hidden(monkeypatch):
-    _, dash_cls = _run_with_dashboard(monkeypatch, ["--no-dashboard"], supported=True)
+def test_no_dashboard_starts_hidden(patched):
+    dash_cls = _run_with_dashboard(["--no-dashboard"], supported=True)
     assert dash_cls.call_args[1]["visible"] is False
 
 
-def test_no_dashboard_when_output_is_not_a_terminal(monkeypatch):
-    collector_cls, dash_cls = _run_with_dashboard(monkeypatch, [], supported=False)
+def test_no_dashboard_when_output_is_not_a_terminal(patched):
+    dash_cls = _run_with_dashboard([], supported=False)
     dash_cls.assert_not_called()
-    assert collector_cls.call_args[1]["ui"] is None
+    assert patched.call_args[1]["ui"] is None
 
 
+def test_dashboard_without_a_console_handler_gets_none(patched, monkeypatch):
+    monkeypatch.setattr("research.marketdata.collect_cli._stderr_is_terminal", lambda: False)
+    dash_cls = _run_with_dashboard([], supported=True)
+    assert dash_cls.call_args[0][0] is None
 
-def test_non_usdc_coins_add_their_stablecoin_pair_and_dashboard_gets_quotes(monkeypatch):
-    from research.marketdata.stablecoins import QuoteInfo
+
+def test_non_usdc_coins_add_their_stablecoin_pair_and_dashboard_gets_quotes(patched, monkeypatch):
     quotes = QuoteInfo({"BTC": "USDC", "flx:GOLD": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
     monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes", lambda client, coins: quotes)
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls,             patch("research.marketdata.collect_cli.HyperliquidMarketClient"),             patch("research.marketdata.collect_cli.dashboard_supported", return_value=True),             patch("research.marketdata.collect_cli.TerminalDashboard") as dash_cls:
-        collector_cls.return_value.run.return_value = 1
+    with patch("research.marketdata.collect_cli.dashboard_supported", return_value=True), \
+            patch("research.marketdata.collect_cli.TerminalDashboard") as dash_cls:
         main(["collect", "--coins", "BTC,flx:GOLD", "--hours", "1"])
-    args, kwargs = collector_cls.call_args
+    args, kwargs = patched.call_args
     assert args[0] == ["BTC", "flx:GOLD", "@230"]
     assert "stables=USDH:@230" in kwargs["notes_prefix"]
     assert dash_cls.call_args[1]["quotes"] is quotes
 
 
-def test_trades_only_collection_needs_no_stablecoin_pairs(monkeypatch):
+def test_trades_only_collection_needs_no_stablecoin_pairs(patched, monkeypatch):
     def boom(client, coins):
         raise AssertionError("not needed without bbo")
     monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes", boom)
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls,             patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
-        collector_cls.return_value.run.return_value = 1
-        main(["collect", "--coins", "flx:GOLD", "--hours", "1", "--channels", "trades"])
-    assert collector_cls.call_args[0][0] == ["flx:GOLD"]
+    main(["collect", "--coins", "flx:GOLD", "--hours", "1", "--channels", "trades"])
+    assert patched.call_args[0][0] == ["flx:GOLD"]
 
 
-def test_a_failing_stablecoin_lookup_never_aborts_the_collection(monkeypatch, caplog):
+def test_a_failing_stablecoin_lookup_never_aborts_the_collection(patched, monkeypatch, caplog):
     def down(client, coins):
         raise ConnectionError("api unreachable")
     monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes", down)
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
-        collector_cls.return_value.run.return_value = 1
-        with caplog.at_level(logging.WARNING):
-            main(["collect", "--coins", "flx:GOLD", "--hours", "1"])
-    assert collector_cls.call_args[0][0] == ["flx:GOLD"]
-    assert collector_cls.call_args[1]["bbo_only"] == []
+    with caplog.at_level(logging.WARNING):
+        main(["collect", "--coins", "flx:GOLD", "--hours", "1"])
+    assert patched.call_args[0][0] == ["flx:GOLD"]
+    assert patched.call_args[1]["bbo_only"] == []
     assert any("stablecoin lookup failed" in r.getMessage() for r in caplog.records)
 
 
-def test_stablecoin_pairs_are_collected_bbo_only(monkeypatch):
-    from research.marketdata.stablecoins import QuoteInfo
+def test_stablecoin_pairs_are_collected_bbo_only(patched, monkeypatch):
     quotes = QuoteInfo({"flx:GOLD": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
     monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes", lambda client, coins: quotes)
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
-        collector_cls.return_value.run.return_value = 1
-        main(["collect", "--coins", "flx:GOLD", "--hours", "1"])
-    assert collector_cls.call_args[1]["bbo_only"] == ["@230"]
+    main(["collect", "--coins", "flx:GOLD", "--hours", "1"])
+    assert patched.call_args[1]["bbo_only"] == ["@230"]
 
 
-def _guarded_paths(monkeypatch, tmp_path, url, data_dir):
+def _guarded_paths(patched, monkeypatch, url, data_dir):
     """Run `collect` with the collector patched out; return the paths the DiskGuard was built for."""
     monkeypatch.setenv("MARKET_DATA_DATABASE_URL", url)
     looked_up = []
     monkeypatch.setattr("research.marketdata.collect_cli._postgres_data_dir",
                         lambda engine: looked_up.append(1) or data_dir)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient"), \
-            patch("research.marketdata.collect_cli.create_engine"):
-        collector_cls.return_value.run.return_value = 1
+    with patch("research.marketdata.collect_cli.create_engine"):
         main(["collect", "--coins", "BTC", "--hours", "1"])
-    guard = collector_cls.call_args.kwargs["disk_guard"]
+    guard = patched.call_args.kwargs["disk_guard"]
     return [Path(p) for p in guard._paths], looked_up
 
 
-def test_disk_guard_covers_the_log_dir_and_a_local_postgres_data_dir(monkeypatch, tmp_path):
+def test_disk_guard_covers_the_log_dir_and_a_local_postgres_data_dir(patched, monkeypatch, db_url, tmp_path):
     pgdata = tmp_path / "pgdata"
     pgdata.mkdir()
-    paths, _ = _guarded_paths(monkeypatch, tmp_path, DB_URL, pgdata)
+    paths, _ = _guarded_paths(patched, monkeypatch, db_url, pgdata)
     assert paths == [Path("logs"), pgdata]
 
 
-def test_disk_guard_only_covers_the_log_dir_for_a_remote_database(monkeypatch, tmp_path):
-    paths, looked_up = _guarded_paths(monkeypatch, tmp_path, "postgresql://u:p@db.example.com:5432/hl_general",
+def test_disk_guard_only_covers_the_log_dir_for_a_remote_database(patched, monkeypatch, tmp_path):
+    paths, looked_up = _guarded_paths(patched, monkeypatch, "postgresql://u:p@db.example.com:5432/hl_general",
                                       tmp_path)
     assert paths == [Path("logs")]
     assert looked_up == []
 
 
-def test_disk_guard_skips_an_unknown_data_dir(monkeypatch, tmp_path):
-    paths, _ = _guarded_paths(monkeypatch, tmp_path, DB_URL, None)
+def test_disk_guard_skips_an_unknown_data_dir(patched, monkeypatch, db_url):
+    paths, _ = _guarded_paths(patched, monkeypatch, db_url, None)
     assert paths == [Path("logs")]
 
 
-class _FakeEngine:
-    def __init__(self, value=None, exc=None):
-        self.value, self.exc = value, exc
-
-    def connect(self):
-        if self.exc:
-            raise self.exc
-        engine = self
-
-        class Conn:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def execute(self, stmt):
-                assert "data_directory" in str(stmt)
-                return MagicMock(scalar=lambda: engine.value)
-
-        return Conn()
+def _engine(value=None, connect_error=None):
+    """A stand-in engine whose `SHOW data_directory` returns ``value``."""
+    engine = MagicMock()
+    engine.connect.return_value.__enter__.return_value.execute.return_value.scalar.return_value = value
+    if connect_error:
+        engine.connect.side_effect = connect_error
+    return engine
 
 
 def test_postgres_data_dir_returns_an_existing_directory(tmp_path):
     from research.marketdata.collect_cli import _postgres_data_dir
 
-    assert _postgres_data_dir(_FakeEngine(str(tmp_path))) == tmp_path
+    engine = _engine(str(tmp_path))
+    assert _postgres_data_dir(engine) == tmp_path
+    (stmt,), _ = engine.connect.return_value.__enter__.return_value.execute.call_args
+    assert "data_directory" in str(stmt)
 
 
-def test_postgres_data_dir_missing_dir_or_permission_error_is_skipped_with_a_warning(
-        monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize("failure", ["missing dir", "unreadable dir", "lookup fails"])
+def test_postgres_data_dir_failures_are_skipped_with_a_warning(monkeypatch, tmp_path, caplog, failure):
     from research.marketdata.collect_cli import _postgres_data_dir
 
-    with caplog.at_level(logging.WARNING, logger="research.marketdata.collect_cli"):
-        assert _postgres_data_dir(_FakeEngine(str(tmp_path / "nope"))) is None
-
+    engine = _engine(str(tmp_path / "nope" if failure == "missing dir" else tmp_path))
+    if failure == "unreadable dir":
         def denied(self):
             raise PermissionError("no traverse")
 
         monkeypatch.setattr(Path, "is_dir", denied)
-        assert _postgres_data_dir(_FakeEngine(str(tmp_path))) is None
+    if failure == "lookup fails":
+        engine = _engine(connect_error=RuntimeError("no server"))
+    with caplog.at_level(logging.WARNING, logger="research.marketdata.collect_cli"):
+        assert _postgres_data_dir(engine) is None
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 2
-    assert all("Postgres data directory unknown; its drive is not disk-guarded" in r.getMessage()
-               for r in warnings)
+    assert len(warnings) == 1
+    assert "Postgres data directory unknown; its drive is not disk-guarded" in warnings[0].getMessage()
 
 
 def test_startup_survives_an_unreadable_postgres_data_dir_and_guards_the_log_dir_only(
-        monkeypatch, tmp_path):
+        patched, monkeypatch, tmp_path):
     pgdata = tmp_path / "pgdata"
     pgdata.mkdir()
     real_is_dir = Path.is_dir
@@ -415,54 +396,36 @@ def test_startup_survives_an_unreadable_postgres_data_dir_and_guards_the_log_dir
         return real_is_dir(self)
 
     monkeypatch.setattr(Path, "is_dir", is_dir)
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls,             patch("research.marketdata.collect_cli.HyperliquidMarketClient"),             patch("research.marketdata.collect_cli.create_engine", return_value=_FakeEngine(str(pgdata))):
-        collector_cls.return_value.run.return_value = 1
+    with patch("research.marketdata.collect_cli.create_engine", return_value=_engine(str(pgdata))):
         main(["collect", "--coins", "BTC", "--hours", "1"])
-    assert [Path(p) for p in collector_cls.call_args.kwargs["disk_guard"]._paths] == [Path("logs")]
+    assert [Path(p) for p in patched.call_args.kwargs["disk_guard"]._paths] == [Path("logs")]
 
 
-def test_disk_guard_stop_exits_with_a_dedicated_code(monkeypatch):
+def test_disk_guard_stop_exits_with_a_dedicated_code(patched):
     from research.marketdata.collect_cli import EXIT_DISK_LOW
 
     assert EXIT_DISK_LOW == 4
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls,             patch("research.marketdata.collect_cli.HyperliquidMarketClient"),             patch("research.marketdata.collect_cli.create_engine"),             patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None):
-        collector_cls.return_value.run.return_value = 9
-        collector_cls.return_value.stopped_for_low_disk = True
+    patched.return_value.stopped_for_low_disk = True
+    with patch("research.marketdata.collect_cli.create_engine"), \
+            patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None):
         with pytest.raises(SystemExit) as exc:
             main(["collect", "--coins", "BTC", "--hours", "1"])
     assert exc.value.code == 4
 
 
-def test_a_normal_end_does_not_raise_systemexit(monkeypatch):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls,             patch("research.marketdata.collect_cli.HyperliquidMarketClient"),             patch("research.marketdata.collect_cli.create_engine"),             patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None):
-        collector_cls.return_value.run.return_value = 9
-        collector_cls.return_value.stopped_for_low_disk = False
+def test_a_normal_end_does_not_raise_systemexit(patched):
+    patched.return_value.stopped_for_low_disk = False
+    with patch("research.marketdata.collect_cli.create_engine"), \
+            patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None):
         main(["collect", "--coins", "BTC", "--hours", "1"])
 
 
-def test_postgres_data_dir_lookup_failure_is_skipped_not_fatal():
-    from research.marketdata.collect_cli import _postgres_data_dir
-
-    class Boom:
-        def connect(self):
-            raise RuntimeError("no server")
-
-    assert _postgres_data_dir(Boom()) is None
-
-
-def test_collector_engine_has_connect_timeout_and_tcp_keepalives_but_no_statement_timeout(monkeypatch):
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient"), \
-            patch("research.marketdata.collect_cli.create_engine") as engine_fn, \
+def test_collector_engine_has_connect_timeout_and_tcp_keepalives_but_no_statement_timeout(patched, db_url):
+    with patch("research.marketdata.collect_cli.create_engine") as engine_fn, \
             patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None):
-        collector_cls.return_value.run.return_value = 1
         main(["collect", "--coins", "BTC", "--hours", "1"])
     (url,), kwargs = engine_fn.call_args
-    assert url == DB_URL and kwargs["pool_pre_ping"] is True
+    assert url == db_url and kwargs["pool_pre_ping"] is True
     assert kwargs["connect_args"] == {"connect_timeout": 10, "keepalives": 1, "keepalives_idle": 30,
                                       "keepalives_interval": 10, "keepalives_count": 3}
     assert "options" not in kwargs["connect_args"]   # no statement_timeout on the writer's engine
@@ -474,10 +437,9 @@ def _console_handlers():
 
 
 @pytest.mark.parametrize("tty", [True, False])
-def test_console_log_only_when_stderr_is_a_terminal(monkeypatch, tty):
+def test_console_log_only_when_stderr_is_a_terminal(patched, monkeypatch, tty):
     """Under the supervisor stderr is a pipe into supervisor_collector.log: a console handler there
     would duplicate the daily log file line for line."""
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
     monkeypatch.setattr("research.marketdata.collect_cli._stderr_is_terminal", lambda: tty)
     seen = {}
 
@@ -485,16 +447,8 @@ def test_console_log_only_when_stderr_is_a_terminal(monkeypatch, tty):
         seen["console"] = _console_handlers()   # while the run is live
         return 1
 
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient"), \
-            patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None):
-        collector_cls.return_value.run.side_effect = run
+    patched.return_value.run.side_effect = run
+    with patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None):
         main(["collect", "--coins", "BTC", "--hours", "1"])
     assert len(seen["console"]) == (1 if tty else 0)
     assert len(list(Path("logs").glob("collect_*.log"))) == 1   # the file log is always there
-
-
-def test_dashboard_without_a_console_handler_gets_none(monkeypatch):
-    monkeypatch.setattr("research.marketdata.collect_cli._stderr_is_terminal", lambda: False)
-    _, dash_cls = _run_with_dashboard(monkeypatch, [], supported=True)
-    assert dash_cls.call_args[0][0] is None

@@ -1,8 +1,15 @@
-"""End-to-end collector test: real CollectionTracker, BatchWriter and asset sync on
-hl_general_test, driven by a scripted fake websocket client (no network)."""
+"""End-to-end collector tests: real CollectionTracker, BatchWriter and asset sync on hl_general_test,
+driven by a scripted fake websocket client (no network)."""
 
+import json
+import threading
+import time
+
+import pytest
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 
+from _fakes import PX, FakeMarketClient, ScriptedWs, bbo_msg, trades_msg
 from research.marketdata.collector import MarketDataCollector
 from research.marketdata.schema import (
     Bbo,
@@ -12,83 +19,23 @@ from research.marketdata.schema import (
     RunAssetActivity,
     Trade,
 )
-from research.marketdata.ws_client import DisconnectInfo
+from research.marketdata.tracker import CollectionTracker
+from research.marketdata.writer import BatchWriter
 
-PX = 10**8
+pytestmark = pytest.mark.integration
 
-
-class FakeMarketClient:
-    def meta(self):
-        return {"universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 40}]}
-
-
-def bbo(time, bid="100.0", ask="101.0"):
-    level = lambda px: {"px": px, "sz": "1.5", "n": 3}  # noqa: E731
-    return {"channel": "bbo", "data": {"coin": "BTC", "time": time, "bbo": [level(bid), level(ask)]}}
-
-
-def trades(*tid_times):
-    return {
-        "channel": "trades",
-        "data": [
-            {"coin": "BTC", "side": "B", "px": "100.5", "sz": "0.1", "time": t, "hash": "0x1",
-             "tid": tid, "users": ["0xb", "0xs"]}
-            for tid, t in tid_times
-        ],
-    }
-
-
-class ScriptedWs:
-    """Plays the script on the ws thread like the real client, then waits for stop."""
-
-    def __init__(self, script, **kw):
-        self.script = script
-        self.kw = kw
-        self.subs = []
-        self.reconnect_count = 0
-        self.last_packet_ms = None
-        self.connected = False
-
-    def subscribe(self, channel, coin):
-        self.subs.append((channel, coin))
-
-    def subscribe_snapshot(self, channel, coin):
-        pass
-
-    def unsubscribe_current(self, channel, coin):
-        pass
-
-    def run(self, stop):
-        for kind, *args in self.script:
-            if kind == "connect":
-                self.connected, self.last_packet_ms = True, None
-                self.kw["on_connect"](args[0])
-                for channel, coin in self.subs:
-                    self.kw["on_subscribed"](channel, coin, args[0])
-            elif kind == "msg":
-                msg, recv_ms = args
-                self.last_packet_ms = recv_ms
-                self.kw["on_message"](msg, recv_ms)
-            elif kind == "drop":
-                self.connected = False
-                self.kw["on_disconnect"](DisconnectInfo("close", "exchange", "gone", self.last_packet_ms))
-        stop.wait()
-        if self.connected:
-            self.kw["on_disconnect"](DisconnectInfo("shutdown", "us", None, self.last_packet_ms))
-
-
-SNAPSHOT_1 = trades((1, 900), (2, 950))
-SNAPSHOT_2 = trades((1, 900), (2, 950), (3, 1_200), (5, 1_500))  # replay incl. a gap trade
+SNAPSHOT_1 = trades_msg("BTC", (1, 900), (2, 950))
+SNAPSHOT_2 = trades_msg("BTC", (1, 900), (2, 950), (3, 1_200), (5, 1_500))  # replay incl. a gap trade
 SCRIPT = [
-    ("connect", 1_000),
-    ("msg", bbo(1_005), 1_005),  # bbo snapshot first, so the trades snapshot has a book to (not) use
-    ("msg", SNAPSHOT_1, 1_010),
-    ("msg", trades((3, 1_200)), 1_210),
-    ("drop",),
-    ("connect", 2_000),
-    ("msg", bbo(2_005, bid="200.0", ask="201.0"), 2_005),
-    ("msg", SNAPSHOT_2, 2_010),
-    ("msg", trades((4, 2_200)), 2_210),
+    lambda ws: ws.connect(1_000),
+    lambda ws: ws.message(bbo_msg("BTC", 1_005), 1_005),  # bbo snapshot first, so the trades snapshot has a book to (not) use
+    lambda ws: ws.message(SNAPSHOT_1, 1_010),
+    lambda ws: ws.message(trades_msg("BTC", (3, 1_200)), 1_210),
+    lambda ws: ws.disconnect(),
+    lambda ws: ws.connect(2_000),
+    lambda ws: ws.message(bbo_msg("BTC", 2_005, bid="200.0", ask="201.0"), 2_005),
+    lambda ws: ws.message(SNAPSHOT_2, 2_010),
+    lambda ws: ws.message(trades_msg("BTC", (4, 2_200)), 2_210),
 ]
 
 
@@ -135,3 +82,94 @@ def test_collector_end_to_end(md_session, md_session_factory):
             4: (second, 200 * PX, 20_050_000_000),  # live on connection 2
         }
         assert s.scalar(select(func.count()).select_from(Bbo)) == 2
+
+
+class OutageFactory:
+    """Wraps the test session factory; after ``outage(n)`` the next n sessions fail to connect."""
+
+    def __init__(self, factory):
+        self.factory = factory
+        self.lock = threading.Lock()
+        self.fail_next = 0
+        self.failed = 0
+
+    def outage(self, n):
+        with self.lock:
+            self.fail_next = n
+
+    def __call__(self):
+        with self.lock:
+            if self.fail_next:
+                self.fail_next -= 1
+                self.failed += 1
+                raise OperationalError("connect", {}, Exception("connection refused (simulated outage)"))
+        return self.factory()
+
+
+def trades(*tids):
+    """A replayed trade keeps its original time, so (server_time, coin_id, tid) dedupes it."""
+    return trades_msg("BTC", *((tid, 1_000 * tid) for tid in tids))
+
+
+def test_storm_poison_and_outage_end_to_end(md_session, md_session_factory, tmp_path):
+    """5 reconnect cycles, one bbo whose order count overflows INTEGER (poison) and a 4-call DB
+    outage mid-run: every run/connection/subscription/activity row is closed, no row lacks a
+    connection, trade tids are unique, the poison row is quarantined and row counts match."""
+    db = OutageFactory(md_session_factory)
+    script = []
+    for k in range(5):
+        base = 10_000 * (k + 1)
+        replay = [(k - 1) * 10 + 5] if k else []
+        script += [
+            lambda ws, base=base: ws.connect(base),
+            lambda ws, base=base, k=k: ws.message(bbo_msg("BTC", base + 1, bid=f"{100 + k}.0", ask=f"{101 + k}.0"),
+                                                  base + 1),
+            lambda ws, base=base, k=k, replay=replay: ws.message(trades(k * 10 + 1, *replay), base + 2),
+            lambda ws, base=base, k=k: ws.message(trades(k * 10 + 5), base + 3),
+        ]
+        if k == 2:
+            poison = bbo_msg("BTC", base + 4)
+            poison["data"]["bbo"][0]["n"] = 2**31
+            script.append(lambda ws, base=base, poison=poison: ws.message(poison, base + 4))
+            script.append(lambda ws: db.outage(4))
+        if k < 4:
+            script.append(lambda ws: ws.disconnect())
+
+    quarantine = tmp_path / "quarantine.jsonl"
+    writer = BatchWriter(db, max_batch_age_s=0.02, retry_delays_s=(0.01,), sleep=lambda _d: time.sleep(0.01),
+                         quarantine_path=quarantine, spill_path=tmp_path / "unwritten.jsonl")
+    collector = MarketDataCollector(
+        ["BTC"], ["bbo", "trades"], db, FakeMarketClient(),
+        duration_s=0.5,
+        ws_client_factory=lambda **kw: ScriptedWs(script, **kw),
+        tracker=CollectionTracker(db),
+        writer=writer,
+        clock_ms=lambda: 90_000,
+        db_retry_wait=lambda _d: time.sleep(0.01),
+    )
+    run_id = collector.run()
+
+    assert db.failed == 4  # the outage really happened
+    with md_session_factory() as s:
+        run = s.get(Run, run_id)
+        assert (run.ended_time, run.end_reason) == (90_000, "shutdown")
+        assert s.scalar(select(func.count()).select_from(RunAssetActivity).where(RunAssetActivity.ended_at.is_(None))) == 0
+        conns = s.scalars(select(Connection).order_by(Connection.init_time)).all()
+        assert len(conns) == 5
+        assert [c.ended_time for c in conns] == [10_000 * (k + 1) + (4 if k == 2 else 3) for k in range(4)] + [50_003]
+        assert [c.end_reason for c in conns] == ["close"] * 4 + ["shutdown"]
+        assert s.scalar(select(func.count()).select_from(ConnectionSubscription)) == 10
+        assert s.scalar(select(func.count()).select_from(ConnectionSubscription)
+                        .where(ConnectionSubscription.unsubscribed_at.is_(None))) == 0
+        for table in (Bbo, Trade):
+            assert s.scalar(select(func.count()).select_from(table).where(table.connection_id.is_(None))) == 0
+        tids = s.scalars(select(Trade.tid).order_by(Trade.tid)).all()
+        assert tids == sorted(k * 10 + d for k in range(5) for d in (1, 5))
+        assert s.scalar(select(func.count()).select_from(Bbo)) == 5
+        conn_ids = {c.id for c in conns}
+        assert set(s.scalars(select(Bbo.connection_id)).all()) == conn_ids
+
+    (line,) = quarantine.read_text(encoding="utf-8").splitlines()
+    record = json.loads(line)
+    assert record["table"] == "bbo" and record["row"]["bid_n"] == 2**31
+    assert not (tmp_path / "unwritten.jsonl").exists()

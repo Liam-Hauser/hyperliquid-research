@@ -2,13 +2,13 @@ import json
 import threading
 
 import pytest
-from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
+from sqlalchemy.exc import DataError, IntegrityError, InterfaceError, OperationalError
 
 from research.marketdata.schema import Bbo, Trade
 from research.marketdata.writer import _STOP, BatchWriter
 
 
-class FakeSession:
+class _SinkSession:
     def __init__(self, sink):
         self._sink = sink
         self._pending = []
@@ -16,13 +16,14 @@ class FakeSession:
     def execute(self, stmt, rows):
         self._sink.maybe_fail()
         if any(r.get("server_time") in self._sink.poison_times for r in rows):
-            raise IntegrityError("INSERT", {}, Exception("poison row"))
+            raise self._sink.poison_error("INSERT", {}, Exception("poison row"))
         self._pending.append((stmt.table.name, list(rows)))
 
     def commit(self):
-        self._sink.executes.extend(self._pending)
+        with self._sink.lock:
+            self._sink.executes.extend(self._pending)
+            self._sink.commits += 1
         self._pending = []
-        self._sink.commits += 1
 
     def rollback(self):
         self._pending = []
@@ -33,30 +34,41 @@ class FakeSession:
 
 
 class FakeSink:
-    """Callable session factory that records committed executes."""
+    """Thread-safe callable session factory that records committed executes. ``failures`` (or ``down``)
+    make executes fail transiently with ``error``; rows whose server_time is in ``poison_times`` fail
+    with ``poison_error``."""
 
-    def __init__(self, failures=0, poison_times=(), error=OperationalError):
+    def __init__(self, failures=0, poison_times=(), error=OperationalError, poison_error=IntegrityError):
+        self.lock = threading.Lock()
         self.poison_times = set(poison_times)
         self.error = error
+        self.poison_error = poison_error
         self.executes = []  # (table name, rows) committed
         self.commits = 0
         self.rollbacks = 0
         self.failures_left = failures
+        self.down = False
+        self.transient_failures = 0
+        self.failed = threading.Event()  # set once an execute has failed transiently
 
     def maybe_fail(self):
-        if self.failures_left > 0:
-            self.failures_left -= 1
-            raise self.error("INSERT", {}, Exception("db down"))
+        with self.lock:
+            if self.down or self.failures_left > 0:
+                self.failures_left = max(0, self.failures_left - 1)
+                self.transient_failures += 1
+                self.failed.set()
+                raise self.error("INSERT", {}, Exception("db down"))
 
     def __call__(self):
-        return FakeSession(self)
+        return _SinkSession(self)
 
     def rows(self, table_name):
-        return [r for name, rows in self.executes if name == table_name for r in rows]
+        with self.lock:
+            return [r for name, rows in self.executes if name == table_name for r in rows]
 
 
-def _bbo_row(i):
-    return {
+def _bbo_row(i, **over):
+    row = {
         "coin_id": 1,
         "connection_id": None,
         "server_time": i,
@@ -68,6 +80,17 @@ def _bbo_row(i):
         "ask_sz": 2,
         "ask_n": 2,
     }
+    row.update(over)
+    return row
+
+
+def _trade_row(tid):
+    return {"coin_id": 1, "connection_id": 1, "tid": tid, "server_time": tid, "local_recv_time": tid,
+            "side": "B", "px": 1, "sz": 1}
+
+
+def _tiny_sleep(_delay):
+    threading.Event().wait(0.001)
 
 
 def test_batches_by_size_and_flushes_on_stop():
@@ -793,3 +816,173 @@ def test_reload_still_rejects_a_corrupt_line_that_is_not_the_last(tmp_path):
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     with pytest.raises(ValueError):
         reload_jsonl(path, lambda: _ReloadSession())
+
+
+# -- scenarios: outages, concurrency, backlogs and bad files -----------------------------------
+
+
+def test_db_outage_mid_run_with_concurrent_submits_writes_each_row_once_in_order():
+    """DB goes down for a while mid-run while another thread keeps submitting: after recovery
+    every row is committed exactly once and per-table order is preserved."""
+    db = FakeSink()
+    writer = BatchWriter(db, max_batch_rows=50, max_batch_age_s=0.005, retry_delays_s=(0.001,), sleep=_tiny_sleep)
+    writer.start()
+    n = 3_000
+
+    def produce():
+        for i in range(n):
+            writer.submit(Bbo.__table__, _bbo_row(i))
+            writer.submit(Trade.__table__, _trade_row(i))
+            if i == 1_000:
+                db.down = True
+            if i == 2_000:
+                assert db.failed.wait(5)  # the outage must really have hit a flush
+                db.down = False
+            if i % 200 == 0:
+                threading.Event().wait(0.002)
+
+    producer = threading.Thread(target=produce)
+    producer.start()
+    producer.join(10)
+    writer.stop(timeout_s=10)
+
+    assert [r["server_time"] for r in db.rows("bbo")] == list(range(n))
+    assert [r["tid"] for r in db.rows("trades")] == list(range(n))
+    stats = writer.stats()
+    assert stats["written"] == {"bbo": n, "trades": n}
+    assert stats["queued"] == 0 and stats["quarantined"] == 0
+    assert stats["failed_attempts"] > 0 and stats["failed_attempts"] == db.transient_failures
+
+
+def test_k_failed_flushes_then_ok():
+    """K consecutive transient failures, then success: nothing dropped, K retries counted."""
+    db = FakeSink(failures=7)
+    sleeps = []
+    writer = BatchWriter(db, max_batch_rows=10, max_batch_age_s=60, retry_delays_s=(1, 2), sleep=sleeps.append)
+    for i in range(35):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    writer.start()
+    writer.stop(timeout_s=10)
+    assert [r["server_time"] for r in db.rows("bbo")] == list(range(35))
+    assert sleeps == [1, 2, 2, 2, 2, 2, 2]
+    assert writer.stats()["failed_attempts"] == 7
+
+
+def test_three_producers_concurrently():
+    """3 producer threads submitting 10k rows each concurrently: all 30k written once, and each
+    producer's rows keep their submission order."""
+    db = FakeSink()
+    writer = BatchWriter(db, max_batch_rows=2_000, max_batch_age_s=0.01)
+    writer.start()
+    barrier = threading.Barrier(3)
+
+    def produce(p):
+        barrier.wait()
+        for i in range(10_000):
+            writer.submit(Bbo.__table__, _bbo_row(i, local_recv_time=p))
+
+    threads = [threading.Thread(target=produce, args=(p,)) for p in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    writer.stop(timeout_s=10)
+
+    rows = db.rows("bbo")
+    assert len(rows) == 30_000
+    for p in range(3):
+        assert [r["server_time"] for r in rows if r["local_recv_time"] == p] == list(range(10_000))
+
+
+def test_large_backlog_drains_respecting_max_batch_rows():
+    """A 50k-row backlog (e.g. after an outage) drains completely in batches <= max_batch_rows."""
+    db = FakeSink()
+    writer = BatchWriter(db, max_batch_rows=1_000, max_batch_age_s=60)
+    for i in range(50_000):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    writer.start()
+    writer.stop(timeout_s=20)
+    assert len(db.rows("bbo")) == 50_000
+    sizes = [len(rows) for _, rows in db.executes]
+    assert max(sizes) <= 1_000
+    assert len(sizes) >= 50
+
+
+def test_data_error_is_poison_not_transient(tmp_path):
+    """A DataError (e.g. value out of BigInteger range) is quarantined at once, never retried."""
+    db = FakeSink(poison_times={13}, poison_error=DataError)
+    q = tmp_path / "q.jsonl"
+    writer = BatchWriter(db, max_batch_age_s=60, quarantine_path=q,
+                         sleep=lambda _d: pytest.fail("DataError must not be retried"))
+    for i in range(20):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    writer.start()
+    writer.stop(timeout_s=10)
+    assert sorted(r["server_time"] for r in db.rows("bbo")) == [i for i in range(20) if i != 13]
+    (line,) = q.read_text(encoding="utf-8").splitlines()
+    assert json.loads(line)["row"]["server_time"] == 13
+    assert "DataError" in json.loads(line)["error"]
+
+
+def test_unwritable_quarantine_file_logs_rows_and_keeps_going(tmp_path, caplog):
+    """Quarantine path is unusable (a directory): the bad row is logged at ERROR with its
+    contents and the writer keeps writing later batches."""
+    db = FakeSink(poison_times={1})
+    writer = BatchWriter(db, max_batch_rows=2, max_batch_age_s=60, quarantine_path=tmp_path)
+    for i in range(6):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    writer.start()
+    with caplog.at_level("ERROR", logger="research.marketdata.writer"):
+        writer.stop(timeout_s=10)
+    assert sorted(r["server_time"] for r in db.rows("bbo")) == [0, 2, 3, 4, 5]
+    assert any("could not write quarantine file" in r.getMessage() for r in caplog.records)
+    assert any("'server_time': 1" in r.getMessage() for r in caplog.records)
+    assert writer.stats()["quarantined"] == 1
+
+
+def test_stop_twice_is_harmless():
+    """Calling stop() a second time after a clean stop returns quietly."""
+    db = FakeSink()
+    writer = BatchWriter(db, max_batch_age_s=60)
+    writer.submit(Bbo.__table__, _bbo_row(1))
+    writer.start()
+    writer.stop(timeout_s=10)
+    writer.stop(timeout_s=10)
+    assert writer.stats()["queued"] == 0
+    assert len(db.rows("bbo")) == 1
+
+
+def test_stop_before_start_is_a_noop_and_submit_after_raises():
+    """stop() on a never-started writer does nothing; submit after a stop raises."""
+    writer = BatchWriter(FakeSink())
+    writer.stop()
+    writer.start()
+    writer.stop(timeout_s=10)
+    with pytest.raises(RuntimeError):
+        writer.submit(Bbo.__table__, _bbo_row(1))
+
+
+def test_thread_exits_after_timeout_spill_once_db_recovers(tmp_path):
+    """stop() times out while the DB is down (rows spilled); when the DB comes back the
+    daemon thread finishes its batch and EXITS within a bounded time (no idle-forever thread)."""
+    db = FakeSink()
+    db.down = True
+    release = threading.Event()
+    in_sleep = threading.Event()
+
+    def sleep(_d):
+        in_sleep.set()
+        release.wait(5)
+
+    writer = BatchWriter(db, max_batch_rows=2, max_batch_age_s=0.01, retry_delays_s=(1,), sleep=sleep,
+                         spill_path=tmp_path / "unwritten.jsonl")
+    writer.start()
+    for i in range(5):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    assert in_sleep.wait(5)
+    with pytest.raises(TimeoutError):
+        writer.stop(timeout_s=0.1)
+    db.down = False
+    release.set()
+    writer._thread.join(2)
+    assert not writer._thread.is_alive()

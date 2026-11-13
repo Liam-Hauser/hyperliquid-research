@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 import pytest
 
-from research.cli import build_arg_parser, main
+from _fakes import PX, QUOTES, big_snap, make_collector, make_snap
+from research.cli import main
 from research.marketdata import collect_cli
 from research.marketdata.collect_cli import StatusWatcher, run_watch
 from research.marketdata.collector import CoinSnapshot, CollectorSnapshot
@@ -20,43 +21,11 @@ from research.marketdata.dashboard import (
     EventBuffer, Extras, RemoteFrame, TerminalDashboard, render,
 )
 from research.marketdata.parsers import BboRecord
-from research.marketdata.stablecoins import QuoteInfo
 from research.marketdata.status_file import (
     StatusFileWriter, extras_from_json, read_status_file, snapshot_from_json, snapshot_to_json,
 )
-from test_collector import make_collector
 
-PX = 10**8
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-
-
-def make_snap(n_coins=2, **kw):
-    coins = [
-        CoinSnapshot("BTC", BboRecord("BTC", 1_700_000_000_123, 73748 * PX, PX, 3, 73749 * PX, PX // 2, 2),
-                     5_000, 400, 4_599_500),
-        CoinSnapshot("xyz:NVDA", BboRecord("xyz:NVDA", 7, None, None, None, 23103 * PX // 100, 3 * PX, 1),
-                     3, 0, None),                 # one side missing, no message yet
-        CoinSnapshot("@230", None, 0, 0, 4_000_000),   # no book at all
-    ][:n_coins]
-    base = dict(
-        run_id=12, now_ms=4_600_000, started_ms=1_000_000, elapsed_s=3_600.5, duration_s=86_400.0,
-        channels=["bbo", "trades"], coins_requested=[c.coin for c in coins], connected=True,
-        connected_since_ms=1_000_000, down_since_ms=None, reconnects=2, outages=1, outage_ms=1_800,
-        writer={"written": {"bbo": 1_204_331, "trades": 98_412}, "queued": 12, "quarantined": 0,
-                "failed_attempts": 1, "alive": True, "spilled": 0},
-        dropped_unattributed=4, coins=coins, malformed=7, disk_free_gb=123.456)
-    base.update(kw)
-    return CollectorSnapshot(**base)
-
-
-QUOTES = QuoteInfo({"BTC": "USDC", "xyz:NVDA": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
-
-
-def big_snap(n):
-    coins = [CoinSnapshot(f"COIN{i}", BboRecord(f"COIN{i}", 1_700_000_000_000 + i, (100 + i) * PX, PX, 3,
-                                                (101 + i) * PX, PX, 2), 10_000 + i, 500 + i, 4_599_000)
-             for i in range(n)]
-    return make_snap(0, coins=coins, coins_requested=[c.coin for c in coins])
 
 
 # -- JSON round trip -------------------------------------------------------------------------------
@@ -329,7 +298,7 @@ def test_collector_hands_its_own_cpu_and_memory_to_the_writer_at_the_status_tick
 
 def test_a_failing_status_writer_never_stops_collection_and_is_dropped(caplog):
     writer = RecordingWriter(fail=True)
-    collector, tracker, *_ = make_collector([lambda ws: ws.connect(1_000)], status_writer=writer,
+    collector, _, tracker, *_ = make_collector([lambda ws: ws.connect(1_000)], status_writer=writer,
                                             duration_s=0.3)
     with caplog.at_level(logging.ERROR):
         collector.run()
@@ -350,47 +319,23 @@ def test_collector_writes_a_real_status_file_without_any_dashboard(tmp_path):
 
 # -- CLI -------------------------------------------------------------------------------------------
 
-def test_collect_and_watch_parse_status_file():
-    parser = build_arg_parser()
-    base = ["collect", "--coins", "BTC", "--hours", "1"]
-    assert parser.parse_args(base).status_file == "logs/status.json"
-    assert parser.parse_args([*base, "--status-file", ""]).status_file == ""
-    assert parser.parse_args([*base, "--status-file", "x/s.json"]).status_file == "x/s.json"
-    assert parser.parse_args(["watch"]).status_file == "logs/status.json"
-    assert parser.parse_args(["watch", "--status-file", "a.json"]).status_file == "a.json"
-
-
-@pytest.fixture
-def _cli_env(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", "postgresql://u:p@localhost:5432/hl_general")
-    root = logging.getLogger()
-    handlers = list(root.handlers)
-    yield
-    for h in list(root.handlers):
-        if h not in handlers:
-            root.removeHandler(h)
-            h.close()
-
-
-def _collect_kwargs(argv):
-    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
-            patch("research.marketdata.collect_cli.HyperliquidMarketClient"), \
-            patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None),             patch("research.marketdata.collect_cli.resolve_quotes", return_value=QUOTES):
-        collector_cls.return_value.run.return_value = 1
+def _collect_kwargs(patched, argv):
+    with patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None), \
+            patch("research.marketdata.collect_cli.resolve_quotes", return_value=QUOTES):
         main(argv)
-    return collector_cls.call_args.kwargs
+    return patched.call_args.kwargs
 
 
-def test_collect_passes_a_status_writer_headless_or_not_and_empty_disables_it(_cli_env):
-    kwargs = _collect_kwargs(["collect", "--coins", "BTC", "--hours", "1"])
+@pytest.mark.usefixtures("isolated", "db_url")
+def test_collect_passes_a_status_writer_headless_or_not_and_empty_disables_it(patched):
+    kwargs = _collect_kwargs(patched, ["collect", "--coins", "BTC", "--hours", "1"])
     assert isinstance(kwargs["status_writer"], StatusFileWriter)
     assert str(kwargs["status_writer"].path) == os.path.join("logs", "status.json")
     assert kwargs["quotes"] is QUOTES and kwargs["ui"] is None       # headless: no dashboard, still a file
     assert not any(isinstance(h, EventBuffer) for h in logging.getLogger().handlers)   # cleaned up
-    kwargs = _collect_kwargs(["collect", "--coins", "BTC", "--hours", "1", "--status-file", ""])
+    kwargs = _collect_kwargs(patched, ["collect", "--coins", "BTC", "--hours", "1", "--status-file", ""])
     assert "status_writer" not in kwargs
-    kwargs = _collect_kwargs(["collect", "--coins", "BTC", "--hours", "1", "--status-file", "x.json"])
+    kwargs = _collect_kwargs(patched, ["collect", "--coins", "BTC", "--hours", "1", "--status-file", "x.json"])
     assert str(kwargs["status_writer"].path) == "x.json"
 
 

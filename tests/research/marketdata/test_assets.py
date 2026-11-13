@@ -1,3 +1,5 @@
+import logging
+
 import pytest
 from sqlalchemy import func, select
 
@@ -125,3 +127,20 @@ def test_spot_pairs_sync_as_spot_with_offset_index(md_session):
     assert sync_perp_assets(md_session, client, ["@230"], 2000) == {"@230": ids["@230"]}
     with pytest.raises(ValueError, match="@999"):
         sync_perp_assets(md_session, client, ["@999"], 3000)
+
+
+def test_delisted_coin_in_selection_is_skipped_not_fatal(md_session, caplog):
+    with caplog.at_level(logging.WARNING, logger="research.marketdata.assets"):
+        ids = sync_perp_assets(md_session, FakeClient(), ["BTC", "MATIC", "NOPE"], 0,
+                               skip_unavailable=True)
+    assert list(ids) == ["BTC"]
+    warned = " ".join(r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+    assert "MATIC" in warned and "NOPE" in warned
+
+    with pytest.raises(ValueError, match="MATIC.*NOPE|NOPE.*MATIC"):
+        sync_perp_assets(md_session, FakeClient(), ["MATIC", "NOPE"], 0, skip_unavailable=True)
+
+
+def test_default_still_raises_on_unavailable(md_session):
+    with pytest.raises(ValueError, match="delisted coins: MATIC"):
+        sync_perp_assets(md_session, FakeClient(), ["BTC", "MATIC"], 0)

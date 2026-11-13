@@ -1,0 +1,379 @@
+"""The one set of test fakes for the market-data suite (no network, no database).
+
+Imported by bare name (``from _fakes import ...``): pytest puts this directory on sys.path because
+tests/ has no __init__.py files."""
+
+from __future__ import annotations
+
+import json
+import threading
+from typing import Any
+
+import websocket
+
+from research.marketdata.collector import CoinSnapshot, CollectorSnapshot, MarketDataCollector
+from research.marketdata.parsers import BboRecord
+from research.marketdata.schema import Asset
+from research.marketdata.stablecoins import QuoteInfo
+from research.marketdata.ws_client import DisconnectInfo, HyperliquidWsClient
+
+COIN_IDS = {"BTC": 11, "ETH": 22, "kPEPE": 33, "xyz:BIRD": 44, "ÉTH": 55}
+PX = 10**8
+TIMEOUT = websocket.WebSocketTimeoutException("timed out")
+
+
+# -- wire messages ------------------------------------------------------------------------------
+
+def bbo_msg(coin, time, bid="100.0", ask="101.0"):
+    level = lambda px: None if px is None else {"px": px, "sz": "1.5", "n": 3}  # noqa: E731
+    return {"channel": "bbo", "data": {"coin": coin, "time": time, "bbo": [level(bid), level(ask)]}}
+
+
+def trade(coin, time, tid, px="100.5", sz="0.25", side="A"):
+    return {"coin": coin, "side": side, "px": px, "sz": sz, "time": time, "hash": "0xabc",
+            "tid": tid, "users": ["0xbuyer", "0xseller"]}
+
+
+def trades_msg(coin, *tid_times, **kw):
+    """One trades message carrying a trade per (tid, time) pair."""
+    return {"channel": "trades", "data": [trade(coin, time, tid, **kw) for tid, time in tid_times]}
+
+
+def trade_msg(coin, time, tid=1, **kw):
+    return trades_msg(coin, (tid, time), **kw)
+
+
+# -- clock, tracker, writer, session ------------------------------------------------------------
+
+class FakeClock:
+    def __init__(self, now: int = 5_000) -> None:
+        self.now = now
+
+    def __call__(self) -> int:
+        return self.now
+
+
+class FakeTracker:
+    """Records every bookkeeping call; connection ids start at 101."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+        self._next_conn = 100
+        self.order = []            # call order of close_stale / start_run (not in `calls`)
+        self.stale_calls = []
+
+    def close_stale(self, now_ms):
+        self.order.append("close_stale")
+        self.stale_calls.append(now_ms)
+        return []
+
+    def start_run(self, init_ms, notes, git_hash):
+        self.order.append("start_run")
+        self.calls.append(("start_run", init_ms, notes))
+        return 7
+
+    def open_connection(self, run_id, init_ms):
+        self._next_conn += 1
+        self.calls.append(("open_connection", run_id, init_ms, self._next_conn))
+        return self._next_conn
+
+    def add_subscription(self, connection_id, coin_id, channel, at_ms):
+        self.calls.append(("add_subscription", connection_id, coin_id, channel, at_ms))
+        return 1
+
+    def close_connection(self, connection_id, info, ended_ms, num_packets, num_trades):
+        self.calls.append(("close_connection", connection_id, info.reason, ended_ms, num_packets, num_trades))
+        return True
+
+    def start_activity(self, run_id, coin_id, at_ms):
+        self.calls.append(("start_activity", run_id, coin_id, at_ms))
+
+    def end_activities(self, run_id, at_ms):
+        self.calls.append(("end_activities", run_id, at_ms))
+
+    def end_run(self, run_id, ended_ms, reason):
+        self.calls.append(("end_run", run_id, ended_ms, reason))
+        return True
+
+    def named(self, name):
+        return [c for c in self.calls if c[0] == name]
+
+    def opened_ids(self):
+        return [c[3] for c in self.named("open_connection")]
+
+    def closed_ids(self):
+        return [c[1] for c in self.named("close_connection")]
+
+
+class FakeWriter:
+    def __init__(self, stop_exc=None, alive=True) -> None:
+        self.rows: list[tuple[Any, dict]] = []
+        self.started = False
+        self.stop_calls = 0
+        self.stop_exc = stop_exc
+        self.alive = alive
+        self.lock = threading.Lock()
+
+    def submit(self, table, row):
+        with self.lock:
+            self.rows.append((table, row))
+
+    def start(self):
+        self.started = True
+
+    def stop(self, timeout_s=60):
+        self.stop_calls += 1
+        if self.stop_exc is not None:
+            raise self.stop_exc
+
+    def stats(self):
+        written: dict[str, int] = {}
+        for table, _ in list(self.rows):
+            written[table.name] = written.get(table.name, 0) + 1
+        return {"queued": 0, "written": written, "failed_attempts": 0, "quarantined": 0, "alive": self.alive}
+
+    def of(self, table):
+        return [row for t, row in self.rows if t is table]
+
+
+class FakeSession:
+    def __init__(self) -> None:
+        self.committed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def commit(self):
+        self.committed = True
+
+
+def make_asset(session, name="BTC", asset_type="perpetual", index=0) -> int:
+    """Insert an asset row and return its id."""
+    asset = Asset(name=name, asset_type=asset_type, asset_index=index, sz_decimals=5, first_seen_at=0)
+    session.add(asset)
+    session.commit()
+    return asset.id
+
+
+class Keys:
+    """A dashboard key source: returns the queued keys one per call, then None."""
+
+    def __init__(self, *keys) -> None:
+        self.keys = list(keys)
+
+    def __call__(self):
+        return self.keys.pop(0) if self.keys else None
+
+
+class FakeMarketClient:
+    def meta(self):
+        return {"universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 40}]}
+
+
+# -- websocket: the scripted collector-facing client and the scripted socket under the real one --
+
+class ScriptedWs:
+    """Plays scripted steps synchronously on the ws thread, then waits for stop and reports a
+    'shutdown' disconnect -- like the real client, but with no socket. ``raise_after`` is raised
+    right after the script, ``raise_after_stop`` once stop is set."""
+
+    def __init__(self, script, raise_after=None, raise_after_stop=None, **kw) -> None:
+        self.script = script
+        self.raise_after = raise_after
+        self.raise_after_stop = raise_after_stop
+        self.kw = kw
+        self.on_message = kw["on_message"]
+        self.subscriptions: list[tuple[str, str]] = []
+        self.reconnect_count = 0
+        self.connected = False
+        self.last_packet_ms = None
+        self.stop_event = None
+
+    def subscribe(self, channel, coin):
+        self.subscriptions.append((channel, coin))
+
+    def subscribe_snapshot(self, channel, coin):
+        self.__dict__.setdefault("snapshots", []).append((channel, coin))
+
+    def unsubscribe_current(self, channel, coin):
+        self.__dict__.setdefault("unsubscribed", []).append((channel, coin))
+
+    def connect(self, ms):
+        self.connected, self.last_packet_ms = True, None
+        self.kw["on_connect"](ms)
+        for channel, coin in self.subscriptions:
+            self.kw["on_subscribed"](channel, coin, ms)
+
+    def message(self, msg, recv_ms):
+        self.last_packet_ms = recv_ms
+        self.kw["on_message"](msg, recv_ms)
+
+    def disconnect(self, reason="close", initiator="exchange"):
+        self.connected = False
+        self.kw["on_disconnect"](DisconnectInfo(reason, initiator, None, self.last_packet_ms))
+
+    def run(self, stop):
+        self.stop_event = stop
+        for step in self.script:
+            step(self)
+        if self.raise_after is not None:
+            raise self.raise_after
+        stop.wait()
+        if self.raise_after_stop is not None:
+            raise self.raise_after_stop
+        if self.connected:
+            self.disconnect("shutdown", "us")
+
+
+class ScriptExhausted(BaseException):
+    """Not an Exception, so nothing under test can swallow it: a runaway test fails fast."""
+
+
+class ScriptSocket:
+    """recv() pops one step: str/bytes returned, BaseException raised, callable evaluated first."""
+
+    def __init__(self, script, send_raises=None) -> None:
+        self.script = list(script)
+        self.sent: list[dict] = []
+        self.closed = False
+        self.timeouts: list[float] = []
+        self.send_raises = send_raises  # callable(payload_dict) -> Exception | None
+
+    def settimeout(self, timeout: float) -> None:
+        self.timeouts.append(timeout)
+
+    def recv(self):
+        if not self.script:
+            raise ScriptExhausted("recv script exhausted")
+        step = self.script.pop(0)
+        if callable(step):
+            step = step()
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+    def send(self, payload: str) -> None:
+        msg = json.loads(payload)
+        if self.send_raises is not None:
+            exc = self.send_raises(msg)
+            if exc is not None:
+                raise exc
+        self.sent.append(msg)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class SocketFactory:
+    """Returns the scripted outcomes in order: a socket, an Exception to raise, or a callable."""
+
+    def __init__(self, outcomes) -> None:
+        self.outcomes = list(outcomes)
+        self.calls: list[tuple[str, float]] = []
+
+    def __call__(self, url, timeout):
+        self.calls.append((url, timeout))
+        if not self.outcomes:
+            raise ScriptExhausted("no more scripted connections")
+        outcome = self.outcomes.pop(0)
+        if callable(outcome) and not isinstance(outcome, ScriptSocket):
+            outcome = outcome()
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+class Recorder:
+    """What a ws client reported through its callbacks and its sleep."""
+
+    def __init__(self) -> None:
+        self.messages: list[tuple[dict, int]] = []
+        self.connects: list[int] = []
+        self.subscribed: list[tuple[str, str, int]] = []
+        self.disconnects: list[DisconnectInfo] = []
+        self.sleeps: list[float] = []
+
+
+# -- the collector wired to fakes ---------------------------------------------------------------
+
+def default_sync(session, client, coins, now_ms):
+    return {c: COIN_IDS[c] for c in coins}
+
+
+def real_ws_factory(sockets, **client_kw):
+    """ws_client_factory building the REAL HyperliquidWsClient over scripted sockets."""
+    factory = sockets if isinstance(sockets, SocketFactory) else SocketFactory(sockets)
+    client_kw.setdefault("recv_poll_s", 0.01)
+    return lambda **kw: HyperliquidWsClient(socket_factory=factory, **client_kw, **kw)
+
+
+def make_collector(script=(), *, ws_factory=None, coins=("BTC",), channels=("bbo", "trades"), tracker=None,
+                   writer=None, asset_sync=default_sync, clock=None, session_factory=FakeSession,
+                   raise_after=None, raise_after_stop=None, **kwargs):
+    """A collector wired to fakes. Its websocket client plays ``script`` (a list of ``ws -> None``
+    steps, see ScriptedWs) unless ``ws_factory(**callbacks)`` builds another one.
+
+    Returns ``(collector, ws, tracker, writer, clock)``; ``ws`` is the list of websocket clients the
+    collector built (empty if the run never got that far)."""
+    tracker = tracker or FakeTracker()
+    writer = writer or FakeWriter()
+    clock = clock or FakeClock()
+    built: list = []
+
+    def build(**kw):
+        ws = (ws_factory(**kw) if ws_factory
+              else ScriptedWs(script, raise_after=raise_after, raise_after_stop=raise_after_stop, **kw))
+        built.append(ws)
+        return ws
+
+    kwargs.setdefault("duration_s", 0.05)
+    collector = MarketDataCollector(
+        list(coins), list(channels), session_factory, object(),
+        ws_client_factory=build, tracker=tracker, writer=writer,
+        asset_sync=asset_sync, clock_ms=clock, **kwargs,
+    )
+    return collector, built, tracker, writer, clock
+
+
+def run_with_safety(collector, timeout_s=10):
+    """collector.run() with a timer that stops it, so a bug can never hang the suite."""
+    timer = threading.Timer(timeout_s, collector.stop)
+    timer.start()
+    try:
+        return collector.run()
+    finally:
+        timer.cancel()
+
+
+# -- display snapshots --------------------------------------------------------------------------
+
+QUOTES = QuoteInfo({"BTC": "USDC", "xyz:NVDA": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
+
+
+def make_snap(n_coins=2, **kw):
+    coins = [
+        CoinSnapshot("BTC", BboRecord("BTC", 1_700_000_000_123, 73748 * PX, PX, 3, 73749 * PX, PX // 2, 2),
+                     5_000, 400, 4_599_500),
+        CoinSnapshot("xyz:NVDA", BboRecord("xyz:NVDA", 7, None, None, None, 23103 * PX // 100, 3 * PX, 1),
+                     3, 0, None),                 # one side missing, no message yet
+        CoinSnapshot("@230", None, 0, 0, 4_000_000),   # no book at all
+    ][:n_coins]
+    base = dict(
+        run_id=12, now_ms=4_600_000, started_ms=1_000_000, elapsed_s=3_600.5, duration_s=86_400.0,
+        channels=["bbo", "trades"], coins_requested=[c.coin for c in coins], connected=True,
+        connected_since_ms=1_000_000, down_since_ms=None, reconnects=2, outages=1, outage_ms=1_800,
+        writer={"written": {"bbo": 1_204_331, "trades": 98_412}, "queued": 12, "quarantined": 0,
+                "failed_attempts": 1, "alive": True, "spilled": 0},
+        dropped_unattributed=4, coins=coins, malformed=7, disk_free_gb=123.456)
+    base.update(kw)
+    return CollectorSnapshot(**base)
+
+
+def big_snap(n):
+    coins = [CoinSnapshot(f"COIN{i}", BboRecord(f"COIN{i}", 1_700_000_000_000 + i, (100 + i) * PX, PX, 3,
+                                                (101 + i) * PX, PX, 2), 10_000 + i, 500 + i, 4_599_000)
+             for i in range(n)]
+    return make_snap(0, coins=coins, coins_requested=[c.coin for c in coins])
