@@ -4,14 +4,17 @@ import argparse
 import logging
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from research.cli import main
-from research.marketdata.collect_cli import DailyFileHandler, _InstanceLock, _until
+from research.cli import build_arg_parser, main
+from research.marketdata.collect_cli import (
+    LOCK_ENV, DailyFileHandler, _InstanceLock, _until, default_lock_path, run_collect,
+)
 
 DB_URL = "postgresql://u:p@localhost:5432/hl_general"
 NOW = datetime(2026, 11, 26, 10, 0, 0, tzinfo=timezone.utc)
@@ -97,8 +100,44 @@ def test_hours_and_until_are_mutually_exclusive_and_one_is_required(patched, ext
     patched.assert_not_called()
 
 
+def test_default_lock_path_is_machine_wide_not_per_folder(monkeypatch, tmp_path):
+    monkeypatch.delenv(LOCK_ENV, raising=False)
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "pd"))
+    if sys.platform == "win32":
+        assert default_lock_path() == tmp_path / "pd" / "hl-collector" / "collect.lock"
+    else:
+        assert default_lock_path() == Path(tempfile.gettempdir()) / "hl-collector" / "collect.lock"
+    monkeypatch.chdir(tmp_path / "..")
+    assert default_lock_path().is_absolute()   # the same file whichever folder a collector starts in
+
+
+def test_lock_env_variable_overrides_the_default(monkeypatch, tmp_path):
+    monkeypatch.setenv(LOCK_ENV, str(tmp_path / "x" / "my.lock"))
+    assert default_lock_path() == tmp_path / "x" / "my.lock"
+
+
+def test_suite_never_uses_the_real_machine_lock(tmp_path_factory):
+    """tests/conftest.py points every test at a private lock (a real collector may be running)."""
+    assert default_lock_path().is_relative_to(tmp_path_factory.getbasetemp())
+
+
+def test_collectors_in_different_folders_share_one_lock(tmp_path, patched, monkeypatch):
+    lock = _InstanceLock(default_lock_path())
+    assert lock.acquire()
+    try:
+        other = tmp_path / "other_checkout"
+        other.mkdir()
+        monkeypatch.chdir(other)
+        with pytest.raises(SystemExit) as exc:
+            main(["collect", "--coins", "BTC", "--hours", "1"])
+        assert "already running" in str(exc.value.code)
+        patched.assert_not_called()
+    finally:
+        lock.release()
+
+
 def test_second_collector_on_the_same_machine_refuses(tmp_path, patched):
-    lock = _InstanceLock(tmp_path / "logs" / "collect.lock")
+    lock = _InstanceLock(default_lock_path())
     assert lock.acquire()
     try:
         with pytest.raises(SystemExit) as exc:
@@ -109,6 +148,31 @@ def test_second_collector_on_the_same_machine_refuses(tmp_path, patched):
         lock.release()
     main(["collect", "--coins", "BTC", "--hours", "1"])
     patched.assert_called_once()
+
+
+def test_run_collect_takes_an_explicit_lock_path(tmp_path, patched):
+    args = build_arg_parser().parse_args(["collect", "--coins", "BTC", "--hours", "1"])
+    lock = _InstanceLock(tmp_path / "explicit.lock")
+    assert lock.acquire()
+    try:
+        with pytest.raises(SystemExit) as exc:
+            run_collect(args, lock_path=tmp_path / "explicit.lock")
+        assert "already running" in str(exc.value.code)
+        assert run_collect(args, lock_path=tmp_path / "another.lock") == 5   # default lock untouched
+    finally:
+        lock.release()
+
+
+def test_an_unopenable_lock_file_means_already_running_not_a_crash(tmp_path, patched):
+    """Another user's collector created the lock file and this user may not open it: the OS refuses
+    the open() itself (PermissionError), which must give the same clean refusal."""
+    blocked = tmp_path / "blocked.lock"
+    blocked.mkdir()   # opening a directory as a file fails with an OSError on every platform
+    args = build_arg_parser().parse_args(["collect", "--coins", "BTC", "--hours", "1"])
+    with pytest.raises(SystemExit) as exc:
+        run_collect(args, lock_path=blocked)
+    assert "already running" in str(exc.value.code)
+    patched.assert_not_called()
 
 
 def test_lock_is_released_when_the_holding_process_dies(tmp_path):

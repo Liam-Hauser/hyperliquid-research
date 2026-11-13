@@ -160,15 +160,17 @@ def test_no_coins_left_after_skipping_exits_3_and_file_is_untouched(monkeypatch,
     assert any("MATIC" in r.getMessage() and r.levelno == logging.ERROR for r in caplog.records)
 
 
-def test_first_start_with_typo_aborts_and_leaves_no_file(monkeypatch, tmp_path):
+def test_first_start_with_typo_aborts_and_leaves_no_file(monkeypatch, tmp_path, caplog):
     sel = tmp_path / "selection.csv"
     monkeypatch.setattr("research.marketdata.collect_cli.find_unavailable",
                         lambda client, coins: ([c for c in coins if c == "BTCC"], []))
     monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
     with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
             patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
-        with pytest.raises(ValueError, match="unknown coins: BTCC"):
+        with pytest.raises(SystemExit) as exc:   # a person must fix it: exit 3, not a crash
             main(["collect", "--coins", "BTC,BTCC", "--hours", "1", "--selection-file", str(sel)])
+    assert exc.value.code == EXIT_CONFIG_ERROR
+    assert "unknown coins: BTCC" in caplog.text
     collector_cls.assert_not_called()
     assert not sel.exists()
 
@@ -180,15 +182,17 @@ def test_first_start_with_typo_aborts_and_leaves_no_file(monkeypatch, tmp_path):
     assert [r.coin for r in read_selection(sel)] == ["BTC"]
 
 
-def test_first_start_with_delisted_coin_aborts_and_leaves_no_file(monkeypatch, tmp_path):
+def test_first_start_with_delisted_coin_aborts_and_leaves_no_file(monkeypatch, tmp_path, caplog):
     sel = tmp_path / "selection.csv"
     monkeypatch.setattr("research.marketdata.collect_cli.find_unavailable",
                         lambda client, coins: ([], ["MATIC"]))
     monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
     with patch("research.marketdata.collect_cli.MarketDataCollector"), \
             patch("research.marketdata.collect_cli.HyperliquidMarketClient"):
-        with pytest.raises(ValueError, match="delisted coins: MATIC"):
+        with pytest.raises(SystemExit) as exc:
             main(["collect", "--coins", "MATIC", "--hours", "1", "--selection-file", str(sel)])
+    assert exc.value.code == EXIT_CONFIG_ERROR
+    assert "delisted coins: MATIC" in caplog.text
     assert not sel.exists()
 
 

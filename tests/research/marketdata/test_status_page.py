@@ -480,15 +480,122 @@ def test_cli_serves_until_interrupted_and_closes(tmp_path, capsys, monkeypatch):
     assert "127.0.0.1" in capsys.readouterr().out
 
 
-def test_cli_reports_a_port_in_use(tmp_path, capsys):
+class _StopRetrying(BaseException):
+    pass
+
+
+def _sleeps_then_stop(n):
+    calls = []
+
+    def sleep(seconds):
+        calls.append(seconds)
+        if len(calls) >= n:
+            raise _StopRetrying()
+
+    return sleep, calls
+
+
+def test_cli_reports_a_port_in_use_and_keeps_retrying(tmp_path, capsys):
+    from research.marketdata.collect_cli import run_status_page
+
     blocker = socket.socket()
     blocker.bind(("127.0.0.1", 0))
     blocker.listen()
     port = blocker.getsockname()[1]
+    args = build_arg_parser().parse_args(
+        ["status-page", "--port", str(port), "--status-file", str(tmp_path / "x.json")])
+    sleep, calls = _sleeps_then_stop(3)
     try:
-        with pytest.raises(SystemExit) as e:
-            main(["status-page", "--port", str(port), "--status-file", str(tmp_path / "x.json")])
-        assert e.value.code not in (0, None)
-        assert str(port) in capsys.readouterr().err
+        with pytest.raises(_StopRetrying):
+            run_status_page(args, sleep=sleep)
     finally:
         blocker.close()
+    assert calls == [30.0, 30.0, 30.0]                 # retried every 30 s, never gave up
+    err = capsys.readouterr().err
+    assert err.count(str(port)) == 1                    # the same error is reported once, not per try
+
+
+def test_status_page_waits_for_tailscale_at_boot(tmp_path, capsys, monkeypatch):
+    """Binding a 100.x address before Tailscale is up fails; the page retries until it binds instead
+    of exiting (Task Scheduler may not restart a task that exits non-zero)."""
+    from research.marketdata.collect_cli import run_status_page
+
+    real = status_page.make_server
+    attempts = []
+    errors = [OSError(10049, "The requested address is not valid in its context"),
+              OSError(10049, "The requested address is not valid in its context")]
+
+    def fake_make(host, port, path):
+        attempts.append(host)
+        if errors:
+            raise errors.pop(0)
+        srv = real("127.0.0.1", 0, path)
+        srv.serve_forever = lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt())
+        return srv
+
+    monkeypatch.setattr(status_page, "make_server", fake_make)
+    sleep, calls = _sleeps_then_stop(99)
+    args = build_arg_parser().parse_args(
+        ["status-page", "--host", "100.101.102.103", "--status-file", str(tmp_path / "x.json")])
+    assert run_status_page(args, sleep=sleep) == 0
+    assert attempts == ["100.101.102.103"] * 3
+    assert calls == [30.0, 30.0]
+    err = capsys.readouterr().err
+    assert err.count("not valid in its context") == 1   # logged once per distinct error
+
+
+def test_a_different_bind_error_is_reported_again(tmp_path, capsys, monkeypatch):
+    from research.marketdata.collect_cli import run_status_page
+
+    errors = [OSError(10049, "address not available"), OSError(10049, "address not available"),
+              OSError(10048, "address in use"), OSError(10049, "address not available")]
+
+    def fake_make(host, port, path):
+        raise errors.pop(0)
+
+    monkeypatch.setattr(status_page, "make_server", fake_make)
+    sleep, calls = _sleeps_then_stop(4)
+    args = build_arg_parser().parse_args(["status-page", "--status-file", str(tmp_path / "x.json")])
+    with pytest.raises(_StopRetrying):
+        run_status_page(args, sleep=sleep)
+    err = capsys.readouterr().err
+    assert err.count("address not available") == 2 and err.count("address in use") == 1
+
+
+def test_a_forbidden_host_is_refused_at_once_not_retried(capsys):
+    from research.marketdata.collect_cli import run_status_page
+
+    sleep, calls = _sleeps_then_stop(1)
+    args = build_arg_parser().parse_args(["status-page", "--host", "0.0.0.0"])
+    assert run_status_page(args, sleep=sleep) == 2
+    assert calls == []
+
+
+def _bare_handler(body: bytes, content_length: str | None):
+    import io
+    from email.message import Message
+
+    handler = status_page.StatusHandler.__new__(status_page.StatusHandler)
+    handler.headers = Message()
+    if content_length is not None:
+        handler.headers["Content-Length"] = content_length
+    handler.rfile = io.BytesIO(body)
+    handler.wfile = io.BytesIO()
+    handler.request_version = "HTTP/1.0"
+    handler.requestline = "POST / HTTP/1.0"
+    handler.command = "POST"
+    return handler
+
+
+@pytest.mark.parametrize("size, length, drained", [
+    (10, "10", 10),                              # a small body is read before the reply ...
+    (200_000, "200000", 64 * 1024),              # ... a big one only up to 64 KiB
+    (10, None, 0), (10, "garbage", 0), (10, "-5", 0),
+])
+def test_405_drains_at_most_64_kib_of_the_request_body_first(size, length, drained):
+    """Replying and closing with unread request bytes makes Windows send a reset, which the client
+    can see before the 405 (the flaky POST case): the body is read first, capped at 64 KiB."""
+    handler = _bare_handler(b"x" * size, length)
+    handler._not_allowed()
+    assert handler.rfile.tell() == drained
+    assert handler.wfile.getvalue().startswith(b"HTTP/1.0 405")

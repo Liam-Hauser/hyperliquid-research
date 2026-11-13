@@ -42,6 +42,7 @@ DEFAULT_PORT = 8787
 REFRESH_S = 10
 EVENT_LINES = 5
 REQUEST_TIMEOUT_S = 10.0         # a stalled client must not hold a thread forever
+MAX_DRAIN_BYTES = 64 * 1024      # request body read (and discarded) before a 405
 _TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")   # CGNAT range Tailscale assigns from
 
 
@@ -348,6 +349,17 @@ class StatusHandler(BaseHTTPRequestHandler):
         self._serve(head=True)
 
     def _not_allowed(self) -> None:
+        # Read the request body first (at most 64 KiB): closing a socket with unread bytes makes
+        # Windows send a reset, which the client can see before it has read the 405.
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            length = 0
+        if length > 0:
+            try:
+                self.rfile.read(min(length, MAX_DRAIN_BYTES))
+            except OSError:   # timed out or reset: reply anyway
+                pass
         self._send(405, "text/plain; charset=utf-8", b"read-only: GET and HEAD only\n",
                    extra={"Allow": "GET, HEAD"})
 
@@ -407,8 +419,13 @@ def make_server(host: str, port: int, status_file: str | os.PathLike = DEFAULT_P
 
 
 def serve(host: str, port: int, status_file: str | os.PathLike = DEFAULT_PATH) -> None:
-    """Serve until interrupted (Ctrl+C)."""
-    srv = make_server(host, port, status_file)
+    """Bind, then serve until interrupted (Ctrl+C)."""
+    serve_server(make_server(host, port, status_file))
+
+
+def serve_server(srv: _StatusServer) -> None:
+    """Serve an already bound server until interrupted (Ctrl+C), then close it."""
+    host = str(srv.server_address[0])
     shown = f"[{host}]" if ":" in host else host
     print(f"status page: http://{shown}:{srv.server_address[1]}/  (read-only; status file "
           f"{srv.status_file}; Ctrl+C to stop)", flush=True)
@@ -421,4 +438,4 @@ def serve(host: str, port: int, status_file: str | os.PathLike = DEFAULT_PATH) -
 
 
 __all__ = ["DEFAULT_HOST", "DEFAULT_PORT", "RateTracker", "allowed_bind", "make_server",
-           "render_status_html", "serve", "server_class_for"]
+           "render_status_html", "serve", "serve_server", "server_class_for"]

@@ -1,5 +1,6 @@
 """Tests for the `collect` CLI wiring (arg parsing, env/deny-list guards, logging); no database or network."""
 import logging
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -249,6 +250,7 @@ def _run_with_dashboard(monkeypatch, argv, supported):
 
 
 def test_dashboard_on_by_default_in_a_terminal_and_closed_at_the_end(monkeypatch):
+    monkeypatch.setattr("research.marketdata.collect_cli._stderr_is_terminal", lambda: True)
     collector_cls, dash_cls = _run_with_dashboard(monkeypatch, [], supported=True)
     assert collector_cls.call_args[1]["ui"] is dash_cls.return_value
     assert dash_cls.call_args[1]["visible"] is True
@@ -449,3 +451,50 @@ def test_postgres_data_dir_lookup_failure_is_skipped_not_fatal():
             raise RuntimeError("no server")
 
     assert _postgres_data_dir(Boom()) is None
+
+
+def test_collector_engine_has_connect_timeout_and_tcp_keepalives_but_no_statement_timeout(monkeypatch):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"), \
+            patch("research.marketdata.collect_cli.create_engine") as engine_fn, \
+            patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None):
+        collector_cls.return_value.run.return_value = 1
+        main(["collect", "--coins", "BTC", "--hours", "1"])
+    (url,), kwargs = engine_fn.call_args
+    assert url == DB_URL and kwargs["pool_pre_ping"] is True
+    assert kwargs["connect_args"] == {"connect_timeout": 10, "keepalives": 1, "keepalives_idle": 30,
+                                      "keepalives_interval": 10, "keepalives_count": 3}
+    assert "options" not in kwargs["connect_args"]   # no statement_timeout on the writer's engine
+
+
+def _console_handlers():
+    return [h for h in logging.getLogger().handlers
+            if type(h) is logging.StreamHandler and getattr(h, "stream", None) is sys.stderr]
+
+
+@pytest.mark.parametrize("tty", [True, False])
+def test_console_log_only_when_stderr_is_a_terminal(monkeypatch, tty):
+    """Under the supervisor stderr is a pipe into supervisor_collector.log: a console handler there
+    would duplicate the daily log file line for line."""
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", DB_URL)
+    monkeypatch.setattr("research.marketdata.collect_cli._stderr_is_terminal", lambda: tty)
+    seen = {}
+
+    def run():
+        seen["console"] = _console_handlers()   # while the run is live
+        return 1
+
+    with patch("research.marketdata.collect_cli.MarketDataCollector") as collector_cls, \
+            patch("research.marketdata.collect_cli.HyperliquidMarketClient"), \
+            patch("research.marketdata.collect_cli._postgres_data_dir", return_value=None):
+        collector_cls.return_value.run.side_effect = run
+        main(["collect", "--coins", "BTC", "--hours", "1"])
+    assert len(seen["console"]) == (1 if tty else 0)
+    assert len(list(Path("logs").glob("collect_*.log"))) == 1   # the file log is always there
+
+
+def test_dashboard_without_a_console_handler_gets_none(monkeypatch):
+    monkeypatch.setattr("research.marketdata.collect_cli._stderr_is_terminal", lambda: False)
+    _, dash_cls = _run_with_dashboard(monkeypatch, [], supported=True)
+    assert dash_cls.call_args[0][0] is None

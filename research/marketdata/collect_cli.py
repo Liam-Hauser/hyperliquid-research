@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -59,6 +60,15 @@ EXIT_CONFIG_ERROR = 3
 EXIT_DISK_LOW = 4
 LOG_KEEP_DAYS = 30
 LOCK_NAME = "collect.lock"
+# Overrides the machine-wide instance lock path (tests point it at a temp file).
+LOCK_ENV = "HL_COLLECTOR_LOCK"
+# Postgres connection settings for the collector's engine: fail a connect within 10 s and notice a
+# dead server through TCP keepalives (~60 s) instead of hanging on a half-open socket. No
+# statement_timeout: a large batch insert must never be cut off.
+DB_CONNECT_ARGS = {"connect_timeout": 10, "keepalives": 1, "keepalives_idle": 30,
+                   "keepalives_interval": 10, "keepalives_count": 3}
+# The status page retries a failed bind this often (Tailscale's address appears only once it is up).
+STATUS_PAGE_RETRY_S = 30.0
 LOG_FORMAT = "%(asctime)sZ %(levelname)s %(name)s [%(threadName)s] %(message)s"
 
 logger = logging.getLogger(__name__)
@@ -134,9 +144,13 @@ class _InstanceLock:
         self._fh = None
 
     def acquire(self) -> bool:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(self.path, "a+")
+        """True if this process now holds the lock. False if another process holds it -- or if the
+        file cannot even be opened (e.g. another user's collector created it): either way, do not
+        start."""
+        fh = None
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(self.path, "a+")
             if os.name == "nt":
                 import msvcrt
                 fh.seek(0)
@@ -145,7 +159,8 @@ class _InstanceLock:
                 import fcntl
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            fh.close()
+            if fh is not None:
+                fh.close()
             return False
         self._fh = fh
         return True
@@ -162,6 +177,20 @@ class _InstanceLock:
             pass
         self._fh.close()
         self._fh = None
+
+
+def default_lock_path() -> Path:
+    """The one-collector-per-machine lock file: ``$HL_COLLECTOR_LOCK`` if set, else
+    ``%PROGRAMDATA%\\hl-collector\\collect.lock`` on Windows (``<tempdir>/hl-collector/collect.lock``
+    elsewhere) -- the same file whichever folder a collector is started from."""
+    override = os.environ.get(LOCK_ENV)
+    if override:
+        return Path(override)
+    if os.name == "nt":
+        base = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+    else:
+        base = tempfile.gettempdir()
+    return Path(base) / "hl-collector" / LOCK_NAME
 
 
 class DailyFileHandler(logging.FileHandler):
@@ -378,16 +407,27 @@ def _database_url() -> str:
     return url
 
 
-def _setup_logging(log_path: Path) -> list[logging.Handler]:
+def _stderr_is_terminal() -> bool:
+    try:
+        return sys.stderr is not None and sys.stderr.isatty()
+    except (AttributeError, ValueError):   # no stderr, or a closed one
+        return False
+
+
+def _setup_logging(log_path: Path) -> tuple[logging.Handler | None, list[logging.Handler]]:
+    """(console handler or None, every handler added to the root logger). The console handler exists
+    only when stderr is a terminal: under the supervisor stderr is a pipe into
+    supervisor_collector.log, which would duplicate the daily log file line for line."""
     formatter = logging.Formatter(LOG_FORMAT)
     formatter.converter = time.gmtime
-    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr), DailyFileHandler(log_path)]
+    console = logging.StreamHandler(sys.stderr) if _stderr_is_terminal() else None
+    handlers: list[logging.Handler] = [h for h in (console, DailyFileHandler(log_path)) if h is not None]
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     for handler in handlers:
         handler.setFormatter(formatter)
         root.addHandler(handler)
-    return handlers
+    return console, handlers
 
 
 def _check_selection_flags(args) -> None:
@@ -454,7 +494,7 @@ def _resolve_coins(args, client) -> tuple[list[str], str, bool]:
                     parts.append(f"unknown coins: {', '.join(unknown)}")
                 if delisted:
                     parts.append(f"delisted coins: {', '.join(delisted)}")
-                raise ValueError("; ".join(parts) + f" (selection file {path} not written)")
+                raise _ConfigError("; ".join(parts) + f" (selection file {path} not written)")
     if path is not None:
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         write_selection(path, [SelectionRow(n, u, v, stamp) for n, u, v in selected])
@@ -462,7 +502,7 @@ def _resolve_coins(args, client) -> tuple[list[str], str, bool]:
     return [n for n, _, _ in selected], notes_prefix, False
 
 
-def run_collect(args, log_dir: str | Path = "logs") -> int:
+def run_collect(args, log_dir: str | Path = "logs", lock_path: str | Path | None = None) -> int:
     _check_selection_flags(args)
     url = _database_url()   # fail before creating any file, engine or connection
     now = datetime.now(timezone.utc)
@@ -470,10 +510,11 @@ def run_collect(args, log_dir: str | Path = "logs") -> int:
     stamp = now.strftime("%Y%m%dT%H%M%S")
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
-    lock = _InstanceLock(log_dir / LOCK_NAME)
+    lock_path = Path(lock_path) if lock_path is not None else default_lock_path()
+    lock = _InstanceLock(lock_path)
     if not lock.acquire():
-        raise SystemExit(f"another collector is already running on this machine ({log_dir / LOCK_NAME} "
-                         "is locked); stop it first")
+        raise SystemExit(f"another collector is already running on this machine ({lock_path} is locked "
+                         "or cannot be opened); stop it first")
     try:
         return _run_locked(args, url, duration_s, stamp, log_dir)
     finally:
@@ -504,7 +545,7 @@ def _postgres_data_dir(engine) -> Path | None:
 
 
 def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) -> int:
-    handlers = _setup_logging(log_dir / f"collect_{stamp}.log")
+    console, handlers = _setup_logging(log_dir / f"collect_{stamp}.log")
     ui = None
     low_disk = False
     events = None
@@ -531,7 +572,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
                 coins = [*coins, *extra]
                 notes_prefix = " ".join(filter(None, [notes_prefix, "stables=" + ",".join(
                     f"{quotes.labels[p].split('/')[0]}:{p}" for p in extra)]))
-        engine = create_engine(url, pool_pre_ping=True)
+        engine = create_engine(url, pool_pre_ping=True, connect_args=dict(DB_CONNECT_ARGS))
         session_factory = sessionmaker(bind=engine, expire_on_commit=False)
         guarded = [log_dir]
         if make_url(url).host in LOCAL_DB_HOSTS:   # a remote server's disk is not ours to guard
@@ -543,7 +584,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             # "i" opens the data overview: its own session and API client, loaded only while open.
             overview = InventoryView(functools.partial(
                 load_inventory, session_factory, HyperliquidMarketClient(max_retries=2, min_interval_s=0.2)))
-            ui = TerminalDashboard(handlers[0], visible=not args.no_dashboard, inventory=overview,
+            ui = TerminalDashboard(console, visible=not args.no_dashboard, inventory=overview,
                                    quotes=quotes)
         collector_extra = {}
         status_path = getattr(args, "status_file", DEFAULT_STATUS_FILE)
@@ -679,19 +720,35 @@ def add_status_page_parser(subparsers) -> None:
                    help=f"the collector's --status-file (default {DEFAULT_STATUS_FILE})")
 
 
-def run_status_page(args) -> int:
-    """Serve the page until Ctrl+C. Returns a non-zero exit code (message on stderr) instead of
-    binding when the host is not loopback/Tailscale or the port is unavailable."""
+def run_status_page(args, *, sleep: Callable[[float], None] = time.sleep,
+                    retry_s: float = STATUS_PAGE_RETRY_S) -> int:
+    """Serve the page until Ctrl+C. A host that is not loopback/Tailscale is refused at once (exit
+    code 2, message on stderr). A failed bind (at boot the Tailscale address does not exist until
+    Tailscale is up; or the port is taken) is retried every ``retry_s`` seconds forever, each
+    distinct error reported once on stderr -- a scheduled task that exits might not be restarted."""
     if not status_page.allowed_bind(args.host):
         print(f"refusing to listen on {args.host!r}: the status page is only for this machine or "
               f"your Tailscale network. Use 127.0.0.1 (default) or this machine's Tailscale "
               f"address (100.x.y.z, see `tailscale ip -4`).", file=sys.stderr)
         return 2
+    reported: tuple | None = None
     try:
-        status_page.serve(args.host, args.port, args.status_file)
-    except OSError as exc:
-        print(f"cannot listen on {args.host}:{args.port}: {exc}", file=sys.stderr)
-        return 1
+        while True:
+            try:
+                srv = status_page.make_server(args.host, args.port, args.status_file)
+                break
+            except OSError as exc:
+                key = (exc.errno, str(exc))
+                if key != reported:
+                    reported = key
+                    print(f"cannot listen on {args.host}:{args.port}: {exc}; retrying every "
+                          f"{retry_s:g} s (is Tailscale up? is the port free?)", file=sys.stderr, flush=True)
+                sleep(retry_s)
+    except KeyboardInterrupt:
+        return 0
+    if reported is not None:
+        print(f"listening on {args.host}:{args.port} now", file=sys.stderr, flush=True)
+    status_page.serve_server(srv)
     return 0
 
 
