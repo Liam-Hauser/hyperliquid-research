@@ -79,6 +79,7 @@ class HyperliquidWsClient:
         on_disconnect: Callable[[DisconnectInfo], None] = _noop,
         ping_interval_s: float = 20.0,
         pong_timeout_s: float = 30.0,
+        ping_max_gap_s: float = 30.0,
         recv_poll_s: float = 1.0,
         connect_timeout_s: float = 10.0,
         backoff_initial_s: float = 1.0,
@@ -94,6 +95,7 @@ class HyperliquidWsClient:
         self._on_disconnect = on_disconnect
         self._ping_interval_ms = ping_interval_s * 1000
         self._pong_timeout_ms = pong_timeout_s * 1000
+        self._ping_max_gap_ms = ping_max_gap_s * 1000
         self._recv_poll_s = recv_poll_s
         self._connect_timeout_s = connect_timeout_s
         self._backoff_initial_s = backoff_initial_s
@@ -194,7 +196,10 @@ class HyperliquidWsClient:
             self._send_subscriptions(sock, to_send)
             self._send(sock, "subscribe", snapshots)
             last_activity_ms = connected_ms
-            ping_sent_ms: int | None = None
+            # Hyperliquid closes a connection that has *sent* nothing for 60 s, however busy it is
+            # receiving, so a ping goes out at least every ping_max_gap_s on the data path as well.
+            last_ping_sent_ms = connected_ms
+            ping_sent_ms: int | None = None  # outstanding ping (dead-socket rule); any packet clears it
             while True:
                 if stop.is_set():
                     info = DisconnectInfo("shutdown", "us", None, last_packet_ms)
@@ -221,8 +226,13 @@ class HyperliquidWsClient:
                             )
                             break
                     elif now - last_activity_ms >= self._ping_interval_ms:
-                        sock.send(json.dumps({"method": "ping"}))
-                        ping_sent_ms = now
+                        self._send_ping(sock)
+                        ping_sent_ms = last_ping_sent_ms = now
+                    if now - last_ping_sent_ms >= self._ping_max_gap_ms:
+                        self._send_ping(sock)
+                        last_ping_sent_ms = now
+                        if ping_sent_ms is None:
+                            ping_sent_ms = now
                     continue
                 recv_ms = self._clock_ms()
                 if raw == "":
@@ -232,6 +242,9 @@ class HyperliquidWsClient:
                 last_packet_ms = last_activity_ms = recv_ms
                 ping_sent_ms = None
                 self._dispatch(raw, recv_ms)
+                if recv_ms - last_ping_sent_ms >= self._ping_max_gap_ms:
+                    self._send_ping(sock)
+                    last_ping_sent_ms = ping_sent_ms = recv_ms
         except websocket.WebSocketConnectionClosedException as exc:
             info = DisconnectInfo("close", "exchange", repr(exc), last_packet_ms)
         except Exception as exc:  # noqa: BLE001 - any socket failure ends the connection
@@ -255,6 +268,10 @@ class HyperliquidWsClient:
         for channel, coin in subs:
             sock.send(json.dumps({"method": "subscribe", "subscription": {"type": channel, "coin": coin}}))
             self._safe_call("on_subscribed", self._on_subscribed, channel, coin, self._clock_ms())
+
+    @staticmethod
+    def _send_ping(sock: Any) -> None:
+        sock.send(json.dumps({"method": "ping"}))
 
     @staticmethod
     def _send(sock: Any, method: str, subs: list[tuple[str, str]]) -> None:

@@ -212,6 +212,70 @@ def test_pong_resets_heartbeat():
     assert [d.reason for d in rec.disconnects] == ["shutdown"]
 
 
+def test_busy_connection_still_pings_every_30_s():
+    """A connection whose recv never times out (data every 500 ms) still sends a ping every 30 s:
+    the server drops clients that send nothing for 60 s, however much it sends them."""
+    stop = threading.Event()
+    clock = FakeClock(1_000)
+    rec = Recorder()
+    ping_times: list[int] = []
+
+    def data_at(to_ms):
+        def step():
+            clock.now = to_ms
+            return BBO_RAW
+
+        return step
+
+    script = [data_at(1_000 + 500 * i) for i in range(1, 131)]  # 65 fake seconds of data
+    script.append(stop_then_timeout(stop))
+    sock = FakeSocket(script)
+    original_send = sock.send
+
+    def send(payload):
+        original_send(payload)
+        if json.loads(payload) == {"method": "ping"}:
+            ping_times.append(clock.now)
+
+    sock.send = send
+    client = make_client(FakeFactory([sock]), clock, rec, ping_interval_s=20.0, pong_timeout_s=30.0)
+    client.run(stop)
+
+    assert ping_times == [31_000, 61_000]
+    assert len(rec.messages) == 130
+    assert [d.reason for d in rec.disconnects] == ["shutdown"]
+
+
+def test_max_gap_ping_on_busy_connection_is_cleared_by_the_next_packet():
+    """A ping sent on the data path arms the dead-socket rule, and the next packet disarms it."""
+    stop = threading.Event()
+    clock = FakeClock(1_000)
+    rec = Recorder()
+
+    def at(to_ms, value):
+        def step():
+            clock.now = to_ms
+            return value
+
+        return step
+
+    timeout = websocket.WebSocketTimeoutException("timed out")
+    sock = FakeSocket(
+        [
+            at(31_000, BBO_RAW),  # 30 s since connect without sending: ping on the data path
+            at(32_000, BBO_RAW),  # any packet clears the outstanding ping
+            at(51_999, timeout),  # idle 19.999 s, last ping 20.999 s ago: nothing
+            at(61_000, timeout),  # 30 s after the data-path ping: not a timeout (cleared); ping again
+            stop_then_timeout(stop),
+        ]
+    )
+    client = make_client(FakeFactory([sock]), clock, rec)
+    client.run(stop)
+
+    assert sock.sent == [{"method": "ping"}, {"method": "ping"}]
+    assert [d.reason for d in rec.disconnects] == ["shutdown"]
+
+
 def test_server_close():
     stop = threading.Event()
     clock = FakeClock(5_000)
