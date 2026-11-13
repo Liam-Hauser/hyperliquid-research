@@ -23,8 +23,14 @@ range across the several runs a restart creates.
 offset/`Z` is given) is an alternative to `--hours`; exactly one is required. `--until` in the past or
 under a minute away exits with a clear message; more than 31 days away is refused.
 
-**R2 One collector per machine.** A second `collect` on the same machine refuses to start (lock file
-in the log directory, released by the OS when the process dies). Two collectors would double the
+**R2 One collector per machine.** A second `collect` on the same machine refuses to start, whichever
+folder or checkout it was started from: an OS lock on one machine-wide file,
+`%PROGRAMDATA%\hl-collector\collect.lock` (`<tempdir>/hl-collector/collect.lock` off Windows; the
+environment variable `HL_COLLECTOR_LOCK` overrides the path, which the test suite uses), released by the OS
+when the process dies. A lock file that cannot even be opened (e.g. created by another user's collector)
+also refuses the start. `measure_collector.ps1` and doctor's `collector-lock` take the path from
+`collect_cli.default_lock_path()`; `measure_collector.ps1` also looks for `research.cli collect` command
+lines, because collectors of older checkouts hold no machine-wide lock. Two collectors would double the
 websocket subscriptions and break Hyperliquid's 1000-subscriptions-per-IP limit.
 
 **R3 Same coins across restarts.** `collect --selection-file PATH`: if the file exists, its coin
@@ -64,7 +70,7 @@ coverage is clipped to the range; `coins.csv` volume-at-selection comes from the
 given (`--selection-file`), else from the earliest run's log. `--run N` keeps working. Log parsing
 also finds the selection block in the daily log files.
 
-**R9 Setup guide.** `docs/collector-machine-setup.md`: step-by-step for a fresh Windows laptop run as a
+**R9 Setup guide.** `docs/collector-server-runbook.md`: step-by-step for a fresh Windows laptop run as a
 headless server (with R12) —
 Python 3.13, Git, PostgreSQL 17 + TimescaleDB 2.21.x (`shared_preload_libraries`), both repos, the
 two databases and the sibling repo's Alembic migration, `.venv`, `.env`, a smoke test, power/sleep/lid

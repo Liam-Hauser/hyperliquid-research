@@ -140,9 +140,10 @@ machine without silent gaps or silent data loss. The behaviour that matters over
   (`--coins`/`--by-volume` are ignored; coins delisted since are skipped), otherwise the selection made now is
   written to it (CSV: coin, universe, 24 h volume at selection, selected time). Every restart is a new run, but
   the same coins.
-- One collector per machine: a second `collect` refuses to start (an OS file lock, released by the OS when the
-  process dies, even on a crash). Two would double the websocket subscriptions and break Hyperliquid's limit of
-  1000 per IP.
+- One collector per machine: a second `collect` refuses to start, from whichever folder (an OS lock on
+  `%PROGRAMDATA%\hl-collector\collect.lock`, released by the OS when the process dies, even on a crash;
+  `HL_COLLECTOR_LOCK` overrides the path). Two would double the websocket subscriptions and break Hyperliquid's
+  limit of 1000 per IP.
 - Logs are one file per UTC day (`logs/collect_<start>.log`, then `logs/collect_<start>.<YYYY-MM-DD>.log`, 30
   days kept, an open file is never renamed); a coin going quiet is logged once when it goes quiet and once when
   it resumes, not every status tick. The per-minute status line also records the collector's CPU and memory.
@@ -248,7 +249,10 @@ next run's start); an export of a still-unclosed older run derives the same end 
 Postgres adds roughly as much again. Rows are committed in batches every 2 s, so a hard kill (power loss,
 `taskkill /f`) can lose up to the last 2 s of rows; Ctrl+C and a normal end lose nothing. Hyperliquid allows 1000
 websocket subscriptions per IP; with bbo + trades each coin uses 3 (incl. the starting-book snapshot), so at most
-333 coins per run.
+333 coins per run. Each (re)connect also sends about 4 messages per coin (3 subscribes and the snapshot's
+unsubscribe), ~1,200 at 300 coins, against Hyperliquid's limit of about 2,000 client messages per minute: two
+reconnects within one minute can hit it. The websocket backoff (and the supervisor's restart delay) spaces
+reconnects out; keep a run at 300 coins or fewer.
 
 Ctrl+C stops cleanly (buffered rows are flushed and every open row is closed). The run id is printed at the end.
 On Windows Ctrl+C can take up to ~60 s to take effect: press it **once** and wait -- a second press aborts whichever
