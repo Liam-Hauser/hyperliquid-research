@@ -328,7 +328,7 @@ def add_export_parser(subparsers) -> None:
 def run_export(args) -> None:
     """Read-only export of a finished run or a time range (see research.marketdata.export)."""
     from research.marketdata.export import export_range, export_run
-    from research.marketdata.inventory import load_stablecoins
+    from research.marketdata.stablecoins import load_stablecoins
     ranged = args.start is not None or args.end is not None
     if args.run is not None and ranged:
         raise SystemExit("use --run N, or --start and --end, not both")
@@ -341,7 +341,7 @@ def run_export(args) -> None:
         stablecoins = load_stablecoins(default_client())
     except Exception as exc:  # noqa: BLE001 - only fills the stablecoin column
         print(f"(stablecoin lookup failed: {exc}; that column stays blank)", file=sys.stderr)
-        stablecoins = {}
+        stablecoins = None
     common = dict(coins=args.coins, stablecoins=stablecoins, make_zip=args.zip,
                   progress=lambda msg: print("\r  " + msg + "   ", end="", file=sys.stderr, flush=True))
     try:

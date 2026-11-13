@@ -27,14 +27,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from sqlalchemy import select, text
+from sqlalchemy import select
 
-from research.marketdata.coins import dex_of, is_spot
+from research.marketdata.coins import is_spot
 from research.marketdata.coverage import RangeScope, gaps, merge_intervals, scope_range, scope_run, subscription_spans
+from research.marketdata.data import CHUNK_ROWS, first_bbo_ids, stream
 from research.marketdata.schema import Asset, Bbo, Trade
+from research.marketdata.stablecoins import StableMap
 from research.marketdata.units import SCALES, to_float
 
-CHUNK_ROWS = 200_000
 _SELECTION_LINE = re.compile(r"\]\s{3}(\S+)\s+(native|hip3)\s+\$([\d,]+)\s*$")
 
 
@@ -81,15 +82,6 @@ def _parquet_writer(path: Path, schema):
     return pq.ParquetWriter(path, schema, compression="zstd")
 
 
-def _stream(session, query, chunk_rows: int):
-    result = session.execute(query.execution_options(yield_per=chunk_rows))
-    while True:
-        rows = result.fetchmany(chunk_rows)
-        if not rows:
-            return
-        yield rows
-
-
 def _float_column(values: list[int | None], column: str):
     """A fixed-point column as float64 in normal units; nulls stay null in the parquet file."""
     import pyarrow as pa
@@ -115,8 +107,8 @@ def export_run(session_factory, run_id: int, out_dir: str | Path, *, now_ms: int
                **kwargs) -> ExportSummary:
     """Write the run's data to ``out_dir`` (created; existing export files are overwritten).
 
-    ``coins`` limits the export to those coins; ``stablecoins`` maps dex prefix -> stablecoin
-    ("" = native), as from ``inventory.load_stablecoins`` (unknown coins get a blank).
+    ``coins`` limits the export to those coins; ``stablecoins`` (``stablecoins.load_stablecoins``) fills
+    coins.csv's stablecoin column (blank for perps without it).
     If anything fails, the export's files are removed: never a half export that looks complete."""
     now = _now(now_ms)
     return _guarded(session_factory, lambda session: _refuse_live(scope_run(session, run_id, now)), None,
@@ -165,7 +157,7 @@ def _selection_volumes(scope: RangeScope, selection_file, log_dir) -> dict[str, 
 def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path, *, now_ms: int,
             selection_file: str | Path | None = None,
             coins: list[str] | None = None, log_dir: str | Path = "logs",
-            stablecoins: dict[str, str] | None = None, chunk_rows: int = CHUNK_ROWS, make_zip: bool = False,
+            stablecoins: StableMap | None = None, chunk_rows: int = CHUNK_ROWS, make_zip: bool = False,
             progress: Callable[[str], None] = lambda _msg: None) -> ExportSummary:
     import pyarrow as pa
 
@@ -225,11 +217,7 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
     ])
     with session_factory() as session:
         # The first row of each (connection, coin) is the starting book snapshot, not a change.
-        first_ids = set(session.execute(text(
-            "SELECT DISTINCT ON (connection_id, coin_id) id FROM bbo "
-            "WHERE connection_id = ANY(:conns) AND coin_id = ANY(:coins) "
-            "ORDER BY connection_id, coin_id, server_time, id"),
-            {"conns": conn_ids or [-1], "coins": coin_ids or [-1]}).scalars())
+        first_ids = first_bbo_ids(session, conn_ids, coin_ids, hi_ms)
         query = (select(Bbo.id, Bbo.coin_id, Bbo.server_time, Bbo.local_recv_time, Bbo.connection_id,
                         Bbo.bid_px, Bbo.bid_sz, Bbo.bid_n, Bbo.ask_px, Bbo.ask_sz, Bbo.ask_n)
                  .where(Bbo.connection_id.in_(conn_ids or [-1]), Bbo.coin_id.in_(coin_ids or [-1]),
@@ -238,7 +226,7 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
         writer = _parquet_writer(out / "bbo.parquet", bbo_schema)
         try:
             n = 0
-            for rows in _stream(session, query, chunk_rows):
+            for rows in stream(session, query, chunk_rows):
                 (ids, coin_ids_col, server, recv, conn, bid_px, bid_sz, bid_n, ask_px, ask_sz,
                  ask_n) = (list(c) for c in zip(*rows))
                 coin_col = [name_of[c] for c in coin_ids_col]
@@ -273,7 +261,7 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
         writer = _parquet_writer(out / "trades.parquet", trade_schema)
         try:
             n = 0
-            for rows in _stream(session, query, chunk_rows):
+            for rows in stream(session, query, chunk_rows):
                 (coin_ids_col, tid, server, recv, conn, side, px, sz, hsh, buyer, seller, mid, bbid,
                  bask) = (list(c) for c in zip(*rows))
                 coin_col = [name_of[c] for c in coin_ids_col]
@@ -293,7 +281,6 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
 
     # -- coins.csv -------------------------------------------------------------------------------
     picked = _selection_volumes(scope, selection_file, log_dir)
-    stable = stablecoins or {}
     with open(out / "coins.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["coin", "type", "stablecoin", "sz_decimals", "bbo_rows", "trade_rows", "first_utc",
@@ -302,7 +289,7 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
             merged = merge_intervals((begin, end) for *_, begin, end in by_coin[coin_id])
             lo, hi = bounds.get(name, [None, None])
             w.writerow([name, {"perpetual": "native"}.get(kind, kind),
-                        stable.get(name, "USDC") if is_spot(name) else stable.get(dex_of(name), ""), szd,
+                        _stablecoin_cell(name, stablecoins), szd,
                         counts["bbo"].get(name, 0), counts["trades"].get(name, 0), _utc(lo), _utc(hi),
                         round(sum(e - s for s, e in merged) / 60_000, 1),
                         len(gaps(merged, *(window or (merged[0][0], merged[-1][1])))) if merged else 0,
@@ -315,6 +302,14 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
         archive = Path(shutil.make_archive(str(out), "zip", root_dir=out.parent, base_dir=out.name))
         summary = ExportSummary(**{**summary.__dict__, "zip_path": archive})
     return summary
+
+
+def _stablecoin_cell(coin: str, stables: StableMap | None) -> str:
+    """A perp's stablecoin; a spot pair's label ("USDH/USDC"), or "USDC" for another spot pair."""
+    if not is_spot(coin):
+        return "" if stables is None else stables.stable_of(coin)
+    label = coin if stables is None else stables.label(coin)
+    return "USDC" if label == coin else label
 
 
 def _readme(scope: RangeScope, window: tuple[int, int] | None, s: ExportSummary) -> str:

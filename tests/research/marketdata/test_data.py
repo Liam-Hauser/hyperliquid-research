@@ -1,0 +1,312 @@
+"""The research data API on the database (hl_general_test): columns, dtypes, flags, coverage, usdc_rate."""
+import time
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from research.marketdata import data
+from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run, Trade
+from research.marketdata.stablecoins import StableMap
+from research.timeutil import parse_time
+
+PX = 10**8
+DAY = parse_time("2026-11-01")         # in the past: ranges never reach "now"
+M = 60_000
+H = 60 * M
+
+BBO_DTYPES = {
+    "time": "datetime64[ns, UTC]", "recv_time": "datetime64[ns, UTC]", "coin": "object", "stable": "object",
+    "bid_px": "float64", "bid_sz": "float64", "bid_n": "Int64", "ask_px": "float64", "ask_sz": "float64",
+    "ask_n": "Int64", "mid": "float64", "spread": "float64", "seed": "bool", "connection_id": "Int64",
+}
+TRADE_DTYPES = {
+    "time": "datetime64[ns, UTC]", "recv_time": "datetime64[ns, UTC]", "coin": "object", "stable": "object",
+    "tid": "int64", "side": "object", "px": "float64", "sz": "float64", "replay": "bool",
+    "connection_id": "Int64", "hash": "object", "buyer": "object", "seller": "object",
+}
+SPAN_DTYPES = {"coin": "object", "channel": "object", "start": "datetime64[ns, UTC]", "end": "datetime64[ns, UTC]"}
+
+
+@pytest.fixture(autouse=True)
+def _stables(monkeypatch):
+    """BTC/ETH priced in USDC, xyz:AAA in USDH (pair "@230"); no API calls."""
+    monkeypatch.setattr(data, "_stable_map", lambda: StableMap({"": "USDC", "xyz": "USDH"}, {"USDH": "@230"}))
+
+
+def _dtypes(df) -> dict[str, str]:
+    return {c: str(t) for c, t in df.dtypes.items()}
+
+
+def _ts(ms):
+    return pd.Timestamp(ms, unit="ms", tz="UTC")
+
+
+def _asset(s, name, kind="perpetual", index=0) -> int:
+    a = Asset(name=name, asset_type=kind, asset_index=index, sz_decimals=2, first_seen_at=0)
+    s.add(a)
+    s.flush()
+    return a.id
+
+
+def _conn(s, init, ended=None, *, run_end=None, run=None) -> int:
+    if run is None:
+        r = Run(kind="collector", init_time=init, ended_time=run_end if run_end is not None else ended)
+        s.add(r)
+        s.flush()
+        run = r.id
+    c = Connection(run_id=run, init_time=init, ended_time=ended)
+    s.add(c)
+    s.flush()
+    return c.id
+
+
+def _sub(s, conn, coin, at, unsub=None, channels=("bbo", "trades")):
+    for ch in channels:
+        s.add(ConnectionSubscription(connection_id=conn, coin_id=coin, channel=ch, subscribed_at=at,
+                                     unsubscribed_at=unsub))
+
+
+def _bbo(coin, conn, t, bid=100.0, ask=101.0, recv=None):
+    sides = {}
+    if bid is not None:
+        sides.update(bid_px=round(bid * PX), bid_sz=2 * PX, bid_n=3)
+    if ask is not None:
+        sides.update(ask_px=round(ask * PX), ask_sz=PX // 2, ask_n=1)
+    return Bbo(coin_id=coin, connection_id=conn, server_time=t, local_recv_time=recv if recv is not None else t + 5,
+               **sides)
+
+
+def _trade(coin, conn, tid, t, recv, px=100.0, *, book=True, side="B"):
+    at_recv = dict(mid_at_recv=100 * PX, best_bid_at_recv=99 * PX, best_ask_at_recv=101 * PX) if book else {}
+    return Trade(coin_id=coin, connection_id=conn, tid=tid, server_time=t, local_recv_time=recv, side=side,
+                 px=round(px * PX), sz=PX // 4, hash=f"0x{tid}", buyer="0xb", seller="0xs", **at_recv)
+
+
+def test_load_bbo_columns_and_dtypes(md_session, md_session_factory):
+    btc = _asset(md_session, "BTC")
+    c = _conn(md_session, DAY, DAY + H)
+    md_session.add_all([_bbo(btc, c, DAY + 10, 100.0, 101.0), _bbo(btc, c, DAY + 20, 100.5, None),
+                        _bbo(btc, c, DAY + 20, 100.25, 100.75)])
+    md_session.commit()
+
+    df = data.load_bbo("BTC", DAY, DAY + H, source=md_session_factory)
+
+    assert _dtypes(df) == BBO_DTYPES and list(df.columns) == list(BBO_DTYPES)    # USDC only: no usdc_rate
+    assert df["time"].tolist() == [_ts(DAY + 10), _ts(DAY + 20), _ts(DAY + 20)]
+    assert df["recv_time"].iloc[0] == _ts(DAY + 15)
+    assert df["bid_px"].tolist() == [100.0, 100.5, 100.25]                      # ties by stored id
+    assert (df["bid_sz"].iloc[0], df["bid_n"].iloc[0], df["ask_sz"].iloc[0], df["ask_n"].iloc[0]) == (2.0, 3, 0.5, 1)
+    assert df["mid"].iloc[0] == 100.5 and df["spread"].iloc[0] == 1.0
+    assert np.isnan(df["ask_px"].iloc[1]) and pd.isna(df["ask_n"].iloc[1])
+    assert np.isnan(df["mid"].iloc[1]) and np.isnan(df["spread"].iloc[1])
+    assert df["seed"].tolist() == [True, False, False]
+    assert df["coin"].tolist() == ["BTC"] * 3 and df["stable"].tolist() == ["USDC"] * 3
+    assert df["connection_id"].tolist() == [c] * 3
+
+
+def test_seed_is_first_row_per_connection_even_outside_window(md_session, md_session_factory):
+    btc = _asset(md_session, "BTC")
+    c1 = _conn(md_session, DAY, DAY + H)
+    c2 = _conn(md_session, DAY + 2 * H, DAY + 3 * H)
+    md_session.add_all([_bbo(btc, c1, DAY + t) for t in (10, 20, 30)]
+                       + [_bbo(btc, c2, DAY + 2 * H + t) for t in (5, 5, 9)]
+                       + [_bbo(btc, None, DAY + 40)])
+    md_session.commit()
+
+    late = data.load_bbo("BTC", DAY + 15, DAY + 4 * H, source=md_session_factory)
+    assert late["seed"].tolist() == [False, False, False, True, False, False]   # c1's seed is before the window
+    whole = data.load_bbo("BTC", DAY, DAY + 4 * H, source=md_session_factory)
+    assert whole["seed"].tolist() == [True, False, False, False, True, False, False]
+    assert pd.isna(whole["connection_id"].iloc[3])                             # a row without a connection
+
+
+def test_replay_rule(md_session, md_session_factory):
+    btc = _asset(md_session, "BTC")
+    c1 = _conn(md_session, DAY, DAY + H)
+    c2 = _conn(md_session, DAY + 2 * H, DAY + 3 * H)
+    md_session.add_all([
+        _trade(btc, c1, 1, DAY - 50 * M, DAY + 100, book=False),        # replayed on subscribe: one message,
+        _trade(btc, c1, 2, DAY - 40 * M, DAY + 100, book=False),        # both older than the connection
+        _trade(btc, c1, 3, DAY + 500, DAY + 600, book=False),           # live, before any book: not first
+        _trade(btc, c1, 4, DAY + 700, DAY + 800),                        # live with a book
+        _trade(btc, c2, 5, DAY + 2 * H + 10, DAY + 2 * H + 20),          # c2's first message has a book
+        _trade(btc, c2, 6, DAY + 2 * H + 30, DAY + 2 * H + 40, book=False),
+    ])
+    md_session.commit()
+
+    df = data.load_trades("BTC", DAY - H, DAY + 4 * H, source=md_session_factory)
+    assert df["tid"].tolist() == [1, 2, 3, 4, 5, 6]
+    assert df["replay"].tolist() == [True, True, False, False, False, False]
+    later = data.load_trades("BTC", DAY, DAY + 4 * H, source=md_session_factory)   # window skips the replay
+    assert later["tid"].tolist() == [3, 4, 5, 6] and not later["replay"].any()
+
+
+def test_replay_flags_on_a_frame_is_the_same_rule():
+    frame = pd.DataFrame({
+        "connection_id": [1, 1, 1, 2], "coin": ["A", "A", "A", "A"], "local_recv_time": [5, 5, 9, 3],
+        "mid_at_recv": [np.nan, np.nan, np.nan, 1.0], "best_bid_at_recv": [np.nan] * 3 + [1.0],
+        "best_ask_at_recv": [np.nan] * 3 + [1.0]})
+    assert data.replay_flags(frame).tolist() == [True, True, False, False]
+
+
+def test_empty_range_returns_typed_empty_frame(md_session, md_session_factory):
+    btc = _asset(md_session, "BTC")
+    _asset(md_session, "xyz:AAA", "hip3", 110_000)
+    c = _conn(md_session, DAY, DAY + H)
+    md_session.add_all([_bbo(btc, c, DAY + 10), _trade(btc, c, 1, DAY + 10, DAY + 20)])
+    md_session.commit()
+
+    for coins in ("BTC", ["BTC", "xyz:AAA"]):
+        bbo = data.load_bbo(coins, DAY + H, DAY + 2 * H, source=md_session_factory)
+        trades = data.load_trades(coins, DAY + H, DAY + 2 * H, source=md_session_factory)
+        assert len(bbo) == 0 and len(trades) == 0
+        rate = {} if coins == "BTC" else {"usdc_rate": "float64"}
+        assert _dtypes(bbo) == {**BBO_DTYPES, **rate} and _dtypes(trades) == {**TRADE_DTYPES, **rate}
+    assert len(data.with_mid_before(trades, bbo)) == 0
+
+
+def test_unknown_coin_raises(md_session, md_session_factory):
+    _asset(md_session, "BTC")
+    md_session.commit()
+    for load in (data.load_bbo, data.load_trades, data.load_coverage, data.load_gaps):
+        with pytest.raises(ValueError, match="NOPE"):
+            load(["BTC", "NOPE"], DAY, DAY + H, source=md_session_factory)
+    with pytest.raises(ValueError, match="after"):
+        data.load_bbo("BTC", DAY, DAY, source=md_session_factory)
+    with pytest.raises(NotImplementedError):
+        data.load_bbo("BTC", DAY, DAY + H, source="export/run_1")
+
+
+def test_coverage_and_gaps_across_two_runs(md_session, md_session_factory):
+    btc = _asset(md_session, "BTC")
+    eth = _asset(md_session, "ETH", index=1)
+    run1 = Run(kind="collector", init_time=DAY, ended_time=DAY + 10 * M)
+    run2 = Run(kind="collector", init_time=DAY + 20 * M, ended_time=DAY + 30 * M)
+    md_session.add_all([run1, run2])
+    md_session.flush()
+    c1a = _conn(md_session, DAY, DAY + 5 * M, run=run1.id)
+    c1b = _conn(md_session, DAY + 5 * M, DAY + 10 * M, run=run1.id)          # touching: merged with c1a
+    c2 = _conn(md_session, DAY + 20 * M, DAY + 30 * M, run=run2.id)
+    _sub(md_session, c1a, btc, DAY)
+    _sub(md_session, c1b, btc, DAY + 5 * M)
+    _sub(md_session, c2, btc, DAY + 20 * M, channels=("bbo",))               # no trades in run 2
+    md_session.commit()
+    lo, hi = DAY + 2 * M, DAY + 25 * M
+
+    cov = data.load_coverage(["ETH", "BTC"], lo, hi, source=md_session_factory)
+    assert _dtypes(cov) == SPAN_DTYPES
+    assert cov.values.tolist() == [
+        ["BTC", "bbo", _ts(lo), _ts(DAY + 10 * M)], ["BTC", "bbo", _ts(DAY + 20 * M), _ts(hi)],
+        ["BTC", "trades", _ts(lo), _ts(DAY + 10 * M)]]
+    gaps = data.load_gaps(["ETH", "BTC"], lo, hi, source=md_session_factory)
+    assert _dtypes(gaps) == SPAN_DTYPES
+    assert gaps.values.tolist() == [
+        ["BTC", "bbo", _ts(DAY + 10 * M), _ts(DAY + 20 * M)], ["BTC", "trades", _ts(DAY + 10 * M), _ts(hi)],
+        ["ETH", "bbo", _ts(lo), _ts(hi)], ["ETH", "trades", _ts(lo), _ts(hi)]]          # never covered
+    only_bbo = data.load_gaps("BTC", lo, hi, channel="bbo", source=md_session_factory)
+    assert only_bbo.values.tolist() == [["BTC", "bbo", _ts(DAY + 10 * M), _ts(DAY + 20 * M)]]
+    none = data.load_coverage("ETH", lo, hi, source=md_session_factory)
+    assert len(none) == 0 and _dtypes(none) == SPAN_DTYPES
+    with pytest.raises(ValueError, match="l2Book"):
+        data.load_gaps("BTC", lo, hi, channel="l2Book", source=md_session_factory)
+
+
+def test_open_subscription_covered_until_now(md_session, md_session_factory):
+    btc = _asset(md_session, "BTC")
+    now = int(time.time() * 1000)
+    c = _conn(md_session, now - 10 * M)                                        # live: never closed, recent row
+    _sub(md_session, c, btc, now - 10 * M)
+    md_session.add(_bbo(btc, c, now - 2_000))
+    md_session.commit()
+
+    before = int(time.time() * 1000)
+    cov = data.load_coverage("BTC", now - H, now + H, source=md_session_factory)
+    after = int(time.time() * 1000)
+    assert cov["start"].tolist() == [_ts(now - 10 * M)] * 2
+    assert all(_ts(before) <= end <= _ts(after) for end in cov["end"])
+    gaps = data.load_gaps("BTC", now - H, now + H, channel="trades", source=md_session_factory)
+    assert gaps[["start", "end"]].values.tolist() == [[_ts(now - H), _ts(now - 10 * M)]]
+    live = data.load_bbo("BTC", now - H, now + H, source=md_session_factory)          # live data is readable
+    assert live["seed"].tolist() == [True]                                        # an open connection's seed
+
+
+def test_usdc_rate(md_session, md_session_factory):
+    btc = _asset(md_session, "BTC")
+    aaa = _asset(md_session, "xyz:AAA", "hip3", 110_000)
+    pair = _asset(md_session, "@230", "spot", 10_230)
+    run = Run(kind="collector", init_time=DAY, ended_time=DAY + 30 * M)
+    md_session.add(run)
+    md_session.flush()
+    c1 = _conn(md_session, DAY, DAY + 10 * M, run=run.id)
+    c2 = _conn(md_session, DAY + 20 * M, DAY + 30 * M, run=run.id)
+    for c, at in ((c1, DAY), (c2, DAY + 20 * M)):
+        _sub(md_session, c, btc, at)
+        _sub(md_session, c, aaa, at)
+    _sub(md_session, c1, pair, DAY, unsub=DAY + 8 * M, channels=("bbo",))    # pair gap: 8-10 min, then 10-20
+    _sub(md_session, c2, pair, DAY + 20 * M, channels=("bbo",))
+    md_session.add_all([
+        _bbo(pair, c1, DAY + 1 * M, 1.0, 1.002), _bbo(pair, c1, DAY + 5 * M, 0.998, 1.0),
+        _bbo(pair, c2, DAY + 21 * M, 1.002, 1.002),
+        *(_bbo(aaa, c, DAY + int(t * M)) for c, t in ((c1, 0.5), (c1, 2), (c1, 5), (c1, 7), (c1, 9), (c2, 22))),
+        _bbo(btc, c1, DAY + 3 * M),
+        _trade(aaa, c1, 1, DAY + 2 * M, DAY + 2 * M + 10), _trade(aaa, c1, 2, DAY + 9 * M, DAY + 9 * M + 10),
+    ])
+    md_session.commit()
+
+    bbo = data.load_bbo(["xyz:AAA", "BTC"], DAY, DAY + 30 * M, source=md_session_factory)
+    assert list(bbo.columns) == [*BBO_DTYPES, "usdc_rate"] and bbo["usdc_rate"].dtype == "float64"
+    btc_rows, aaa_rows = bbo[bbo["coin"] == "BTC"], bbo[bbo["coin"] == "xyz:AAA"]
+    assert btc_rows["usdc_rate"].tolist() == [1.0] and set(aaa_rows["stable"]) == {"USDH"}
+    #           before the pair's first row, at/after it, exact time, carried, in the pair's gap, next run
+    expected = [np.nan, 1.001, 0.999, 0.999, np.nan, 1.002]
+    np.testing.assert_allclose(aaa_rows["usdc_rate"].to_numpy(), expected)
+    trades = data.load_trades("xyz:AAA", DAY, DAY + 30 * M, source=md_session_factory)
+    np.testing.assert_allclose(trades["usdc_rate"].to_numpy(), [1.001, np.nan])
+    late = data.load_bbo("xyz:AAA", DAY + 6 * M, DAY + 30 * M, source=md_session_factory)  # pair row before start
+    np.testing.assert_allclose(late["usdc_rate"].to_numpy(), [0.999, np.nan, 1.002])
+    pairs = data.load_bbo("@230", DAY, DAY + 30 * M, source=md_session_factory)
+    assert set(pairs["stable"]) == {"USDC"} and "usdc_rate" not in pairs
+
+
+def test_with_mid_before_never_uses_equal_time_or_other_connection(md_session, md_session_factory):
+    btc = _asset(md_session, "BTC")
+    eth = _asset(md_session, "ETH", index=1)
+    c1 = _conn(md_session, DAY, DAY + H)
+    c2 = _conn(md_session, DAY + H, DAY + 2 * H)
+    md_session.add_all([
+        _bbo(btc, c1, DAY + 100, 9.0, 11.0), _bbo(btc, c1, DAY + 200, 19.0, 21.0), _bbo(eth, c1, DAY + 150, 49.0, 51.0),
+        _trade(btc, c1, 1, DAY + 50, DAY + 60, px=10.0),       # no earlier bbo
+        _trade(btc, c1, 2, DAY + 200, DAY + 210, px=12.0),     # same time as a bbo row: uses the one before
+        _trade(btc, c1, 3, DAY + 300, DAY + 310, px=19.0),
+        _trade(btc, c2, 4, DAY + H + 10, DAY + H + 20, px=19.0),   # new connection, no bbo on it yet
+        _trade(btc, None, 5, DAY + H + 30, DAY + H + 40, px=19.0),
+        _trade(eth, c1, 6, DAY + 160, DAY + 170, px=52.0),
+    ])
+    md_session.commit()
+    bbo = data.load_bbo(["BTC", "ETH"], DAY, DAY + 2 * H, source=md_session_factory)
+    trades = data.load_trades(["BTC", "ETH"], DAY, DAY + 2 * H, source=md_session_factory)
+
+    out = data.with_mid_before(trades, bbo)
+
+    assert "mid_before" not in trades and out["tid"].tolist() == trades["tid"].tolist() == [1, 2, 3, 4, 5, 6]
+    np.testing.assert_allclose(out["mid_before"].to_numpy(), [np.nan, 10.0, 20.0, np.nan, np.nan, 50.0])
+    np.testing.assert_allclose(out["dist"].to_numpy(), [np.nan, 2.0, -1.0, np.nan, np.nan, 2.0])
+    assert out["mid_before"].dtype == "float64" and out["dist"].dtype == "float64"
+
+
+def test_multi_coin_and_time_inputs(md_session, md_session_factory):
+    btc = _asset(md_session, "BTC")
+    eth = _asset(md_session, "ETH", index=1)
+    c = _conn(md_session, DAY - H, DAY + H)
+    md_session.add_all([_bbo(eth, c, DAY + 5), _bbo(btc, c, DAY + 7), _bbo(btc, c, DAY - 1),
+                        _trade(eth, c, 2, DAY + 5, DAY + 6), _trade(btc, c, 9, DAY + 8, DAY + 9),
+                        _trade(btc, c, 3, DAY + 8, DAY + 9)])
+    md_session.commit()
+
+    by_str = data.load_bbo(["ETH", "BTC"], "2026-11-01", "2026-11-01T01:00", source=md_session_factory)
+    by_ms = data.load_bbo(["ETH", "BTC"], DAY, DAY + H, source=md_session_factory)
+    pd.testing.assert_frame_equal(by_str, by_ms)
+    assert by_ms["coin"].tolist() == ["BTC", "ETH"]
+    trades = data.load_trades(["ETH", "BTC"], "2026-11-01", DAY + H, source=md_session_factory)
+    assert trades[["coin", "tid"]].values.tolist() == [["BTC", 3], ["BTC", 9], ["ETH", 2]]

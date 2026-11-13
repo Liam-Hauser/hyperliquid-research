@@ -209,8 +209,8 @@ GROUP BY over `bbo`/`trades` (a few seconds of Postgres CPU on a large database)
 USDE; cash: USDT0) settle in another stablecoin, so their prices are in it. When such a coin is collected (with
 `bbo`), the collector automatically also collects that stablecoin's USDC spot pair (e.g. `@230` = USDH/USDC,
 stored as an ordinary `spot` asset) and the dashboard shows a `stable` column and a `mid USDC` column (the mid
-times the pair's live mid). **Stored prices are never converted**; to convert history, join a coin's rows with
-its pair's `bbo_frame`. Stablecoin pairs are always listed last. (As of 2026-11-12 every market on those dexes is
+times the pair's live mid). **Stored prices are never converted**; `load_bbo`/`load_trades` add a `usdc_rate`
+column for such coins (`px * usdc_rate` is the USDC price). Stablecoin pairs are always listed last. (As of 2026-11-12 every market on those dexes is
 delisted, so today all live perps are USDC-priced.)
 
 **Sharing a run.** Export one finished run to portable files (Parquet + CSV + a README explaining how to
@@ -299,21 +299,21 @@ A quarantined row was rejected for a reason (e.g. a foreign-key violation), so f
 **Reading data back.**
 
 ```python
-from research.marketdata.read import bbo_frame, trades_frame, coverage
-bbo = bbo_frame(session, "BTC", start_ms, end_ms)
-trades = trades_frame(session, "BTC", start_ms, end_ms)
-cov = coverage(session, run_id)          # one row per subscription: connection, start_ms, end_ms
+from research.marketdata.data import load_bbo, load_trades, load_gaps, with_mid_before
+bbo = load_bbo("BTC", "2026-11-13", "2026-11-14")          # times UTC; [start, end)
+trades = with_mid_before(load_trades("BTC", "2026-11-13", "2026-11-14"), bbo)
+gaps = load_gaps("BTC", "2026-11-13", "2026-11-14")        # when nothing was being recorded
 ```
 
 BBO rows are **change-only**: a row is stored only when the best bid/offer changes, so a quiet market has gaps
 between rows -- carry the last row forward to get the book at a given time; several rows can share a `server_time`
 (same block, or a connection's starting snapshot), so keep the last one first:
-`bbo.drop_duplicates("server_time", keep="last").set_index("server_time").reindex(grid, method="ffill")`.
+`bbo.drop_duplicates("time", keep="last").set_index("time").reindex(grid, method="ffill")`.
 Hyperliquid's `bbo` channel sends nothing on subscribe -- only on a change -- so on every (re)connect the
 collector takes one `l2Book` snapshot per coin and stores its top of book as a `bbo` row; a quiet book
-therefore still has a known state from the start of each connection. That row is not a change: pass
-`exclude_subscribe_snapshots=True` to `bbo_frame` when counting changes. Use `coverage` to see which
-time ranges were actually being recorded (reconnects leave gaps).
+therefore still has a known state from the start of each connection. That row is not a change: drop rows with
+`seed` set when counting changes. Use `load_gaps` to see which time ranges were not being recorded (reconnects
+leave gaps).
 
 Caveats for estimators:
 
@@ -321,7 +321,7 @@ Caveats for estimators:
   arrived**, which may already be post-trade. For a pre-trade mid use the `bbo` table: the last row with
   `server_time < trade.server_time`. Trades from a connection's subscribe snapshot have these columns NULL.
 - After a reconnect the exchange replays ~30 recent trades, some with `server_time` inside the gap; they are stored.
-  Drop gap windows (outside `coverage()`) from your sample rather than treating them as thin trading.
+  They have `replay` set. Drop gap windows (`load_gaps`) from your sample rather than treating them as thin trading.
 - `connections.num_trades` counts trade records received on that connection, replayed duplicates included.
 
 ## Personal trade history (fills, orders, funding, ledger)

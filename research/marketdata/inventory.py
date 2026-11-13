@@ -20,9 +20,10 @@ from typing import Any, Callable
 
 from sqlalchemy import func, select, text
 
-from research.marketdata.coins import dex_of, is_spot
+from research.marketdata.coins import is_spot
 from research.marketdata.coverage import merge_intervals
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Trade
+from research.marketdata.stablecoins import StableMap, load_stablecoins
 
 logger = logging.getLogger(__name__)
 
@@ -106,31 +107,8 @@ def load_counts(session, register_cancel: Callable[[Callable[[], None]], None] |
     return out
 
 
-def load_stablecoins(client) -> dict[str, str]:
-    """dex prefix -> collateral stablecoin name ("" is the native perp dex), plus each
-    non-USDC stablecoin's USDC spot pair wire name -> "USDH/USDC" (spot names start with "@")."""
-    spot = client.spot_meta()
-    tokens = {t["index"]: t["name"] for t in spot["tokens"]}
-    out = {"": tokens.get(client.meta().get("collateralToken"), "?")}
-    collateral = set()
-    for entry in client.perp_dexs():
-        if entry is not None:
-            token = client.meta(entry["name"]).get("collateralToken")
-            out[entry["name"]] = tokens.get(token, "?")
-            collateral.add(token)
-    usdc = next((i for i, name in tokens.items() if name == "USDC"), None)
-    for pair in spot["universe"]:
-        base, quote = pair["tokens"]
-        if quote == usdc and base in collateral and base != usdc:
-            out[pair["name"]] = f"{tokens[base]}/USDC"
-    return out
-
-
-def stablecoin_of(coin: str, stablecoins: dict[str, str]) -> str | None:
-    return stablecoins.get(dex_of(coin))
-
-
-def build_inventory(coverage, counts, stablecoins, now_ms: int) -> Inventory:
+def build_inventory(coverage, counts, stables: StableMap | None, now_ms: int) -> Inventory:
+    """``stables`` None: the stablecoin lookup has not succeeded (perps show no stablecoin)."""
     coins = []
     names = set(coverage) | set(counts.get("bbo", {})) | set(counts.get("trades", {}))
     for name in sorted(names, key=lambda n: (is_spot(n), n.lower())):  # pairs last
@@ -141,8 +119,8 @@ def build_inventory(coverage, counts, stablecoins, now_ms: int) -> Inventory:
         highs = [x[2] for x in (bbo, trades) if x] or [i[1] for i in intervals[-1:]]
         spot = is_spot(name)
         coins.append(CoinInventory(
-            coin=name, asset_type=kind, label=stablecoins.get(name) if spot else None,
-            stablecoin="USDC" if spot else stablecoin_of(name, stablecoins),
+            coin=name, asset_type=kind, label=stables.label(name) if spot and stables else None,
+            stablecoin=stables.stable_of(name) if stables else "USDC" if spot else None,
             intervals=intervals,
             bbo_rows=(bbo[0] if bbo else 0) if counts else None,
             trade_rows=(trades[0] if trades else 0) if counts else None,
@@ -152,25 +130,26 @@ def build_inventory(coverage, counts, stablecoins, now_ms: int) -> Inventory:
 
 def load_inventory(session_factory, client, *, now_ms: Callable[[], int] | None = None,
                    on_partial: Callable[[Inventory], None] | None = None,
-                   stablecoins: dict[str, str] | None = None,
+                   stablecoins: StableMap | None = None,
                    register_cancel: Callable[[Callable[[], None]], None] | None = None,
-                   ) -> tuple[Inventory, dict[str, str] | None]:
+                   ) -> tuple[Inventory, StableMap | None]:
     """Coverage first (reported through ``on_partial``), then stablecoins and exact counts.
-    The returned stablecoins are None if the API lookup failed (so the caller retries later)."""
+    The returned stablecoins are None if there is no client or the API lookup failed (so the caller
+    retries later)."""
     clock = now_ms or (lambda: int(time.time() * 1000))
     with session_factory() as session:
         coverage = load_coverage(session, clock())
     if on_partial is not None:
-        on_partial(build_inventory(coverage, {}, stablecoins or {}, clock()))
-    fetched: dict[str, str] | None = stablecoins
-    if fetched is None:
+        on_partial(build_inventory(coverage, {}, stablecoins, clock()))
+    fetched = stablecoins
+    if fetched is None and client is not None:
         try:
-            fetched = load_stablecoins(client) if client is not None else {}
+            fetched = load_stablecoins(client)
         except Exception:  # noqa: BLE001 - the overview still works without it
             logger.warning("could not load stablecoins from the API", exc_info=True)
     with session_factory() as session:
         counts = load_counts(session, register_cancel)
-    return build_inventory(coverage, counts, fetched or {}, clock()), fetched
+    return build_inventory(coverage, counts, fetched, clock()), fetched
 
 
 # -- rendering ------------------------------------------------------------------------------------
@@ -338,7 +317,7 @@ def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset
 @dataclass
 class InventoryView:
     """Scroll state plus an on-demand background loader. Nothing runs until ``open()``."""
-    loader: Callable[..., tuple[Inventory, dict[str, str]]]
+    loader: Callable[..., tuple[Inventory, StableMap | None]]
     inventory: Inventory | None = None
     loading: bool = False
     x_offset: int | None = None       # None: follow the latest hours
@@ -347,7 +326,7 @@ class InventoryView:
     max_age_s: float = 300.0          # reopening within this reuses the last result ("r" reloads)
     zoom: int | None = None           # index into ZOOMS; None = fit all data on screen
     _shown_zoom: int = 3              # the level last drawn (what +/- step from)
-    _stablecoins: dict[str, str] | None = field(default=None, repr=False)
+    _stablecoins: StableMap | None = field(default=None, repr=False)
     _cache: Inventory | None = field(default=None, repr=False)
     _cache_at: float = field(default=float("-inf"), repr=False)
     _generation: int = field(default=0, repr=False)

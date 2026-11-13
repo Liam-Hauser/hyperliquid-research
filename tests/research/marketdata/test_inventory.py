@@ -9,13 +9,15 @@ from _fakes import Keys, make_snap
 from research.marketdata.dashboard import ASCII_GLYPHS, UNICODE_GLYPHS, TerminalDashboard
 from research.marketdata.inventory import (
     HOUR_MS, CoinInventory, Inventory, InventoryView, build_inventory, hour_cells, load_counts,
-    load_coverage, load_inventory, render_inventory, stablecoin_of,
+    load_coverage, load_inventory, render_inventory,
 )
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run, Trade
+from research.marketdata.stablecoins import StableMap
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 H = HOUR_MS
 T0 = 480_000 * H          # an hour boundary (2024-10-04)
+USDC_ONLY = StableMap({"": "USDC"}, {})
 
 
 def plain(lines):
@@ -31,14 +33,14 @@ def test_build_inventory_counts_coverage_and_stablecoins():
     coverage = {"BTC": ("perpetual", ((T0, T0 + 2 * H), (T0 + 3 * H, T0 + 4 * H))),
                 "flx:GOLD": ("hip3", ((T0, T0 + H),))}
     counts = {"bbo": {"BTC": (10, T0 + 1, T0 + 4 * H - 1)}, "trades": {"BTC": (4, T0 + 5, T0 + 3 * H)}}
-    inv = build_inventory(coverage, counts, {"": "USDC", "flx": "USDH"}, T0 + 5 * H)
+    inv = build_inventory(coverage, counts, StableMap({"": "USDC", "flx": "USDH"}, {}), T0 + 5 * H)
     btc, gold = inv.coins
     assert (btc.coin, btc.stablecoin, btc.bbo_rows, btc.trade_rows) == ("BTC", "USDC", 10, 4)
     assert (btc.first_ms, btc.last_ms, btc.covered_ms, btc.gaps) == (T0 + 1, T0 + 4 * H - 1, 3 * H, 1)
     assert (gold.stablecoin, gold.bbo_rows, gold.first_ms) == ("USDH", 0, T0)
-    uncounted = build_inventory(coverage, {}, {}, T0)
+    uncounted = build_inventory(coverage, {}, None, T0)
     assert uncounted.coins[0].bbo_rows is None and not uncounted.counted
-    assert stablecoin_of("xyz:NVDA", {"xyz": "USDC"}) == "USDC" and stablecoin_of("X", {}) is None
+    assert uncounted.coins[0].stablecoin is None                 # lookup not (yet) succeeded
 
 
 def _inv(n_coins=3, hours=10):
@@ -84,7 +86,7 @@ def test_view_loads_in_background_only_when_opened_and_scrolls():
         calls.append(stablecoins)
         on_partial(_inv(hours=500))
         release.wait(5)
-        return _inv(hours=500), {"": "USDC"}
+        return _inv(hours=500), USDC_ONLY
 
     view = InventoryView(loader)
     assert calls == [] and view.inventory is None        # nothing until opened
@@ -106,7 +108,7 @@ def test_view_loads_in_background_only_when_opened_and_scrolls():
     assert not view.key("z", 10)
     view.refresh()
     view._thread.join(5)
-    assert calls[1] == {"": "USDC"}                      # stablecoins fetched once, then reused
+    assert calls[1] == USDC_ONLY                      # stablecoins fetched once, then reused
     view.close()
     assert view.inventory is None
 
@@ -187,26 +189,12 @@ def test_queries_against_the_test_database(md_session, md_session_factory):
     inv, stable = load_inventory(md_session_factory, None, now_ms=lambda: T0 + 5 * H,
                                  on_partial=partials.append)
     assert partials and not partials[0].counted and inv.counted
-    assert [c.coin for c in inv.coins] == ["BTC"] and inv.coins[0].bbo_rows == 2 and stable == {}
+    assert [c.coin for c in inv.coins] == ["BTC"] and inv.coins[0].bbo_rows == 2 and stable is None
 
 
 def test_spot_pairs_get_their_label_and_usdc_as_stable():
-    from research.marketdata.inventory import load_stablecoins
     coverage = {"@230": ("spot", ((T0, T0 + H),)), "flx:GOLD": ("hip3", ((T0, T0 + H),))}
-
-    class Client:
-        def spot_meta(self):
-            return {"tokens": [{"index": 0, "name": "USDC"}, {"index": 360, "name": "USDH"}],
-                    "universe": [{"tokens": [360, 0], "name": "@230", "index": 230}]}
-
-        def meta(self, dex=None):
-            return {"collateralToken": 360 if dex == "flx" else 0}
-
-        def perp_dexs(self):
-            return [None, {"name": "flx"}]
-
-    stables = load_stablecoins(Client())
-    assert stables == {"": "USDC", "flx": "USDH", "@230": "USDH/USDC"}
+    stables = StableMap({"": "USDC", "flx": "USDH"}, {"USDH": "@230"})
     inv = build_inventory(coverage, {}, stables, T0 + 2 * H)
     pair = next(c for c in inv.coins if c.coin == "@230")
     assert (pair.label, pair.stablecoin) == ("USDH/USDC", "USDC")
@@ -217,7 +205,7 @@ def test_spot_pairs_get_their_label_and_usdc_as_stable():
 
 def test_overview_lists_stablecoin_pairs_last():
     coverage = {"@230": ("spot", ()), "zed": ("perpetual", ()), "ALPHA": ("perpetual", ())}
-    inv = build_inventory(coverage, {}, {"@230": "USDH/USDC"}, T0)
+    inv = build_inventory(coverage, {}, StableMap({}, {"USDH": "@230"}), T0)
     assert [c.coin for c in inv.coins] == ["ALPHA", "zed", "@230"]
 
 
@@ -228,7 +216,7 @@ def test_close_during_a_load_cancels_it_and_never_shows_the_result():
         register_cancel(lambda: (cancelled.append(1), release.set()))
         started.set()
         release.wait(5)
-        return _inv(), {"": "USDC"}
+        return _inv(), USDC_ONLY
 
     view = InventoryView(loader)
     view.open()

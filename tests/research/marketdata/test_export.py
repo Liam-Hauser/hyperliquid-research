@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from research.marketdata.export import export_range, export_run, selection_from_logs
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run, Trade
+from research.marketdata.stablecoins import StableMap
 
 PX = 10**8
 T0 = 1_794_480_000_000
@@ -68,7 +69,7 @@ def test_export_writes_exact_values_flags_coverage_and_coins(md_session, md_sess
         "2026 INFO x [MainThread]   W                native $86,616\n"
         f"2026 INFO x [MainThread] run {run_id} started: by_volume=2\n", encoding="utf-8")
     summary = export_run(md_session_factory, run_id, tmp_path / "out", log_dir=logs,
-                         stablecoins={"": "USDC", "xyz": "USDC"}, chunk_rows=2, make_zip=True)
+                         stablecoins=StableMap({"": "USDC", "xyz": "USDC"}, {}), chunk_rows=2, make_zip=True)
     assert (summary.coins, summary.bbo_rows, summary.trade_rows) == (2, 4, 2)
 
     bbo = pq.read_table(tmp_path / "out" / "bbo.parquet").to_pylist()
@@ -229,7 +230,7 @@ def _seed_campaign(s):
 def test_range_takes_rows_from_both_runs_clipped_to_the_range(md_session, md_session_factory, tmp_path):
     ra, rb, rc = _seed_campaign(md_session)
     summary = export_range(md_session_factory, START, END, tmp_path / "r", log_dir=tmp_path, chunk_rows=2,
-                           stablecoins={"": "USDC", "xyz": "USDC"})
+                           stablecoins=StableMap({"": "USDC", "xyz": "USDC"}, {}))
     assert summary.run_ids == [ra, rb] and (summary.coins, summary.bbo_rows, summary.trade_rows) == (2, 5, 3)
 
     bbo = pq.read_table(tmp_path / "r" / "bbo.parquet").to_pylist()
@@ -355,7 +356,7 @@ def cli(md_session_factory, monkeypatch, tmp_path):
         with patch("research.db.create_engine"), \
                 patch("research.db.sessionmaker", return_value=md_session_factory), \
                 patch("research.marketdata.collect_cli.default_client"), \
-                patch("research.marketdata.inventory.load_stablecoins", return_value={"": "USDC"}):
+                patch("research.marketdata.stablecoins.load_stablecoins", return_value=StableMap({"": "USDC"}, {})):
             main(["export", *args])
     return run
 

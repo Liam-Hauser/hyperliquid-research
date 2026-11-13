@@ -1,9 +1,11 @@
-"""Which stablecoin each perp is priced in, and the Hyperliquid spot pair that prices it in USDC.
+"""Which stablecoin each coin is priced in, and the Hyperliquid spot pair that prices it in USDC.
 
 Native perps and most HIP-3 dexes settle in USDC; some HIP-3 dexes use another stablecoin
 (USDH, USDE, USDT0, ...) as collateral, so their prices are in that stablecoin. The collector
 also collects each such stablecoin's spot pair against USDC (e.g. USDH/USDC, wire name "@230")
-so the dashboard can show prices converted to USDC. The database keeps raw prices only.
+so prices can be converted to USDC. The database keeps raw prices only.
+
+``load_stablecoins`` is the one lookup; everything else is a view of its ``StableMap``.
 """
 
 from __future__ import annotations
@@ -13,6 +15,35 @@ from dataclasses import dataclass, field
 from research.marketdata.coins import dex_of, is_spot
 
 USDC = "USDC"
+
+
+@dataclass(frozen=True)
+class StableMap:
+    dex_stable: dict[str, str]     # dex ("" = native) -> stablecoin its perps are priced in ("?" if unknown token)
+    pair_of: dict[str, str]        # non-USDC stablecoin -> its spot pair's wire name against USDC
+
+    def stable_of(self, coin: str) -> str:
+        """Spot pairs are priced in USDC; a perp of a dex not in the map is "?"."""
+        return USDC if is_spot(coin) else self.dex_stable.get(dex_of(coin), "?")
+
+    def label(self, pair: str) -> str:
+        """"USDH/USDC" for a stablecoin pair; any other name unchanged."""
+        return next((f"{stable}/{USDC}" for stable, p in self.pair_of.items() if p == pair), pair)
+
+
+def load_stablecoins(client) -> StableMap:
+    """API calls: ``spotMeta``, ``perpDexs`` and one ``meta`` per dex (native included)."""
+    spot = client.spot_meta()
+    tokens = {t["index"]: t["name"] for t in spot["tokens"]}
+    usdc = next((i for i, name in tokens.items() if name == USDC), None)
+    if usdc is None:
+        raise ValueError(f"spotMeta lists no {USDC} token")
+    dexes = ["", *(entry["name"] for entry in client.perp_dexs() if entry is not None)]
+    collateral = {dex: client.meta(dex or None).get("collateralToken", usdc) for dex in dexes}
+    pairs = {tuple(u["tokens"]): u["name"] for u in spot["universe"]}
+    pair_of = {tokens[t]: pairs[(t, usdc)] for t in set(collateral.values())
+               if t != usdc and t in tokens and (t, usdc) in pairs}
+    return StableMap({dex: tokens.get(t, "?") for dex, t in collateral.items()}, pair_of)
 
 
 @dataclass(frozen=True)
@@ -32,30 +63,13 @@ class QuoteInfo:
 
 
 def resolve_quotes(client, coins: list[str]) -> QuoteInfo:
-    """Stablecoin per coin and the USDC spot pair for each non-USDC one.
-
-    API calls: ``spotMeta`` once, native ``meta`` if a native coin is asked, one ``meta`` per
-    distinct HIP-3 dex asked. Raises ValueError if a stablecoin has no spot pair against USDC."""
-    spot = client.spot_meta()
-    tokens = {t["index"]: t["name"] for t in spot["tokens"]}
-    usdc = next((i for i, name in tokens.items() if name == USDC), None)
-    if usdc is None:
-        raise ValueError(f"spotMeta lists no {USDC} token")
-    collateral: dict[str, str] = {}
-    for dex in dict.fromkeys(dex_of(c) for c in coins if not is_spot(c)):
-        meta = client.meta(dex or None)
-        collateral[dex] = tokens.get(meta.get("collateralToken", usdc), "?")
-    stable_of = {c: collateral[dex_of(c)] for c in coins if not is_spot(c)}
-    by_tokens = {tuple(u["tokens"]): u["name"] for u in spot["universe"]}
-    by_name = {name: i for i, name in tokens.items()}
-    pair_of, labels, missing = {}, {}, []
-    for stable in sorted(set(stable_of.values()) - {USDC}):
-        pair = by_tokens.get((by_name.get(stable), usdc))
-        if pair is None:
-            missing.append(stable)
-            continue
-        pair_of[stable] = pair
-        labels[pair] = f"{stable}/{USDC}"
+    """``load_stablecoins`` narrowed to ``coins`` (spot pairs skipped). Raises ValueError if a requested
+    coin's stablecoin has no spot pair against USDC."""
+    stables = load_stablecoins(client)
+    stable_of = {c: stables.stable_of(c) for c in coins if not is_spot(c)}
+    needed = sorted(set(stable_of.values()) - {USDC})
+    missing = [s for s in needed if s not in stables.pair_of]
     if missing:
         raise ValueError(f"no {USDC} spot pair to convert from: {', '.join(missing)}")
-    return QuoteInfo(stable_of, pair_of, labels)
+    pair_of = {s: stables.pair_of[s] for s in needed}
+    return QuoteInfo(stable_of, pair_of, {p: stables.label(p) for p in pair_of.values()})
