@@ -310,3 +310,12 @@ def test_multi_coin_and_time_inputs(md_session, md_session_factory):
     assert by_ms["coin"].tolist() == ["BTC", "ETH"]
     trades = data.load_trades(["ETH", "BTC"], "2026-11-01", DAY + H, source=md_session_factory)
     assert trades[["coin", "tid"]].values.tolist() == [["BTC", 3], ["BTC", 9], ["ETH", 2]]
+
+
+def test_a_perp_wins_over_a_same_named_spot_asset(md_session, md_session_factory):
+    spot = _asset(md_session, "PURR", "spot", 10_000)
+    perp = _asset(md_session, "PURR", "perpetual", 7)
+    c = _conn(md_session, DAY, DAY + H)
+    md_session.add_all([_bbo(spot, c, DAY + 1, 1.0, 2.0), _bbo(perp, c, DAY + 2, 5.0, 6.0)])
+    md_session.commit()
+    assert data.load_bbo("PURR", DAY, DAY + H, source=md_session_factory)["bid_px"].tolist() == [5.0]
