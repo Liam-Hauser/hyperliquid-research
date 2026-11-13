@@ -100,7 +100,8 @@ EXPORT_FILES = ("bbo.parquet", "trades.parquet", "coverage.csv", "coins.csv", "R
 
 
 def _refuse_live(scope: RangeScope) -> RangeScope:
-    for run_id in scope.live:        # at most one: the latest collector run
+    run_id = next(iter(scope.live), None)        # at most one: the latest collector run
+    if run_id is not None:
         raise ValueError(f"run {run_id} is still running (its last stored row is from "
                          f"{_utc(scope.run_end[run_id])} UTC); export it after it ends")
     return scope
@@ -304,7 +305,7 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
                         stable.get(name, "USDC") if is_spot(name) else stable.get(dex_of(name), ""), szd,
                         counts["bbo"].get(name, 0), counts["trades"].get(name, 0), _utc(lo), _utc(hi),
                         round(sum(e - s for s, e in merged) / 60_000, 1),
-                        len(gaps(merged, *(window or (merged[0][0], merged[-1][1])))),
+                        len(gaps(merged, *(window or (merged[0][0], merged[-1][1])))) if merged else 0,
                         "" if name not in picked else f"{picked[name]:.0f}"])
 
     summary = ExportSummary(list(runs), out, len(assets), sum(counts["bbo"].values()),

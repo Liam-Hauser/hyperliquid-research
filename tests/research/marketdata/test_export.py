@@ -494,3 +494,19 @@ def test_a_timeout_finding_an_unclosed_runs_last_row_is_a_clear_error(md_session
     monkeypatch.setattr(cov, "last_activity", timeout)
     with pytest.raises(ValueError, match=f"unclosed run.*{r2}.*start `collect` once"):
         export_run(md_session_factory, r2, tmp_path / "o", log_dir=tmp_path)
+
+
+def test_a_crashed_runs_coin_that_stored_nothing_exports_with_zero_gaps(md_session, md_session_factory, tmp_path):
+    w = Asset(name="W", asset_type="perpetual", asset_index=200, sz_decimals=1, first_seen_at=0)
+    run = Run(kind="collector", init_time=T0)                       # crashed: never closed
+    md_session.add_all([w, run])
+    md_session.flush()
+    conn = Connection(run_id=run.id, init_time=T0)                  # never closed, nothing stored
+    md_session.add(conn)
+    md_session.flush()
+    md_session.add(ConnectionSubscription(connection_id=conn.id, coin_id=w.id, channel="bbo", subscribed_at=T0))
+    md_session.commit()
+    export_run(md_session_factory, run.id, tmp_path / "o", log_dir=tmp_path, now_ms=T0 + 3_600_000)
+    with open(tmp_path / "o" / "coins.csv", encoding="utf-8") as f:
+        (coin,) = list(csv.DictReader(f))
+    assert coin["coin"] == "W" and coin["gaps"] == "0" and coin["covered_minutes"] == "0.0"
