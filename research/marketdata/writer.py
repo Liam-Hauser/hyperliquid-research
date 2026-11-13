@@ -56,6 +56,8 @@ logger = logging.getLogger(__name__)
 _STOP = object()
 _QUEUE_WARN_INTERVAL_S = 60.0
 RELOAD_CHUNK_ROWS = 1000
+# stop()'s spill waits at most this long for the spill lock (a queue-cap write in progress).
+_SPILL_LOCK_TIMEOUT_S = 30.0
 
 _Item = tuple[Table, dict[str, Any]]
 
@@ -151,7 +153,11 @@ class BatchWriter:
         self._in_flight: list[_Item] = []
         self._wake = threading.Event()  # set by stop(): ends a batch wait early
         self._spilled = False  # guarded by _lock; set once stop() spilled the backlog
-        self._spill_lock = threading.Lock()  # serialises appends to spill_path
+        # Serialises appends to spill_path. Lock order: _lock -> _spill_lock (the queue cap takes
+        # _spill_lock while still holding _lock); nothing takes _lock while holding _spill_lock.
+        self._spill_lock = threading.Lock()
+        self._cap_idle = threading.Event()  # clear while the queue cap holds rows not yet on disk
+        self._cap_idle.set()
         self._last_warn = float("-inf")
         self._cap_spilled = 0  # guarded by _lock; rows moved to spill_path by the queue cap
         self._cap_moving = 0  # guarded by _lock; rows taken by the cap, not yet in the file
@@ -427,23 +433,44 @@ class BatchWriter:
                 else:
                     rows.append(item)
             self._cap_moving = len(rows)  # still counted as queued until on disk
+            self._cap_idle.clear()
+            # Take the spill lock before releasing _lock: stop()'s _spill_remaining sets _spilled
+            # under _lock and then passes through _spill_lock, so it cannot return mid-write.
+            self._spill_lock.acquire()
         written = False
         try:
             if rows:
-                self._append_spill(rows)
+                self._append_spill_locked(rows)
             written = True
         except Exception:
-            logger.exception("could not write spill file %s; keeping %d rows queued",
+            logger.exception("could not write spill file %s (%d rows taken by the queue cap)",
                              self._spill_path, len(rows))
+        finally:
+            self._spill_lock.release()
+        orphaned = False
         with self._lock:
-            self._cap_moving = 0
             if written:
                 self._cap_spilled += len(rows)
+                self._cap_moving = 0
+            elif self._spilled:
+                # stop() already spilled the backlog and nobody reads the queue any more:
+                # re-queueing would strand the rows, so write them to the spill file below.
+                orphaned = True
             else:
                 for item in rows:  # never drop: back into the queue (order is irrelevant)
                     self._queue.put(item)
+                self._cap_moving = 0
             if stop_taken:  # after the rows, so stop() still flushes everything
                 self._queue.put(_STOP)
+        if orphaned:
+            try:
+                self._write_spill(rows)  # logs "N unwritten rows lost" if this fails too
+            finally:
+                with self._lock:
+                    self._cap_moving = 0
+                self._cap_idle.set()
+            return
+        self._cap_idle.set()
         if not written or not rows:
             return
         if not self._cap_logged:
@@ -461,7 +488,11 @@ class BatchWriter:
     # -- spill (runs on the thread that called stop()) ---------------------
 
     def _spill_remaining(self) -> int:
-        """Spill every uncommitted row (in flight + queued); returns the count."""
+        """Spill every uncommitted row (in flight + queued); returns the count.
+
+        Always passes through _spill_lock (bounded wait), even with nothing to spill, and then waits
+        (bounded) for the queue cap to settle its rows, so stop() never returns while the writer
+        thread is still writing rows it took off the queue."""
         with self._lock:
             self._spilled = True
             rows = list(self._in_flight)  # copy: the writer thread may still retry it
@@ -472,21 +503,38 @@ class BatchWriter:
                     break
                 if item is not _STOP:
                     rows.append(item)
-        if rows:
-            self._write_spill(rows)
+        deadline = time.monotonic() + _SPILL_LOCK_TIMEOUT_S
+        acquired = self._spill_lock.acquire(timeout=_SPILL_LOCK_TIMEOUT_S)
+        if not acquired:
+            logger.error("spill lock still held after %.0f s (a spill-file write is stuck); "
+                         "writing %d rows without it", _SPILL_LOCK_TIMEOUT_S, len(rows))
+        try:
+            if rows:
+                self._write_spill_locked(rows)
+        finally:
+            if acquired:
+                self._spill_lock.release()
+        if not self._cap_idle.wait(max(deadline - time.monotonic(), 0.0)):
+            logger.error("queue cap still writing spilled rows to %s after %.0f s",
+                         self._spill_path, _SPILL_LOCK_TIMEOUT_S)
         return len(rows)
 
-    def _append_spill(self, rows: list[_Item]) -> None:
-        """Append rows to spill_path as JSON lines; raises on failure."""
-        with self._spill_lock, open(self._spill_path, "a", encoding="utf-8") as f:
+    def _append_spill_locked(self, rows: list[_Item]) -> None:
+        """Append rows to spill_path as JSON lines; the caller holds _spill_lock. Raises on failure."""
+        with open(self._spill_path, "a", encoding="utf-8") as f:
             for table, row in rows:
                 f.write(json.dumps({"table": table.name, "row": row}, default=repr) + "\n")
             f.flush()
 
     def _write_spill(self, rows: list[_Item]) -> None:
+        with self._spill_lock:
+            self._write_spill_locked(rows)
+
+    def _write_spill_locked(self, rows: list[_Item]) -> None:
+        """Spill rows (caller holds _spill_lock, or gave up waiting for it); never raises."""
         if self._spill_path is not None:
             try:
-                self._append_spill(rows)
+                self._append_spill_locked(rows)
                 logger.error("spilled %d unwritten rows to %s", len(rows), self._spill_path)
                 return
             except Exception:
@@ -513,18 +561,31 @@ def reload_jsonl(path: str | os.PathLike, session_factory: Callable[[], Any]) ->
     is isolated by bisection inside savepoints, skipped and logged at ERROR
     (with a final ERROR giving the skipped count), so one bad row never fails
     the whole reload. Transient (connection) errors still raise.
+
+    An undecodable *last* line (a hard kill cut the final append short) is skipped with a
+    WARNING; an undecodable line anywhere else still raises ValueError.
     """
     tables = MarketDataBase.metadata.tables
     groups: dict[tuple[str, tuple[str, ...]], list[dict[str, Any]]] = {}
     with open(path, encoding="utf-8") as f:
-        for lineno, line in enumerate(f, 1):
-            if not line.strip():
-                continue
+        lines = f.readlines()
+    last = max((i for i, line in enumerate(lines) if line.strip()), default=-1)
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
             record = json.loads(line)
-            name, row = record["table"], record["row"]
-            if name not in tables:
-                raise ValueError(f"{path}:{lineno}: unknown table {name!r}")
-            groups.setdefault((name, tuple(sorted(row))), []).append(row)
+        except ValueError:
+            if index != last:
+                raise
+            # A hard kill can cut the final append short; the rest of the file is intact.
+            logger.warning("%s:%d: skipping truncated last line (%d chars)", path, index + 1,
+                           len(line.rstrip("\n")))
+            continue
+        name, row = record["table"], record["row"]
+        if name not in tables:
+            raise ValueError(f"{path}:{index + 1}: unknown table {name!r}")
+        groups.setdefault((name, tuple(sorted(row))), []).append(row)
     inserted = skipped = 0
     with session_factory() as session:
         for (name, _keys), rows in groups.items():

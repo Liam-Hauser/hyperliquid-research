@@ -623,3 +623,173 @@ def test_no_spill_path_means_no_cap():
     assert sorted(r["server_time"] for r in sink.rows("bbo")) == list(range(50))
     assert writer.stats()["spilled"] == 0
     assert len(observed) == 3 and min(observed) >= 50  # nothing was taken off the queue
+
+
+# -- cap-write failures and stop() races --------------------------------------
+
+
+def _capping_writer(tmp_path, max_queue_rows, n_rows):
+    """Writer (thread not started) with n_rows queued over a cap of max_queue_rows."""
+    writer = BatchWriter(FakeSink(), max_batch_rows=5, spill_path=tmp_path / "unwritten.jsonl",
+                         max_queue_rows=max_queue_rows)
+    for i in range(n_rows):
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    return writer
+
+
+def test_cap_write_failure_before_stop_keeps_the_rows_queued(tmp_path, monkeypatch):
+    writer = _capping_writer(tmp_path, max_queue_rows=10, n_rows=30)
+
+    def fail(_rows):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(writer, "_append_spill_locked", fail)
+    writer._cap_queue()
+
+    assert writer._queue.qsize() == 30  # nothing dropped: the rows went back into the queue
+    assert writer.stats() == {"queued": 30, "written": {}, "failed_attempts": 0, "quarantined": 0,
+                              "alive": False, "spilled": 0}
+    assert not writer._spill_lock.locked()
+
+
+def _stop_during_cap_write(writer, outcomes):
+    """Patch the locked spill append: the first call (the cap's) starts stop()'s spill on another
+    thread, waits until it has marked the writer spilled and is blocked on the spill lock, then
+    plays outcomes[0]; later calls play the following outcomes (None writes, an exception raises)."""
+    calls = []
+    real_append = writer._append_spill_locked
+    stopper_result = []
+    stopper = threading.Thread(target=lambda: stopper_result.append(writer._spill_remaining()))
+
+    def append(rows):
+        calls.append(len(rows))
+        if len(calls) == 1:
+            stopper.start()
+            for _ in range(500):
+                if writer._spilled:
+                    break
+                threading.Event().wait(0.01)
+            assert writer._spilled
+            threading.Event().wait(0.2)
+            calls.append(("stopper alive during the cap write", stopper.is_alive()))
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        real_append(rows)
+
+    writer._append_spill_locked = append
+    return calls, stopper, stopper_result
+
+
+def test_stop_waits_for_a_cap_write_in_progress(tmp_path):
+    """stop()'s spill passes through the spill lock even with nothing left to spill, so it never
+    returns while the cap is still writing rows it already took off the queue."""
+    writer = _capping_writer(tmp_path, max_queue_rows=1, n_rows=6)  # cap takes every row
+    calls, stopper, stopper_result = _stop_during_cap_write(writer, [None])
+    writer._cap_queue()
+    stopper.join(10)
+
+    assert ("stopper alive during the cap write", True) in calls
+    assert stopper_result == [0]
+    assert sorted(_spilled_times(tmp_path / "unwritten.jsonl")) == list(range(6))
+    assert writer.stats()["queued"] == 0
+
+
+def test_cap_write_failure_after_stop_spilled_writes_the_rows_itself(tmp_path, caplog):
+    """The cap write fails after stop() already spilled the backlog: nobody reads the queue any
+    more, so the cap writes its rows to the spill file itself instead of re-queueing them."""
+    writer = _capping_writer(tmp_path, max_queue_rows=10, n_rows=30)  # cap takes 25, 5 stay queued
+    calls, stopper, stopper_result = _stop_during_cap_write(
+        writer, [OSError("transient disk error"), None, None])
+    writer._cap_queue()
+    stopper.join(10)
+
+    assert ("stopper alive during the cap write", True) in calls
+    assert stopper_result == [5]
+    assert sorted(_spilled_times(tmp_path / "unwritten.jsonl")) == list(range(30))  # each once
+    assert writer._queue.qsize() == 0
+    assert writer.stats()["queued"] == 0
+
+
+def test_cap_write_failure_after_stop_spilled_logs_the_lost_rows(tmp_path, caplog):
+    writer = _capping_writer(tmp_path, max_queue_rows=10, n_rows=30)
+    calls, stopper, _ = _stop_during_cap_write(
+        writer, [OSError("disk gone"), OSError("disk gone"), OSError("disk gone")])
+    with caplog.at_level("ERROR", logger="research.marketdata.writer"):
+        writer._cap_queue()
+        stopper.join(10)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("25 unwritten rows lost" in m for m in messages)  # the cap's rows
+    assert any("5 unwritten rows lost" in m for m in messages)   # stop()'s rows
+    assert writer._queue.qsize() == 0  # not re-queued into a queue nobody reads
+
+
+def test_stop_spill_does_not_wait_forever_on_a_stuck_spill_lock(tmp_path, monkeypatch, caplog):
+    import research.marketdata.writer as writer_module
+
+    monkeypatch.setattr(writer_module, "_SPILL_LOCK_TIMEOUT_S", 0.2)
+    writer = _capping_writer(tmp_path, max_queue_rows=10**6, n_rows=3)
+    writer._spill_lock.acquire()  # a writer hung inside a file write
+    try:
+        with caplog.at_level("ERROR", logger="research.marketdata.writer"):
+            assert writer._spill_remaining() == 3
+    finally:
+        writer._spill_lock.release()
+    assert sorted(_spilled_times(tmp_path / "unwritten.jsonl")) == [0, 1, 2]
+    assert any("spill lock" in r.getMessage() for r in caplog.records)
+
+
+# -- reload_jsonl --------------------------------------------------------------
+
+
+class _ReloadSession:
+    def __init__(self):
+        self.inserted = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def begin_nested(self):
+        return self
+
+    def execute(self, _stmt, rows):
+        self.inserted.extend(rows)
+
+        class _Result:
+            def all(self_inner):
+                return list(rows)
+
+        return _Result()
+
+    def commit(self):
+        pass
+
+
+def test_reload_skips_a_truncated_last_line_with_a_warning(tmp_path, caplog):
+    from research.marketdata.writer import reload_jsonl
+
+    path = tmp_path / "unwritten.jsonl"
+    good = [json.dumps({"table": "bbo", "row": _bbo_row(i)}) for i in range(2)]
+    truncated = json.dumps({"table": "bbo", "row": _bbo_row(2)})[:40]  # hard kill mid-write
+    path.write_text("\n".join([*good, truncated]), encoding="utf-8")
+    session = _ReloadSession()
+
+    with caplog.at_level("WARNING", logger="research.marketdata.writer"):
+        assert reload_jsonl(path, lambda: session) == 2
+    assert [r["server_time"] for r in session.inserted] == [0, 1]
+    assert any(r.levelname == "WARNING" and "truncated" in r.getMessage() for r in caplog.records)
+
+
+def test_reload_still_rejects_a_corrupt_line_that_is_not_the_last(tmp_path):
+    from research.marketdata.writer import reload_jsonl
+
+    path = tmp_path / "unwritten.jsonl"
+    lines = [json.dumps({"table": "bbo", "row": _bbo_row(0)}), "{not json",
+             json.dumps({"table": "bbo", "row": _bbo_row(1)})]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        reload_jsonl(path, lambda: _ReloadSession())
