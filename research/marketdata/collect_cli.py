@@ -52,9 +52,11 @@ DENIED_DATABASES = frozenset({
 })
 # Sanity cap on a run's length (--hours or --until): 31 days.
 MAX_HOURS = 744.0
-# Exit code for configuration errors that need a person (a supervisor must not restart on it).
+# Exit code for configuration errors that need a person (the supervisor waits 15 min, then retries).
 EXIT_CONFIG_ERROR = 3
-EXIT_DISK_LOW = 4   # the disk guard stopped the run cleanly: a supervisor must not restart it
+# The disk guard stopped the run cleanly: the supervisor (scripts/collect_supervisor.ps1) waits
+# 15 min before retrying.
+EXIT_DISK_LOW = 4
 LOG_KEEP_DAYS = 30
 LOCK_NAME = "collect.lock"
 LOG_FORMAT = "%(asctime)sZ %(levelname)s %(name)s [%(threadName)s] %(message)s"
