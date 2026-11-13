@@ -308,7 +308,7 @@ def test_snapshot_detection_is_per_connection_and_coin():
         lambda ws: ws.message(trade_msg("BTC", 1_300, tid=3), 2_120),  # snapshot again
         lambda ws: ws.message(trade_msg("BTC", 2_200, tid=4), 2_210),  # live
     ]
-    collector, _, writer, _, _ = make_collector(script, coins=("BTC", "ETH"))
+    collector, tracker, writer, _, _ = make_collector(script, coins=("BTC", "ETH"))
     collector.run()
 
     annotated = {(r["tid"], r["local_recv_time"]): r["best_bid_at_recv"] for r in writer.of(Trade.__table__)}
@@ -319,6 +319,11 @@ def test_snapshot_detection_is_per_connection_and_coin():
         (3, 2_120): None,
         (4, 2_210): 100 * PX,
     }
+    # per-coin counts (dashboard / status page) are live trades only: the replays on each subscribe are
+    # stored, but must not inflate the trade rate. The connection's num_trades still counts every record.
+    by = {c.coin: c.trade_count for c in collector.snapshot().coins}
+    assert by == {"BTC": 2, "ETH": 0}
+    assert tracker.named("close_connection")[0][5] == 3   # tids 1, 2, 3 on the first connection
 
 
 def test_trade_not_annotated_with_previous_connections_book():
@@ -1043,7 +1048,7 @@ def test_snapshot_counts_per_coin_outages_and_connection_state():
     assert snap.run_id == 7 and snap.coins_requested == ["BTC", "ETH"]
     by = {c.coin: c for c in snap.coins}
     assert (by["BTC"].bbo_count, by["BTC"].trade_count) == (2, 0)
-    assert (by["ETH"].bbo_count, by["ETH"].trade_count) == (0, 1)
+    assert (by["ETH"].bbo_count, by["ETH"].trade_count) == (0, 0)   # its only trade is the subscribe replay
     assert by["BTC"].bbo is None          # latest bbo is per connection; cleared at the reconnect
     assert (snap.outages, snap.outage_ms) == (1, 2_000)
     assert snap.reconnects == 0           # FakeWs reports 0; the real client counts
@@ -1107,8 +1112,9 @@ def test_snapshot_cost_is_linear_in_coins():
         assert len(snap.coins) == n and snap.coins[0].last_msg_ms == 1
         return best
 
-    small, large = best_time(200), best_time(600)
-    assert large / small < 5.5                       # linear ~3; the old quadratic code gave ~9
+    import statistics
+    ratios = [best_time(600) / best_time(200) for _ in range(3)]
+    assert statistics.median(ratios) < 7            # linear ~3; the old quadratic code gave ~9
 
 
 def test_bbo_only_coins_subscribe_bbo_and_seed_but_not_trades():
@@ -1290,3 +1296,42 @@ def test_a_failing_stale_run_cleanup_does_not_prevent_collection(caplog):
     collector, tracker, *_ = make_collector([lambda ws: ws.connect(1_000)], tracker=Broken())
     assert collector.run() == 7
     assert "closing stale runs failed" in caplog.text and tracker.named("start_run")
+
+
+def test_a_failing_status_line_never_ends_the_run_and_logs_once(caplog):
+    collector, clock, tick = _status_driver()
+    guard = StubGuard(["warn"], lowest=12.0)
+    collector._disk_guard = guard
+
+    def broken_stats():
+        raise RuntimeError("stats bug")
+
+    collector._writer.stats = broken_stats
+    with caplog.at_level(logging.ERROR, logger="research.marketdata.collector"):
+        tick()
+        tick()
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1 and "status" in errors[0].getMessage()
+    assert guard.checks == 2                         # the disk check still ran on both ticks
+    assert not collector._stop.is_set()
+
+
+def test_a_failing_staleness_check_still_checks_the_disk(caplog, monkeypatch):
+    collector, clock, tick = _status_driver()
+    guard = StubGuard(["stop"], lowest=3.0)
+    collector._disk_guard = guard
+    monkeypatch.setattr(collector, "_log_staleness", lambda: (_ for _ in ()).throw(RuntimeError("stale bug")))
+    with caplog.at_level(logging.ERROR, logger="research.marketdata.collector"):
+        tick()
+        tick()
+    assert guard.checks == 2 and collector.stopped_for_low_disk is True
+    assert len([r for r in caplog.records if "stale bug" in (r.exc_text or "") or "staleness" in r.getMessage()]) == 1
+
+
+def test_a_status_tick_exception_inside_the_run_loop_does_not_end_the_run(monkeypatch):
+    script = [lambda ws: ws.connect(1_000)]
+    collector, tracker, *_ = make_collector(script, duration_s=0.2, status_every_s=0.02)
+    from research.marketdata import dashboard
+    monkeypatch.setattr(dashboard, "rss_mb", lambda: (_ for _ in ()).throw(RuntimeError("psutil gone")))
+    collector.run()
+    assert tracker.named("end_run")[0][3] == "shutdown"

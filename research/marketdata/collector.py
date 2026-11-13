@@ -61,7 +61,8 @@ class CoinSnapshot:
     coin: str
     bbo: BboRecord | None        # latest BBO on the current connection (None until one arrives)
     bbo_count: int               # bbo rows submitted this run (incl. l2Book starting rows)
-    trade_count: int             # trade records submitted this run (incl. replayed duplicates)
+    trade_count: int             # live trades this run (the trades replayed on each subscribe are stored,
+                                 # but not counted here, so they never inflate a coin's trade rate)
     last_msg_ms: int | None      # latest receipt on any channel (subscribe time until the first)
 
 
@@ -261,6 +262,7 @@ class MarketDataCollector:
         self._dropped_unattributed = 0  # read by the status log
         self._last_unattributed_log = float("-inf")
         self._writer_dead = False
+        self._status_failures_logged: set[str] = set()   # status-tick parts whose failure was logged
 
     # -- public ------------------------------------------------------------
 
@@ -473,6 +475,27 @@ class MarketDataCollector:
         return False
 
     def _log_status(self, last_tick: tuple[float, dict[str, int]]) -> tuple[float, dict[str, int]]:
+        """Status tick: the status line, the staleness check and the disk check, each guarded like the
+        status file -- a failure is logged once per part and never ends the run (the other parts still run)."""
+        result = (time.monotonic(), last_tick[1])
+        try:
+            result = self._log_status_line(last_tick)
+        except Exception:  # noqa: BLE001 - a status line bug must never stop collection
+            self._log_status_failure("status line")
+        for name, part in (("staleness check", self._log_staleness), ("disk check", self._check_disk)):
+            try:
+                part()
+            except Exception:  # noqa: BLE001 - same: log once, carry on
+                self._log_status_failure(name)
+        return result
+
+    def _log_status_failure(self, part: str) -> None:
+        if part in self._status_failures_logged:
+            return
+        self._status_failures_logged.add(part)
+        logger.exception("status tick: %s failed; collection continues (logged once)", part)
+
+    def _log_status_line(self, last_tick: tuple[float, dict[str, int]]) -> tuple[float, dict[str, int]]:
         then, written_before = last_tick
         now = time.monotonic()
         stats = self._writer.stats()
@@ -507,8 +530,6 @@ class MarketDataCollector:
             cpu_pct,
             f"{mem:.0f}MB" if mem is not None else "?",
         )
-        self._log_staleness()
-        self._check_disk()
         return now, written
 
     def _check_disk(self) -> None:
@@ -731,12 +752,13 @@ class MarketDataCollector:
                 )
             elif isinstance(record, TradeRecord):
                 self._last_msg_ms[("trades", record.coin)] = recv_ms
-                self._coin_trades[record.coin] = self._coin_trades.get(record.coin, 0) + 1
                 self._num_trades += 1
                 # The first trades message per (connection, coin) is the subscribe snapshot.
                 if record.coin not in self._trades_seen:
                     self._trades_seen.add(record.coin)
                     snapshot_coins.add(record.coin)
+                if record.coin not in snapshot_coins:   # live trades only: replays would inflate the rate
+                    self._coin_trades[record.coin] = self._coin_trades.get(record.coin, 0) + 1
                 row = self._trade_row(
                     record, coin_id, connection_id, recv_ms, record.coin in snapshot_coins
                 )

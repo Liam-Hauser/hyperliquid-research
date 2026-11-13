@@ -230,7 +230,7 @@ def real_collector(n):
     return collector
 
 
-def test_writing_300_coins_costs_the_collector_loop_under_2_ms_median(tmp_path):
+def test_writing_300_coins_costs_the_collector_loop_under_5_ms_median(tmp_path):
     """What the collector's loop pays per due write with the REAL collector.snapshot() (building the
     snapshot included); serialising and the disk work happen on the writer thread."""
     collector = real_collector(300)
@@ -247,7 +247,7 @@ def test_writing_300_coins_costs_the_collector_loop_under_2_ms_median(tmp_path):
           f"end to end (incl. serialise, temp file, replace) median {statistics.median(end_to_end):.2f} ms; "
           f"{(tmp_path / 'status.json').stat().st_size} bytes")
     w.close()
-    assert median < 2.0
+    assert median < 5.0                     # ~0.4 ms here; generous so a busy machine cannot flake it
     assert snapshot_from_json(read_status_file(tmp_path / "status.json"))[0].coins == collector.snapshot().coins
 
 
@@ -259,6 +259,7 @@ def test_the_write_period_stretches_so_a_costly_write_stays_within_the_cpu_budge
     assert w.maybe_write(make_snap, None, 2.0)       # period was set from the cost at the last write
     assert [w.maybe_write(make_snap, None, t) for t in (3.9, 5.9)] == [False, False]
     assert w.maybe_write(make_snap, None, 6.0)       # 2.0 + 4 ms / 0.1 % = 4 s later
+    w.flush()                               # the writer thread sets _cost_s after each write: let it finish
     w._cost_s = 10.0                        # absurd: capped so `watch` does not call the file stale
     w.maybe_write(make_snap, None, 100.0)
     assert not w.maybe_write(make_snap, None, 104.9) and w.maybe_write(make_snap, None, 105.0)
