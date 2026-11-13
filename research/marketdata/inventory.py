@@ -21,6 +21,7 @@ from typing import Any, Callable
 from sqlalchemy import func, select, text
 
 from research.marketdata.coins import dex_of, is_spot
+from research.marketdata.coverage import merge_intervals
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Trade
 
 logger = logging.getLogger(__name__)
@@ -59,17 +60,6 @@ class Inventory:
     error: str | None = None
 
 
-def merge_intervals(intervals: list[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
-    """Union of [start, end) intervals, sorted; touching intervals merge."""
-    merged: list[list[int]] = []
-    for start, end in sorted(i for i in intervals if i[1] > i[0]):
-        if merged and start <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], end)
-        else:
-            merged.append([start, end])
-    return tuple((s, e) for s, e in merged)
-
-
 # -- loading --------------------------------------------------------------------------------------
 
 def load_coverage(session, now_ms: int) -> dict[str, tuple[str, tuple[tuple[int, int], ...]]]:
@@ -87,7 +77,7 @@ def load_coverage(session, now_ms: int) -> dict[str, tuple[str, tuple[tuple[int,
         end = unsub if unsub is not None else (conn_end if conn_end is not None else now_ms)
         raw.setdefault(name, []).append((start, end))
         types[name] = kind
-    return {name: (types[name], merge_intervals(iv)) for name, iv in raw.items()}
+    return {name: (types[name], tuple(merge_intervals(iv))) for name, iv in raw.items()}
 
 
 COUNT_TIMEOUT_S = 120

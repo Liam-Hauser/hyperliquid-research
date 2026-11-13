@@ -485,12 +485,12 @@ def test_a_crashed_latest_run_is_refused_only_while_its_last_row_is_recent(md_se
 
 def test_a_timeout_finding_an_unclosed_runs_last_row_is_a_clear_error(md_session, md_session_factory, tmp_path,
                                                                      monkeypatch):
-    import research.marketdata.export as ex
+    import research.marketdata.coverage as cov
     from sqlalchemy.exc import OperationalError
     _, r2, _ = _seed_with_crashed_middle_run(md_session)
 
     def timeout(*a, **k):
         raise OperationalError("SELECT", {}, Exception("canceling statement due to statement timeout"))
-    monkeypatch.setattr(ex, "last_activity", timeout)
+    monkeypatch.setattr(cov, "last_activity", timeout)
     with pytest.raises(ValueError, match=f"unclosed run.*{r2}.*start `collect` once"):
         export_run(md_session_factory, r2, tmp_path / "o", log_dir=tmp_path)

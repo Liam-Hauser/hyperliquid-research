@@ -9,7 +9,7 @@ from _fakes import Keys, make_snap
 from research.marketdata.dashboard import ASCII_GLYPHS, UNICODE_GLYPHS, TerminalDashboard
 from research.marketdata.inventory import (
     HOUR_MS, CoinInventory, Inventory, InventoryView, build_inventory, hour_cells, load_counts,
-    load_coverage, load_inventory, merge_intervals, render_inventory, stablecoin_of,
+    load_coverage, load_inventory, render_inventory, stablecoin_of,
 )
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run, Trade
 
@@ -20,11 +20,6 @@ T0 = 480_000 * H          # an hour boundary (2024-10-04)
 
 def plain(lines):
     return [ANSI.sub("", line) for line in lines]
-
-
-def test_merge_intervals_unions_overlaps_and_drops_empty():
-    assert merge_intervals([(5, 9), (1, 3), (2, 4), (9, 12), (20, 20)]) == ((1, 4), (5, 12))
-    assert merge_intervals([]) == ()
 
 
 def test_hour_cells_fractions():
