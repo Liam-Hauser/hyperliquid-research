@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import time
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from sqlalchemy import func, select, text, update
@@ -36,9 +38,13 @@ NOTES_MAX_CHARS = 256
 DETAIL_MAX_CHARS = 128
 GIT_TIMEOUT_S = 5
 STALE_DETAIL = "not closed (process ended abruptly); closed at next start"
-# Rows can carry a server_time older than the connection (replayed trades), so a connection's lookup window
-# starts this far before its init_time.
-ACTIVITY_LOOKBACK_MS = 24 * 3_600_000
+# Rows can carry a server_time older than the connection (the trades replayed on subscribe), so a connection's
+# lookup window starts this far before its init_time. Replays only move the end by seconds (through
+# local_recv_time), so a few minutes suffice; a short window keeps each backward index scan short.
+ACTIVITY_LOOKBACK_MS = {"trades": 5 * 60_000, "bbo": 60_000}
+# Total time all lookups of one last_activity call may take; past it the remaining connections end at their
+# init_time (a WARNING says so) rather than holding a collector start for minutes.
+ACTIVITY_BUDGET_S = 60.0
 STATEMENT_TIMEOUT = "120s"     # for the queries that look for a crashed connection's last row
 
 logger = logging.getLogger(__name__)
@@ -60,36 +66,58 @@ def git_hash(repo_dir: str | None = None) -> str | None:
     return result.stdout.strip() or None
 
 
-def last_activity(session: Session, conns: list[Connection], now_ms: int) -> dict[int, int]:
+def last_activity(session: Session, conns: list[Connection], now_ms: int, *,
+                  budget_s: float = ACTIVITY_BUDGET_S,
+                  monotonic: Callable[[], float] = time.monotonic) -> dict[int, int]:
     """connection id -> when it last stored a row: the latest max(server_time, local_recv_time) of its last
     bbo and trades rows (fallback: its init_time), never later than ``now_ms``.
 
     bbo and trades have no connection_id index, only (coin_id, server_time), so each lookup is a per-coin
     backward index scan that stops at the first match, bounded to the connection's own time window:
-    [init_time - 24 h, the init_time of the next connection that started). Only this connection was
-    writing within that window (one collector per database), so rows after it belong to another
-    connection and must not extend this one's end. The queries run under a statement timeout."""
+    [init_time - ACTIVITY_LOOKBACK_MS (5 min trades, 60 s bbo), the init_time of the next connection that
+    started). Only this connection was writing within that window (one collector per database), so rows
+    after it belong to another connection and must not extend this one's end. Each query runs under a
+    statement timeout, and all of them together get ``budget_s`` seconds: once it is spent, the remaining
+    connections end at their init_time (or the latest row found so far), with one WARNING."""
     if not conns:
         return {}
     session.execute(text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"))
+    deadline = monotonic() + budget_s
     last: dict[int, int] = {}
+    cut_short = 0
     for conn in conns:
-        hi = session.scalar(select(func.min(Connection.init_time)).where(Connection.init_time > conn.init_time))
-        lo = conn.init_time - ACTIVITY_LOOKBACK_MS
-        coin_ids = list(session.scalars(
-            select(ConnectionSubscription.coin_id).where(ConnectionSubscription.connection_id == conn.id).distinct()))
         latest = conn.init_time
-        for table in (Bbo, Trade):
-            for coin_id in coin_ids:
-                row = session.execute(
-                    select(table.server_time, table.local_recv_time)
-                    .where(table.coin_id == coin_id, table.connection_id == conn.id, table.server_time >= lo,
-                           *([table.server_time < hi] if hi is not None else []))
-                    .order_by(table.server_time.desc()).limit(1)).first()
-                if row is not None:
-                    latest = max(latest, *row)
+        try:
+            if monotonic() >= deadline:
+                raise _BudgetSpent
+            hi = session.scalar(select(func.min(Connection.init_time)).where(Connection.init_time > conn.init_time))
+            coin_ids = list(session.scalars(
+                select(ConnectionSubscription.coin_id).where(ConnectionSubscription.connection_id == conn.id)
+                .distinct()))
+            for table in (Bbo, Trade):
+                lo = conn.init_time - ACTIVITY_LOOKBACK_MS[table.__tablename__]
+                for coin_id in coin_ids:
+                    if monotonic() >= deadline:
+                        raise _BudgetSpent
+                    row = session.execute(
+                        select(table.server_time, table.local_recv_time)
+                        .where(table.coin_id == coin_id, table.connection_id == conn.id, table.server_time >= lo,
+                               *([table.server_time < hi] if hi is not None else []))
+                        .order_by(table.server_time.desc()).limit(1)).first()
+                    if row is not None:
+                        latest = max(latest, *row)
+        except _BudgetSpent:
+            cut_short += 1
         last[conn.id] = min(latest, max(now_ms, conn.init_time))
+    if cut_short:
+        logger.warning("looking up the last stored rows took over the %g s budget: %d of %d connection(s) end at "
+                       "their init_time (or the last row found before the budget ran out)",
+                       budget_s, cut_short, len(conns))
     return last
+
+
+class _BudgetSpent(Exception):
+    """last_activity's time budget ran out."""
 
 
 class CollectionTracker:
