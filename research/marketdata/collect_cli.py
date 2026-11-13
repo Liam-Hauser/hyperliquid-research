@@ -145,12 +145,20 @@ class _InstanceLock:
 
     def acquire(self) -> bool:
         """True if this process now holds the lock. False if another process holds it -- or if the
-        file cannot even be opened (e.g. another user's collector created it): either way, do not
-        start."""
+        file cannot even be opened: either way, do not start. A lock file this user may not write
+        (created by an elevated process) is locked through a read-only handle."""
         fh = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            fh = open(self.path, "a+")
+            try:
+                fh = open(self.path, "a+")
+            except PermissionError:
+                # The file exists but this user may not write it (e.g. an elevated admin process
+                # created it first: ProgramData gives Users read/execute only). A lock needs no
+                # write access: lock a read-only handle (still excludes a second locker).
+                if not self.path.is_file():
+                    raise
+                fh = open(self.path, "r")
             if os.name == "nt":
                 import msvcrt
                 fh.seek(0)

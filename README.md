@@ -142,6 +142,7 @@ machine without silent gaps or silent data loss. The behaviour that matters over
   the same coins.
 - One collector per machine: a second `collect` refuses to start, from whichever folder (an OS lock on
   `%PROGRAMDATA%\hl-collector\collect.lock`, released by the OS when the process dies, even on a crash;
+  the file may have been created by an admin process: the collector can still lock it read-only;
   `HL_COLLECTOR_LOCK` overrides the path). Two would double the websocket subscriptions and break Hyperliquid's
   limit of 1000 per IP.
 - Logs are one file per UTC day (`logs/collect_<start>.log`, then `logs/collect_<start>.<YYYY-MM-DD>.log`, 30

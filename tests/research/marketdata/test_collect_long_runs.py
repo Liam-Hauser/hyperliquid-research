@@ -175,6 +175,63 @@ def test_an_unopenable_lock_file_means_already_running_not_a_crash(tmp_path, pat
     patched.assert_not_called()
 
 
+def _deny_append_open(monkeypatch, target):
+    """Make open(target, 'a+') raise PermissionError (other paths and modes behave normally)."""
+    import builtins
+    real_open = builtins.open
+
+    def fake_open(file, mode="r", *a, **kw):
+        if str(file) == str(target) and mode == "a+":
+            raise PermissionError(13, "Permission denied")
+        return real_open(file, mode, *a, **kw)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+
+
+def test_lock_falls_back_to_read_only_when_append_open_is_denied(tmp_path, monkeypatch):
+    """An elevated admin process created the lock file first: the collector may only read it, but
+    can still lock it, and a second locker is still refused."""
+    path = tmp_path / "hl-collector" / "collect.lock"
+    path.parent.mkdir()
+    path.write_text("")
+    _deny_append_open(monkeypatch, path)
+    first, second = _InstanceLock(path), _InstanceLock(path)
+    assert first.acquire() is True
+    try:
+        assert second.acquire() is False
+    finally:
+        first.release()
+    assert second.acquire() is True      # released: lockable again
+    second.release()
+    assert first.acquire() is True
+    first.release()
+
+
+def test_permission_error_on_a_missing_file_is_still_a_refusal(tmp_path, monkeypatch):
+    path = tmp_path / "missing.lock"
+    _deny_append_open(monkeypatch, path)
+    assert _InstanceLock(path).acquire() is False
+
+
+def test_lock_works_on_a_real_read_only_file(tmp_path):
+    import os
+    import stat
+    path = tmp_path / "ro.lock"
+    path.write_text("")
+    os.chmod(path, stat.S_IREAD)
+    try:
+        first, second = _InstanceLock(path), _InstanceLock(path)
+        assert first.acquire() is True
+        try:
+            assert second.acquire() is False
+        finally:
+            first.release()
+        assert second.acquire() is True
+        second.release()
+    finally:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+
+
 def test_lock_is_released_when_the_holding_process_dies(tmp_path):
     path = tmp_path / "locks" / "collect.lock"
     code = ("import os, sys\n"
