@@ -152,6 +152,13 @@ with_mid_before(trades, bbo) -> pd.DataFrame
 In, per the core audit:
 - Parser/units hot path: one module-level `Decimal` context; `slots=True` records (not frozen); one
   shared bbo-record builder; drop the `float_noise_ok` triple conversion (a small snap helper instead).
+- Float noise is judged against **each coin's own grid** (owner's decision): sizes are multiples of
+  `10^-szDecimals`; prices are integers or have at most 5 significant figures and at most
+  `6 - szDecimals` decimals (`8 - szDecimals` for spot pairs). A value within float noise (1e-14
+  relative, unchanged) of that grid snaps to it, at any magnitude (today, noise on values above about
+  1e8 can pass as exact on the finer 1e-8 storage grid). A value further off the coin's grid but
+  representable at 1e-8 is stored unchanged with a once-per-coin warning, never dropped; anything else
+  is rejected as today. Stored rows are not rewritten.
 - Tracker: one insert helper, one close-connection helper, one end-run helper (`close_stale` reuses
   them); truncate `runs.notes` and `end_detail` once, at the tracker.
 - Remove the impossible Ctrl+C-on-the-websocket-thread branches.
