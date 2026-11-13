@@ -105,7 +105,9 @@ Set two variables in `.env` (see `.env.example`):
 
 **Collecting.** Coin names are exact and case-sensitive (`kPEPE`, not `KPEPE`); HIP-3 (builder-dex) perps
 carry their dex prefix (`xyz:NVDA`). An unknown or delisted coin fails before any websocket or run row is
-created. `--hours` must be finite, > 0 and at most 168 (one week).
+created. The run length is `--hours H` (finite, > 0, at most 744 = 31 days) or `--until YYYY-MM-DDTHH:MM`
+(UTC unless it has an offset or `Z`); exactly one of them is required. `--until` in the past, under a minute away
+or more than 31 days away is refused.
 
 ```
 python -m research.cli collect --coins BTC,ETH,SOL --hours 24
@@ -129,6 +131,53 @@ python -m research.cli collect --by-volume 6 --max-volume 1e6 --hours 24
 ```
 
 `research.marketdata.universe` (`list_perp_volumes`, `select_volume_ladder`) does the same from Python.
+
+**Long unattended runs (one to two weeks).** The collector is built to run for weeks on a dedicated, always-on
+machine without silent gaps or silent data loss. The behaviour that matters over weeks:
+
+- `--until` instead of `--hours`: a restarted collector with the same `--until` continues to the same end.
+- `--selection-file PATH` keeps the coin set for a whole campaign: if the file exists its coins are collected
+  (`--coins`/`--by-volume` are ignored; coins delisted since are skipped), otherwise the selection made now is
+  written to it (CSV: coin, universe, 24 h volume at selection, selected time). Every restart is a new run, but
+  the same coins.
+- One collector per machine: a second `collect` refuses to start (an OS file lock, released by the OS when the
+  process dies, even on a crash). Two would double the websocket subscriptions and break Hyperliquid's limit of
+  1000 per IP.
+- Logs are one file per UTC day (`logs/collect_<start>.log`, then `logs/collect_<start>.<YYYY-MM-DD>.log`, 30
+  days kept, an open file is never renamed); a coin going quiet is logged once when it goes quiet and once when
+  it resumes, not every status tick. The per-minute status line also records the collector's CPU and memory.
+- Disk guard: every status tick the free space of the log drive (and of Postgres' data drive when the database is
+  local) is checked. Below 20 GB: a WARNING and a mark on the dashboard; below 5 GB: an ERROR and a clean shutdown
+  (exit code 4, `end_reason = 'shutdown'`), because a full disk can corrupt Postgres.
+- Bounded memory during a database outage: the writer's queue is capped at 1,000,000 rows; beyond it the oldest
+  queued rows are appended to `logs/unwritten_<stamp>.jsonl` (reload with `reload_jsonl`), one ERROR per episode.
+  Rows are never dropped.
+- Exit codes: 0 normal end, 2 usage error, 3 configuration error (needs a person; a transient empty API answer
+  also gives 3), 4 disk guard.
+- A run a crash (or a power cut) left open is closed at the next start at its last stored row.
+- Export across runs by time range: see "Sharing a run" below.
+
+*Watching a headless collector.* `collect --status-file PATH` (default `logs/status.json`) writes the dashboard
+snapshot every 2 s (atomically; negligible CPU), also with `--no-dashboard`. `python -m research.cli watch
+[--status-file PATH]` draws the same dashboard from that file (scrolling and the `i` data overview included; marked
+STALE when the file is older than 10 s), so it works over SSH. `python -m research.cli status-page --host
+<tailscale ip> [--port 8787]` serves a read-only phone page (auto-refresh every 10 s, `/status.json`) built from the
+same file; it binds only to loopback or a Tailscale (100.64.0.0/10) address and refuses anything else, and it needs no
+database.
+
+*Unattended operation on Windows.* `scripts/collect_supervisor.ps1` restarts the collector after any exit until the end
+time (backoff 30 s doubling to 5 min; `logs\STOP` stops the restarting; log in `logs\supervisor.log`).
+`scripts/install_collector_task.ps1 -Until <UTC> -SelectionFile <path> [-CollectArgs '--by-volume 300']
+[-Priority AboveNormal] [-StatusPage -StatusHost <tailscale ip>] [-Uninstall]` registers it (and the status page) as
+scheduled tasks `hl-collector` / `hl-status-page` that start at boot without anyone logged in (elevated prompt needed;
+pass `-CollectArgs` as ONE quoted string). `scripts/measure_collector.ps1` measures CPU, memory and disk growth of a
+real 10 minute collection. `scripts/doctor.ps1 [-RepoDir D] [-Skip id,id] [-Json]` is the read-only health check of the
+whole server setup (versions, services, databases and TimescaleDB, SSH and firewall rules, Tailscale, tasks, free disk,
+status-file freshness): one `PASS|WARN|FAIL <id> <detail>` line per check, exit code 1 on any FAIL.
+
+Setting up and operating a dedicated, headless collector server (Tailscale + key-only SSH, PostgreSQL 17 +
+TimescaleDB, the scheduled tasks, day-to-day commands, exporting and copying data) is written as a step-by-step
+runbook for a Claude agent: [`docs/collector-server-runbook.md`](docs/collector-server-runbook.md).
 
 **Live dashboard.** In an interactive terminal `collect` shows a live dashboard (redrawn once a second):
 run state, elapsed time and progress, websocket connection and outages, rows written and the writer queue,
@@ -220,7 +269,8 @@ powercfg /change standby-timeout-ac 0
 powercfg /change standby-timeout-ac 30
 ```
 
-**Logs.** Each run writes `logs/collect_<UTC yyyymmddTHHMMSS>.log` (also echoed to the console) and, if any rows
+**Logs.** Each run writes `logs/collect_<UTC yyyymmddTHHMMSS>.log` (also echoed to the console; from the next UTC day on,
+`logs/collect_<same timestamp>.<YYYY-MM-DD>.log`) and, if any rows
 are rejected by the database as malformed, `logs/quarantine_<same timestamp>.jsonl`. If the database is still down
 when the run shuts down, every row the writer could not commit is saved to `logs/unwritten_<same timestamp>.jsonl`
 (it may also contain rows that did get committed later; trades dedupe on reload, bbo rows would duplicate). A dead
