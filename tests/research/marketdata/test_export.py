@@ -69,7 +69,7 @@ def test_export_writes_exact_values_flags_coverage_and_coins(md_session, md_sess
         "2026 INFO x [MainThread]   W                native $86,616\n"
         f"2026 INFO x [MainThread] run {run_id} started: by_volume=2\n", encoding="utf-8")
     summary = export_run(md_session_factory, run_id, tmp_path / "out", log_dir=logs,
-                         stablecoins=StableMap({"": "USDC", "xyz": "USDC"}, {}), chunk_rows=2, make_zip=True)
+                         stablecoins=StableMap({"": "USDC"}, {}), chunk_rows=2, make_zip=True)
     assert (summary.coins, summary.bbo_rows, summary.trade_rows) == (2, 4, 2)
 
     bbo = pq.read_table(tmp_path / "out" / "bbo.parquet").to_pylist()
@@ -94,7 +94,7 @@ def test_export_writes_exact_values_flags_coverage_and_coins(md_session, md_sess
     assert coins["W"]["bbo_rows"] == "3" and coins["W"]["trade_rows"] == "2" and coins["W"]["gaps"] == "1"
     assert coins["W"]["covered_minutes"] == "9.0" and coins["W"]["stablecoin"] == "USDC"
     assert coins["W"]["day_volume_usd_at_selection"] == "86616"
-    assert coins["xyz:NVDA"]["type"] == "hip3"
+    assert coins["xyz:NVDA"]["type"] == "hip3" and coins["xyz:NVDA"]["stablecoin"] == ""   # dex not in the map
     assert coins["xyz:NVDA"]["day_volume_usd_at_selection"] == "1264874007"
     readme = (tmp_path / "out" / "README.md").read_text(encoding="utf-8")
     assert summary.run_ids == [run_id]

@@ -210,8 +210,8 @@ USDE; cash: USDT0) settle in another stablecoin, so their prices are in it. When
 `bbo`), the collector automatically also collects that stablecoin's USDC spot pair (e.g. `@230` = USDH/USDC,
 stored as an ordinary `spot` asset) and the dashboard shows a `stable` column and a `mid USDC` column (the mid
 times the pair's live mid). **Stored prices are never converted**; `load_bbo`/`load_trades` add a `usdc_rate`
-column for such coins (`px * usdc_rate` is the USDC price). Stablecoin pairs are always listed last. (As of 2026-11-12 every market on those dexes is
-delisted, so today all live perps are USDC-priced.)
+column for such coins (`px * usdc_rate` is the USDC price). Stablecoin pairs are always listed last. (As of
+2026-11-12 every market on those dexes is delisted, so today all live perps are USDC-priced.)
 
 **Sharing a run.** Export one finished run to portable files (Parquet + CSV + a README explaining how to
 read them), e.g. to send to someone without this database:

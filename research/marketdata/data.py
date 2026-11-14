@@ -213,13 +213,13 @@ def _lookup(keys: np.ndarray, mapping: dict) -> pd.Series:
     return _objects(values[np.searchsorted(known, keys)] if len(known) else np.empty(0, dtype=object))
 
 
-def _covered(ms: np.ndarray, intervals: list[tuple[int, int]]) -> np.ndarray:
-    """Whether each time (epoch ms) lies in one of the merged, sorted ``[start, end)`` intervals."""
+def _interval_of(ms: np.ndarray, intervals: list[tuple[int, int]]) -> np.ndarray:
+    """For each time (epoch ms), the index of the merged, sorted ``[start, end)`` interval holding it; -1 if none."""
     if not intervals:
-        return np.zeros(len(ms), dtype=bool)
+        return np.full(len(ms), -1)
     starts, ends = (np.array(col, dtype="int64") for col in zip(*intervals))
     i = np.searchsorted(starts, ms, side="right") - 1
-    return (i >= 0) & (ms < ends[np.maximum(i, 0)])
+    return np.where((i >= 0) & (ms < ends[np.maximum(i, 0)]), i, -1)
 
 
 def _with_usdc_rate(session, df: pd.DataFrame, ms: np.ndarray, stables: StableMap, names: Iterable[str],
@@ -246,15 +246,20 @@ def _with_usdc_rate(session, df: pd.DataFrame, ms: np.ndarray, stables: StableMa
                   .where(Bbo.coin_id == pair_id, Bbo.server_time >= lo, Bbo.server_time < hi)
                   .order_by(Bbo.server_time, Bbo.id))
         quotes = [_read(session, q, cols) for q in (last_before, inside)]
-        right = pd.DataFrame({"t": np.concatenate([_ints(q["server_time"]) for q in quotes]),
+        pair_t = np.concatenate([_ints(q["server_time"]) for q in quotes])
+        right = pd.DataFrame({"t": pair_t, "pair_t": pair_t,
                               "rate": np.concatenate([(q["bid_px"] + q["ask_px"]) / 2 for q in quotes])})
         left = pd.DataFrame({"t": ms[rows], "row": rows}).sort_values("t", kind="stable")
         matched = pd.merge_asof(left, right, on="t", direction="backward", allow_exact_matches=True)
+        # The pair row must lie in the same covered stretch as the row: never a mid from before a pair gap.
+        first = min(lo, int(pair_t[0])) if len(pair_t) else lo
         top = min(hi, now)
-        covered = [] if top <= lo else subscription_intervals(
-            session, scope_range(session, lo, top, now), [pair_id], now, (lo, top)).get((pair_id, "bbo"), [])
-        t = matched["t"].to_numpy()
-        rate[matched["row"].to_numpy()] = np.where(_covered(t, covered), matched["rate"].to_numpy(), np.nan)
+        covered = [] if top <= first else subscription_intervals(
+            session, scope_range(session, first, top, now), [pair_id], now, (first, top)).get((pair_id, "bbo"), [])
+        at_row = _interval_of(matched["t"].to_numpy(), covered)
+        at_pair = _interval_of(matched["pair_t"].fillna(-1).to_numpy("int64"), covered)
+        same = (at_row >= 0) & (at_row == at_pair)
+        rate[matched["row"].to_numpy()] = np.where(same, matched["rate"].to_numpy(), np.nan)
     return df.assign(usdc_rate=rate)
 
 
@@ -282,8 +287,9 @@ def load_bbo(coins: str | Sequence[str], start, end, *, source=None) -> pd.DataF
     ``usdc_rate``: the value of one unit of the row's stablecoin in USDC (``px * usdc_rate`` is the USDC
     price). 1.0 for USDC coins; otherwise the mid of the stablecoin/USDC spot pair from the last pair bbo row
     at or before the row's time (read over the range plus the pair's last row before it); NaN before the
-    pair's first row, where the row's time is in a gap of the pair's bbo coverage, or when the pair was not
-    collected (never guessed). The coin -> stablecoin map comes from the Hyperliquid API, once per process."""
+    pair's first row, where the row's time is in a gap of the pair's bbo coverage, when that pair row is from
+    before such a gap (after a re-subscribe, until the pair's next row), or when the pair was not collected
+    (never guessed). The coin -> stablecoin map comes from the Hyperliquid API, once per process."""
     lo, hi = _range(start, end)
     names = _names(coins)
     cols = ["id", "coin_id", "server_time", "local_recv_time", "connection_id",

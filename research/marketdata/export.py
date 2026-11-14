@@ -29,7 +29,7 @@ from typing import Callable
 
 from sqlalchemy import select
 
-from research.marketdata.coins import is_spot
+from research.marketdata.coins import dex_of, is_spot
 from research.marketdata.coverage import RangeScope, gaps, merge_intervals, scope_range, scope_run, subscription_spans
 from research.marketdata.data import CHUNK_ROWS, first_bbo_ids, stream
 from research.marketdata.schema import Asset, Bbo, Trade
@@ -305,9 +305,9 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
 
 
 def _stablecoin_cell(coin: str, stables: StableMap | None) -> str:
-    """A perp's stablecoin; a spot pair's label ("USDH/USDC"), or "USDC" for another spot pair."""
+    """A perp's stablecoin (blank if unknown); a spot pair's label ("USDH/USDC"), or "USDC" for another spot pair."""
     if not is_spot(coin):
-        return "" if stables is None else stables.stable_of(coin)
+        return "" if stables is None or dex_of(coin) not in stables.dex_stable else stables.stable_of(coin)
     label = coin if stables is None else stables.label(coin)
     return "USDC" if label == coin else label
 

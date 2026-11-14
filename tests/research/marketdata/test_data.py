@@ -248,7 +248,7 @@ def test_usdc_rate(md_session, md_session_factory):
     md_session.add_all([
         _bbo(pair, c1, DAY + 1 * M, 1.0, 1.002), _bbo(pair, c1, DAY + 5 * M, 0.998, 1.0),
         _bbo(pair, c2, DAY + 21 * M, 1.002, 1.002),
-        *(_bbo(aaa, c, DAY + int(t * M)) for c, t in ((c1, 0.5), (c1, 2), (c1, 5), (c1, 7), (c1, 9), (c2, 22))),
+        *(_bbo(aaa, c, DAY + int(t * M)) for c, t in ((c1, 0.5), (c1, 2), (c1, 5), (c1, 7), (c1, 9), (c2, 20.5), (c2, 22))),
         _bbo(btc, c1, DAY + 3 * M),
         _trade(aaa, c1, 1, DAY + 2 * M, DAY + 2 * M + 10), _trade(aaa, c1, 2, DAY + 9 * M, DAY + 9 * M + 10),
     ])
@@ -258,13 +258,14 @@ def test_usdc_rate(md_session, md_session_factory):
     assert list(bbo.columns) == [*BBO_DTYPES, "usdc_rate"] and bbo["usdc_rate"].dtype == "float64"
     btc_rows, aaa_rows = bbo[bbo["coin"] == "BTC"], bbo[bbo["coin"] == "xyz:AAA"]
     assert btc_rows["usdc_rate"].tolist() == [1.0] and set(aaa_rows["stable"]) == {"USDH"}
-    #           before the pair's first row, at/after it, exact time, carried, in the pair's gap, next run
-    expected = [np.nan, 1.001, 0.999, 0.999, np.nan, 1.002]
+    # before the pair's first row, at/after it, exact time, carried, in the pair's gap, after the gap but before
+    # the pair's next row (never the pre-gap mid), after it
+    expected = [np.nan, 1.001, 0.999, 0.999, np.nan, np.nan, 1.002]
     np.testing.assert_allclose(aaa_rows["usdc_rate"].to_numpy(), expected)
     trades = data.load_trades("xyz:AAA", DAY, DAY + 30 * M, source=md_session_factory)
     np.testing.assert_allclose(trades["usdc_rate"].to_numpy(), [1.001, np.nan])
     late = data.load_bbo("xyz:AAA", DAY + 6 * M, DAY + 30 * M, source=md_session_factory)  # pair row before start
-    np.testing.assert_allclose(late["usdc_rate"].to_numpy(), [0.999, np.nan, 1.002])
+    np.testing.assert_allclose(late["usdc_rate"].to_numpy(), [0.999, np.nan, np.nan, 1.002])
     pairs = data.load_bbo("@230", DAY, DAY + 30 * M, source=md_session_factory)
     assert set(pairs["stable"]) == {"USDC"} and "usdc_rate" not in pairs
 
