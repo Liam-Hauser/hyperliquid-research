@@ -305,6 +305,9 @@ trades = with_mid_before(load_trades("BTC", "2026-11-13", "2026-11-14"), bbo)
 gaps = load_gaps("BTC", "2026-11-13", "2026-11-14")        # when nothing was being recorded
 ```
 
+Pass `source="export/run_17"` to any of these to read an export folder instead of the database (same frames;
+old folders work too; unzip archives first).
+
 BBO rows are **change-only**: a row is stored only when the best bid/offer changes, so a quiet market has gaps
 between rows -- carry the last row forward to get the book at a given time; several rows can share a `server_time`
 (same block, or a connection's starting snapshot), so keep the last one first:

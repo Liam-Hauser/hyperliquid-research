@@ -174,8 +174,6 @@ def test_unknown_coin_raises(md_session, md_session_factory):
             load(["BTC", "NOPE"], DAY, DAY + H, source=md_session_factory)
     with pytest.raises(ValueError, match="after"):
         data.load_bbo("BTC", DAY, DAY, source=md_session_factory)
-    with pytest.raises(NotImplementedError):
-        data.load_bbo("BTC", DAY, DAY + H, source="export/run_1")
 
 
 def test_coverage_and_gaps_across_two_runs(md_session, md_session_factory):
@@ -231,7 +229,8 @@ def test_open_subscription_covered_until_now(md_session, md_session_factory):
     assert live["seed"].tolist() == [True]                                        # an open connection's seed
 
 
-def test_usdc_rate(md_session, md_session_factory):
+def _usdc_world(md_session):
+    """BTC (USDC), xyz:AAA (USDH) and the USDH/USDC pair "@230" with a gap in its coverage; two connections."""
     btc = _asset(md_session, "BTC")
     aaa = _asset(md_session, "xyz:AAA", "hip3", 110_000)
     pair = _asset(md_session, "@230", "spot", 10_230)
@@ -251,8 +250,14 @@ def test_usdc_rate(md_session, md_session_factory):
         *(_bbo(aaa, c, DAY + int(t * M)) for c, t in ((c1, 0.5), (c1, 2), (c1, 5), (c1, 7), (c1, 9), (c2, 20.5), (c2, 22))),
         _bbo(btc, c1, DAY + 3 * M),
         _trade(aaa, c1, 1, DAY + 2 * M, DAY + 2 * M + 10), _trade(aaa, c1, 2, DAY + 9 * M, DAY + 9 * M + 10),
+        _trade(aaa, c1, 0, DAY - 30 * M, DAY + 100, book=False),                 # replayed on subscribe
+        _trade(btc, c1, 5, DAY - M, DAY + 50, book=False), _trade(btc, c1, 6, DAY + 4 * M, DAY + 4 * M + 10),
     ])
     md_session.commit()
+
+
+def test_usdc_rate(md_session, md_session_factory):
+    _usdc_world(md_session)
 
     bbo = data.load_bbo(["xyz:AAA", "BTC"], DAY, DAY + 30 * M, source=md_session_factory)
     assert list(bbo.columns) == [*BBO_DTYPES, "usdc_rate"] and bbo["usdc_rate"].dtype == "float64"
@@ -320,3 +325,59 @@ def test_a_perp_wins_over_a_same_named_spot_asset(md_session, md_session_factory
     md_session.add_all([_bbo(spot, c, DAY + 1, 1.0, 2.0), _bbo(perp, c, DAY + 2, 5.0, 6.0)])
     md_session.commit()
     assert data.load_bbo("PURR", DAY, DAY + H, source=md_session_factory)["bid_px"].tolist() == [5.0]
+
+
+# -- export folders as a source ----------------------------------------------------------------------------
+
+LO, HI = DAY - H, DAY + 30 * M
+FOLDER_STABLES = StableMap({"": "USDC", "xyz": "USDH"}, {"USDH": "@230"})
+
+
+def _export_world(md_session, md_session_factory, out):
+    from research.marketdata.export import export_range
+    _usdc_world(md_session)
+    export_range(md_session_factory, LO, HI, out, log_dir=out.parent, stablecoins=FOLDER_STABLES)
+
+
+def _assert_same_everywhere(md_session_factory, folder, windows=((LO, HI), (DAY + 6 * M, HI))):
+    for lo, hi in windows:
+        for coins in (["xyz:AAA", "BTC"], "BTC", ["@230"], "xyz:AAA"):
+            for load in (data.load_bbo, data.load_trades, data.load_coverage, data.load_gaps):
+                pd.testing.assert_frame_equal(load(coins, lo, hi, source=md_session_factory),
+                                              load(coins, lo, hi, source=folder), obj=f"{load.__name__}{coins}")
+    pd.testing.assert_frame_equal(data.load_gaps("BTC", LO, HI, channel="bbo", source=md_session_factory),
+                                  data.load_gaps("BTC", LO, HI, channel="bbo", source=folder))
+
+
+def test_folder_and_database_give_identical_frames(md_session, md_session_factory, tmp_path):
+    _export_world(md_session, md_session_factory, tmp_path / "out")
+    folder = tmp_path / "out"
+
+    trades = data.load_trades(["xyz:AAA", "BTC"], LO, HI, source=folder)
+    assert trades.set_index(["coin", "tid"])["replay"].to_dict() == {
+        ("BTC", 5): True, ("BTC", 6): False, ("xyz:AAA", 0): True, ("xyz:AAA", 1): False, ("xyz:AAA", 2): False}
+    bbo = data.load_bbo(["xyz:AAA", "BTC"], LO, HI, source=folder)
+    assert "usdc_rate" in bbo and bbo["seed"].sum() == 3 and set(bbo["stable"]) == {"USDC", "USDH"}
+    np.testing.assert_allclose(bbo[bbo["coin"] == "xyz:AAA"]["usdc_rate"].to_numpy(),
+                               [np.nan, 1.001, 0.999, 0.999, np.nan, np.nan, 1.002])
+    _assert_same_everywhere(md_session_factory, folder)
+
+
+def test_old_export_folder_without_replay_loads_the_same(md_session, md_session_factory, tmp_path):
+    import pyarrow.parquet as pq
+    _export_world(md_session, md_session_factory, tmp_path / "out")
+    path = tmp_path / "out" / "trades.parquet"
+    table = pq.read_table(path)
+    assert "replay" in table.column_names
+    pq.write_table(table.drop_columns(["replay"]), path)
+
+    _assert_same_everywhere(md_session_factory, tmp_path / "out")
+
+
+def test_folder_rejects_unknown_coins_and_non_folders(md_session, md_session_factory, tmp_path):
+    _export_world(md_session, md_session_factory, tmp_path / "out")
+    for load in (data.load_bbo, data.load_trades, data.load_coverage, data.load_gaps):
+        with pytest.raises(ValueError, match="NOPE"):
+            load(["BTC", "NOPE"], LO, HI, source=tmp_path / "out")
+    with pytest.raises(ValueError, match="not an export folder"):
+        data.load_bbo("BTC", LO, HI, source=tmp_path / "missing")

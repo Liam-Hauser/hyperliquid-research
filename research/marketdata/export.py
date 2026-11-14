@@ -3,7 +3,7 @@ without our database.
 
     export/run_<id>/     (or export/<start>_<end>/ for a range)
       bbo.parquet       every stored best-bid/offer change of the run (+ is_snapshot flag)
-      trades.parquet    every trade received on the run's connections
+      trades.parquet    every trade received on the run's connections (+ replay flag)
       coverage.csv      when each (coin, channel) was actually being collected -> gaps
       coins.csv         per coin: type, stablecoin, size decimals, row counts, 24 h volume at selection
       README.md         what the columns mean and how to read the data correctly
@@ -13,7 +13,7 @@ nearest double). Times are epoch milliseconds, UTC. Rows are read in chunks, so 
 however large the run is. Every run involved must have ended (an active run would export a moving
 target). A range ``[start, end)`` takes the rows whose ``server_time`` lies in it from every
 connection of every run that overlaps it; ``coverage.csv`` is clipped to it, so the time between two
-runs shows up as a gap.
+runs shows up as a gap. ``research.marketdata.data`` reads these folders back (``source=<folder>``).
 """
 
 from __future__ import annotations
@@ -21,20 +21,27 @@ from __future__ import annotations
 import csv
 import re
 import shutil
+import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 from sqlalchemy import select
 
+from research import db
+from research.data.hl_market_client import default_client
 from research.marketdata.coins import dex_of, is_spot
+from research.marketdata.collect_cli import _coin_list, _until
 from research.marketdata.coverage import RangeScope, gaps, merge_intervals, scope_range, scope_run, subscription_spans
-from research.marketdata.data import CHUNK_ROWS, first_bbo_ids, stream
+from research.marketdata.data import ARROW_TYPES, CHUNK_ROWS, column_chunks, database_replay, first_bbo_ids
 from research.marketdata.schema import Asset, Bbo, Trade
-from research.marketdata.stablecoins import StableMap
-from research.marketdata.units import SCALES, to_float
+from research.marketdata.stablecoins import StableMap, load_stablecoins
+from research.marketdata.units import SCALES
 
 _SELECTION_LINE = re.compile(r"\]\s{3}(\S+)\s+(native|hip3)\s+\$([\d,]+)\s*$")
 
@@ -77,15 +84,29 @@ def selection_from_logs(run_id: int, log_dir: str | Path) -> dict[str, float]:
     return {}
 
 
-def _parquet_writer(path: Path, schema):
-    import pyarrow.parquet as pq
-    return pq.ParquetWriter(path, schema, compression="zstd")
+@dataclass(frozen=True)
+class _Table:
+    name: str                    # the file stem
+    model: type
+    columns: tuple[str, ...]     # written after ``coin``, in file order
+    flag: str                    # the computed bool column, written last
+    order: tuple[str, ...]       # row order, coin first
+    extra: tuple[str, ...] = ()  # read but not written
 
 
-def _float_column(values: list[int | None], column: str):
-    """A fixed-point column as float64 in normal units; nulls stay null in the parquet file."""
-    import pyarrow as pa
-    return pa.array(to_float(values, SCALES[column]), from_pandas=True)
+_TABLES = (
+    _Table("bbo", Bbo, ("server_time", "local_recv_time", "connection_id", "bid_px", "bid_sz", "bid_n", "ask_px",
+                        "ask_sz", "ask_n"), "is_snapshot", ("coin_id", "server_time", "id"), extra=("id",)),
+    _Table("trades", Trade, ("tid", "server_time", "local_recv_time", "connection_id", "side", "px", "sz", "hash",
+                             "buyer", "seller", "mid_at_recv", "best_bid_at_recv", "best_ask_at_recv"),
+           "replay", ("coin_id", "server_time", "tid")),
+)
+
+
+def _schema(table: _Table) -> pa.Schema:
+    return pa.schema([("coin", pa.string()),
+                      *((c, pa.float64() if c in SCALES else ARROW_TYPES[c]) for c in table.columns),
+                      (table.flag, pa.bool_())])
 
 
 EXPORT_FILES = ("bbo.parquet", "trades.parquet", "coverage.csv", "coins.csv", "README.md")
@@ -108,7 +129,8 @@ def export_run(session_factory, run_id: int, out_dir: str | Path, *, now_ms: int
     """Write the run's data to ``out_dir`` (created; existing export files are overwritten).
 
     ``coins`` limits the export to those coins; ``stablecoins`` (``stablecoins.load_stablecoins``) fills
-    coins.csv's stablecoin column (blank for perps without it).
+    coins.csv's stablecoin column (blank for perps without it); ``selection_file`` (a campaign's selection CSV)
+    supplies the 24 h volume at selection, else the run's log is read.
     If anything fails, the export's files are removed: never a half export that looks complete."""
     now = _now(now_ms)
     return _guarded(session_factory, lambda session: _refuse_live(scope_run(session, run_id, now)), None,
@@ -120,8 +142,8 @@ def export_range(session_factory, start_ms: int, end_ms: int, out_dir: str | Pat
     """Write every row with ``start_ms <= server_time < end_ms`` of every run overlapping that range.
 
     Refused (ValueError) when ``end_ms <= start_ms``, when no connection overlaps the range, or when an
-    overlapping run is still active. A run that was never closed (a crash) ends at its last stored row. ``selection_file`` (a campaign's selection CSV) supplies the 24 h
-    volume at selection; without it the earliest run's log is read. Other options as `export_run`."""
+    overlapping run is still active. A run that was never closed (a crash) ends at its last stored row. Without ``selection_file``
+    the earliest run's log supplies the 24 h volumes. Other options as `export_run`."""
     if end_ms <= start_ms:
         raise ValueError(f"the end ({_utc(end_ms)}) must be after the start ({_utc(start_ms)})")
     now = _now(now_ms)
@@ -159,8 +181,6 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
             coins: list[str] | None = None, log_dir: str | Path = "logs",
             stablecoins: StableMap | None = None, chunk_rows: int = CHUNK_ROWS, make_zip: bool = False,
             progress: Callable[[str], None] = lambda _msg: None) -> ExportSummary:
-    import pyarrow as pa
-
     with session_factory() as session:
         scope = scope_fn(session)
         runs, conns = scope.runs, scope.conns
@@ -193,91 +213,46 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
             for _coin, channel, conn_id, begin, end in by_coin[coin_id]:
                 w.writerow([name, channel, conn_id, begin, end, _utc(begin), _utc(end)])
 
-    counts = {"bbo": {}, "trades": {}}
+    counts: dict[str, dict[str, int]] = {t.name: {} for t in _TABLES}
     bounds: dict[str, list[int]] = {}
-
-    def _track_chunk(table: str, coin_col: list[str], times: list[int]) -> None:
-        """Per-coin row counts and first/last time for one chunk (rows arrive sorted by coin)."""
-        for coin, t in zip(coin_col, times):
-            counts[table][coin] = counts[table].get(coin, 0) + 1
-            b = bounds.get(coin)
-            if b is None:
-                bounds[coin] = [t, t]
-            elif t < b[0]:
-                b[0] = t
-            elif t > b[1]:
-                b[1] = t
-
-    # -- bbo.parquet -----------------------------------------------------------------------------
-    bbo_schema = pa.schema([
-        ("coin", pa.string()), ("server_time", pa.int64()), ("local_recv_time", pa.int64()),
-        ("connection_id", pa.int32()), ("bid_px", pa.float64()), ("bid_sz", pa.float64()),
-        ("bid_n", pa.int32()), ("ask_px", pa.float64()), ("ask_sz", pa.float64()), ("ask_n", pa.int32()),
-        ("is_snapshot", pa.bool_()),
-    ])
+    ids = np.array(sorted(name_of), dtype="int64")
+    names = pa.array([name_of[i] for i in ids.tolist()], pa.string())
     with session_factory() as session:
         # The first row of each (connection, coin) is the starting book snapshot, not a change.
-        first_ids = first_bbo_ids(session, conn_ids, coin_ids, hi_ms)
-        query = (select(Bbo.id, Bbo.coin_id, Bbo.server_time, Bbo.local_recv_time, Bbo.connection_id,
-                        Bbo.bid_px, Bbo.bid_sz, Bbo.bid_n, Bbo.ask_px, Bbo.ask_sz, Bbo.ask_n)
-                 .where(Bbo.connection_id.in_(conn_ids or [-1]), Bbo.coin_id.in_(coin_ids or [-1]),
-                        *in_range(Bbo.server_time))
-                 .order_by(Bbo.coin_id, Bbo.server_time, Bbo.id))
-        writer = _parquet_writer(out / "bbo.parquet", bbo_schema)
-        try:
-            n = 0
-            for rows in stream(session, query, chunk_rows):
-                (ids, coin_ids_col, server, recv, conn, bid_px, bid_sz, bid_n, ask_px, ask_sz,
-                 ask_n) = (list(c) for c in zip(*rows))
-                coin_col = [name_of[c] for c in coin_ids_col]
-                _track_chunk("bbo", coin_col, server)
-                writer.write_table(pa.table({
-                    "coin": coin_col, "server_time": server, "local_recv_time": recv, "connection_id": conn,
-                    "bid_px": _float_column(bid_px, "bid_px"), "bid_sz": _float_column(bid_sz, "bid_sz"),
-                    "bid_n": bid_n,
-                    "ask_px": _float_column(ask_px, "ask_px"), "ask_sz": _float_column(ask_sz, "ask_sz"),
-                    "ask_n": ask_n,
-                    "is_snapshot": [i in first_ids for i in ids],
-                }, schema=bbo_schema))
-                n += len(rows)
-                progress(f"bbo: {n:,} rows")
-        finally:
-            writer.close()
-
-    # -- trades.parquet --------------------------------------------------------------------------
-    trade_schema = pa.schema([
-        ("coin", pa.string()), ("tid", pa.int64()), ("server_time", pa.int64()), ("local_recv_time", pa.int64()),
-        ("connection_id", pa.int32()), ("side", pa.string()), ("px", pa.float64()), ("sz", pa.float64()),
-        ("hash", pa.string()), ("buyer", pa.string()), ("seller", pa.string()),
-        ("mid_at_recv", pa.float64()), ("best_bid_at_recv", pa.float64()), ("best_ask_at_recv", pa.float64()),
-    ])
-    with session_factory() as session:
-        query = (select(Trade.coin_id, Trade.tid, Trade.server_time, Trade.local_recv_time, Trade.connection_id,
-                        Trade.side, Trade.px, Trade.sz, Trade.hash, Trade.buyer, Trade.seller,
-                        Trade.mid_at_recv, Trade.best_bid_at_recv, Trade.best_ask_at_recv)
-                 .where(Trade.connection_id.in_(conn_ids or [-1]), Trade.coin_id.in_(coin_ids or [-1]),
-                        *in_range(Trade.server_time))
-                 .order_by(Trade.coin_id, Trade.server_time, Trade.tid))
-        writer = _parquet_writer(out / "trades.parquet", trade_schema)
-        try:
-            n = 0
-            for rows in stream(session, query, chunk_rows):
-                (coin_ids_col, tid, server, recv, conn, side, px, sz, hsh, buyer, seller, mid, bbid,
-                 bask) = (list(c) for c in zip(*rows))
-                coin_col = [name_of[c] for c in coin_ids_col]
-                _track_chunk("trades", coin_col, server)
-                writer.write_table(pa.table({
-                    "coin": coin_col, "tid": tid, "server_time": server, "local_recv_time": recv,
-                    "connection_id": conn, "side": side, "px": _float_column(px, "px"),
-                    "sz": _float_column(sz, "sz"), "hash": hsh, "buyer": buyer, "seller": seller,
-                    "mid_at_recv": _float_column(mid, "mid_at_recv"),
-                    "best_bid_at_recv": _float_column(bbid, "best_bid_at_recv"),
-                    "best_ask_at_recv": _float_column(bask, "best_ask_at_recv"),
-                }, schema=trade_schema))
-                n += len(rows)
-                progress(f"trades: {n:,} rows")
-        finally:
-            writer.close()
+        snapshot_ids = first_bbo_ids(session, conn_ids, coin_ids, hi_ms)
+        snapshots = np.fromiter(snapshot_ids, "int64", len(snapshot_ids))
+        flags = {"is_snapshot": lambda chunk: np.isin(chunk["id"].to_numpy(), snapshots),
+                 "replay": lambda chunk: database_replay(session, chunk)}
+        for table in _TABLES:
+            read = ["coin_id", *table.extra, *table.columns]
+            model = table.model
+            query = (select(*(getattr(model, c) for c in read))
+                     .where(model.connection_id.in_(conn_ids or [-1]), model.coin_id.in_(coin_ids or [-1]),
+                            *in_range(model.server_time))
+                     .order_by(*(getattr(model, c) for c in table.order)))
+            schema = _schema(table)
+            writer = pq.ParquetWriter(out / f"{table.name}.parquet", schema, compression="zstd")
+            try:
+                n = 0
+                for chunk in column_chunks(session, query, read, chunk_rows):
+                    coin_id = chunk["coin_id"].to_numpy()
+                    server = chunk["server_time"].to_numpy()
+                    # sorted by coin, then time: each coin is one run of rows, first and last time at its ends
+                    present, start, count = np.unique(coin_id, return_index=True, return_counts=True)
+                    for cid, i, k in zip(present.tolist(), start.tolist(), count.tolist()):
+                        name = name_of[cid]
+                        counts[table.name][name] = counts[table.name].get(name, 0) + k
+                        seen = bounds.setdefault(name, [int(server[i]), int(server[i + k - 1])])
+                        seen[0], seen[1] = min(seen[0], int(server[i])), max(seen[1], int(server[i + k - 1]))
+                    writer.write_table(pa.table({
+                        "coin": names.take(np.searchsorted(ids, coin_id)),
+                        **{c: chunk[c] for c in table.columns},
+                        table.flag: pa.array(flags[table.flag](chunk)),
+                    }, schema=schema))
+                    n += len(coin_id)
+                    progress(f"{table.name}: {n:,} rows")
+            finally:
+                writer.close()
 
     # -- coins.csv -------------------------------------------------------------------------------
     picked = _selection_volumes(scope, selection_file, log_dir)
@@ -300,8 +275,64 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
     (out / "README.md").write_text(_readme(scope, window, summary), encoding="utf-8")
     if make_zip:
         archive = Path(shutil.make_archive(str(out), "zip", root_dir=out.parent, base_dir=out.name))
-        summary = ExportSummary(**{**summary.__dict__, "zip_path": archive})
+        summary = replace(summary, zip_path=archive)
     return summary
+
+
+def add_export_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "export", help="write one finished run, or a time range across runs, to Parquet/CSV files with a "
+                       "README (to share the data)")
+    p.add_argument("--run", type=int, default=None, help="run id (see the data overview or the run's log)")
+    p.add_argument("--start", type=_until, default=None, metavar="YYYY-MM-DDTHH:MM",
+                   help="with --end instead of --run: first moment to export (UTC unless it has an offset)")
+    p.add_argument("--end", type=_until, default=None, metavar="YYYY-MM-DDTHH:MM",
+                   help="end of the range, excluded; rows come from every run overlapping [start, end)")
+    p.add_argument("--selection-file", type=Path, default=None, metavar="PATH",
+                   help="the campaign's selection file: its volumes fill day_volume_usd_at_selection "
+                        "(default: the earliest run's log)")
+    p.add_argument("--out", default=None, help="output folder (default: export/run_<id>, or "
+                                               "export/<start>_<end> for a range)")
+    p.add_argument("--coins", type=_coin_list, default=None, help="only these coins (default: all in the run)")
+    p.add_argument("--zip", action="store_true", help="also pack the folder into one .zip next to it")
+
+
+def run_export(args) -> None:
+    """Read-only export of a finished run or a time range (see research.marketdata.export)."""
+    ranged = args.start is not None or args.end is not None
+    if args.run is not None and ranged:
+        raise SystemExit("use --run N, or --start and --end, not both")
+    if args.run is None and not (args.start is not None and args.end is not None):
+        raise SystemExit("give --run N, or both --start and --end")
+    if ranged and args.end <= args.start:
+        raise SystemExit(f"--end ({args.end:%Y-%m-%d %H:%M}) must be after --start ({args.start:%Y-%m-%d %H:%M})")
+    session_factory = db.session_factory()
+    try:
+        stablecoins = load_stablecoins(default_client())
+    except Exception as exc:  # noqa: BLE001 - only fills the stablecoin column
+        print(f"(stablecoin lookup failed: {exc}; that column stays blank)", file=sys.stderr)
+        stablecoins = None
+    common = dict(coins=args.coins, stablecoins=stablecoins, make_zip=args.zip, selection_file=args.selection_file,
+                  progress=lambda msg: print("\r  " + msg + "   ", end="", file=sys.stderr, flush=True))
+    try:
+        if ranged:
+            out = args.out or f"export/{args.start:%Y%m%dT%H%M}_{args.end:%Y%m%dT%H%M}"
+            summary = export_range(session_factory, int(args.start.timestamp() * 1000),
+                                   int(args.end.timestamp() * 1000), out, **common)
+        else:
+            out = args.out or f"export/run_{args.run}"
+            summary = export_run(session_factory, args.run, out, **common)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    print(file=sys.stderr)
+    size = sum(f.stat().st_size for f in summary.out_dir.iterdir()) / 2**20
+    label = f"runs {', '.join(map(str, summary.run_ids))}" if ranged else f"run {summary.run_ids[0]}"
+    print(f"{label}: {summary.coins} coins, {summary.bbo_rows:,} bbo rows, "
+          f"{summary.trade_rows:,} trades -> {summary.out_dir} ({size:.1f} MB)")
+    for run_id in summary.unclosed_run_ids:
+        print(f"run {run_id} was not closed; end derived from its last stored row")
+    if summary.zip_path is not None:
+        print(f"zip: {summary.zip_path} ({summary.zip_path.stat().st_size / 2**20:.1f} MB)")
 
 
 def _stablecoin_cell(coin: str, stables: StableMap | None) -> str:
@@ -375,8 +406,10 @@ is_snapshot`. `*_n` is the number of orders at the level. A side is empty (NaN) 
 was empty.
 
 **trades**: `coin, tid, server_time, local_recv_time, connection_id, side, px, sz, hash, buyer, seller,
-mid_at_recv, best_bid_at_recv, best_ask_at_recv`. `side` is the aggressor: `B` = buyer took the ask,
-`A` = seller hit the bid. `buyer`/`seller` are the public wallet addresses.
+mid_at_recv, best_bid_at_recv, best_ask_at_recv, replay`. `side` is the aggressor: `B` = buyer took the ask,
+`A` = seller hit the bid. `buyer`/`seller` are the public wallet addresses. `replay` is true for the trades
+Hyperliquid re-sent on (re)subscribe (not live): they can predate the connection by hours, so leave them out
+of any live-flow statistic.
 
 ## Read it correctly
 

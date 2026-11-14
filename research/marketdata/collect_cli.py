@@ -307,65 +307,6 @@ def add_collect_parser(subparsers) -> None:
                         "Coins delisted since are skipped instead of aborting the start")
 
 
-def add_export_parser(subparsers) -> None:
-    p = subparsers.add_parser(
-        "export", help="write one finished run, or a time range across runs, to Parquet/CSV files with a "
-                       "README (to share the data)")
-    p.add_argument("--run", type=int, default=None, help="run id (see the data overview or the run's log)")
-    p.add_argument("--start", type=_until, default=None, metavar="YYYY-MM-DDTHH:MM",
-                   help="with --end instead of --run: first moment to export (UTC unless it has an offset)")
-    p.add_argument("--end", type=_until, default=None, metavar="YYYY-MM-DDTHH:MM",
-                   help="end of the range, excluded; rows come from every run overlapping [start, end)")
-    p.add_argument("--selection-file", type=Path, default=None, metavar="PATH",
-                   help="the campaign's selection file: its volumes fill day_volume_usd_at_selection "
-                        "(default: the earliest run's log)")
-    p.add_argument("--out", default=None, help="output folder (default: export/run_<id>, or "
-                                               "export/<start>_<end> for a range)")
-    p.add_argument("--coins", type=_coin_list, default=None, help="only these coins (default: all in the run)")
-    p.add_argument("--zip", action="store_true", help="also pack the folder into one .zip next to it")
-
-
-def run_export(args) -> None:
-    """Read-only export of a finished run or a time range (see research.marketdata.export)."""
-    from research.marketdata.export import export_range, export_run
-    from research.marketdata.stablecoins import load_stablecoins
-    ranged = args.start is not None or args.end is not None
-    if args.run is not None and ranged:
-        raise SystemExit("use --run N, or --start and --end, not both")
-    if args.run is None and not (args.start is not None and args.end is not None):
-        raise SystemExit("give --run N, or both --start and --end")
-    if ranged and args.end <= args.start:
-        raise SystemExit(f"--end ({args.end:%Y-%m-%d %H:%M}) must be after --start ({args.start:%Y-%m-%d %H:%M})")
-    session_factory = db.session_factory()
-    try:
-        stablecoins = load_stablecoins(default_client())
-    except Exception as exc:  # noqa: BLE001 - only fills the stablecoin column
-        print(f"(stablecoin lookup failed: {exc}; that column stays blank)", file=sys.stderr)
-        stablecoins = None
-    common = dict(coins=args.coins, stablecoins=stablecoins, make_zip=args.zip,
-                  progress=lambda msg: print("\r  " + msg + "   ", end="", file=sys.stderr, flush=True))
-    try:
-        if ranged:
-            out = args.out or f"export/{args.start:%Y%m%dT%H%M}_{args.end:%Y%m%dT%H%M}"
-            summary = export_range(session_factory, int(args.start.timestamp() * 1000),
-                                   int(args.end.timestamp() * 1000), out,
-                                   selection_file=args.selection_file, **common)
-        else:
-            out = args.out or f"export/run_{args.run}"
-            summary = export_run(session_factory, args.run, out, **common)
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from None
-    print(file=sys.stderr)
-    size = sum(f.stat().st_size for f in summary.out_dir.iterdir()) / 2**20
-    label = f"runs {', '.join(map(str, summary.run_ids))}" if ranged else f"run {summary.run_ids[0]}"
-    print(f"{label}: {summary.coins} coins, {summary.bbo_rows:,} bbo rows, "
-          f"{summary.trade_rows:,} trades -> {summary.out_dir} ({size:.1f} MB)")
-    for run_id in summary.unclosed_run_ids:
-        print(f"run {run_id} was not closed; end derived from its last stored row")
-    if summary.zip_path is not None:
-        print(f"zip: {summary.zip_path} ({summary.zip_path.stat().st_size / 2**20:.1f} MB)")
-
-
 def add_inventory_parser(subparsers) -> None:
     subparsers.add_parser(
         "inventory", help="show what market data is in MARKET_DATA_DATABASE_URL (per coin: how much, when)")

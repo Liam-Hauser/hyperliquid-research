@@ -3,6 +3,7 @@ import csv
 import time
 import zipfile
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from sqlalchemy import select
@@ -103,6 +104,15 @@ def test_export_writes_exact_values_flags_coverage_and_coins(md_session, md_sess
         f"out/{n}" for n in ("README.md", "bbo.parquet", "coins.csv", "coverage.csv", "trades.parquet"))
 
 
+def test_export_writes_replay_column(md_session, md_session_factory, tmp_path):
+    run_id = _seed(md_session)
+    export_run(md_session_factory, run_id, tmp_path / "out", log_dir=tmp_path, chunk_rows=1)
+    table = pq.read_table(tmp_path / "out" / "trades.parquet")
+    assert table.schema.field("replay").type == pa.bool_() and table.column_names[-1] == "replay"
+    assert [(r["tid"], r["replay"]) for r in table.to_pylist()] == [(6, True), (7, False)]
+    assert "`replay`" in (tmp_path / "out" / "README.md").read_text(encoding="utf-8")
+
+
 def test_chunk_size_does_not_change_the_output(md_session, md_session_factory, tmp_path):
     run_id = _seed(md_session)
     export_run(md_session_factory, run_id, tmp_path / "a", chunk_rows=1, log_dir=tmp_path)
@@ -139,15 +149,6 @@ def test_selection_from_logs_takes_the_block_right_before_the_run(tmp_path):
     assert selection_from_logs(4, tmp_path) == {"NEW": 1000.0}
     assert selection_from_logs(3, tmp_path) == {"OLD": 5.0}
     assert selection_from_logs(5, tmp_path) == {}
-
-
-def test_huge_sizes_beyond_2_pow_53_fixed_point_convert_exactly():
-    from research.marketdata.export import _float_column
-    # Seen live in run 17: a level size of 97,248,586 units = 9_724_858_600_000_000 at 1e-8 (> 2**53).
-    values = [9_724_858_600_000_000, 2**63 - 1, 128_906_690_000_000, 1, None]
-    out = _float_column(values, "sz").to_pylist()
-    assert out[0] == 97248586.0 and out[2] == 1289066.9 and out[3] == 1e-8 and out[4] is None
-    assert out[1] == float(2**63 - 1) / 1e8
 
 
 def test_a_failed_export_leaves_no_partial_files(md_session, md_session_factory, tmp_path, monkeypatch):
@@ -355,8 +356,8 @@ def cli(md_session_factory, monkeypatch, tmp_path):
     def run(*args):
         with patch("research.db.create_engine"), \
                 patch("research.db.sessionmaker", return_value=md_session_factory), \
-                patch("research.marketdata.collect_cli.default_client"), \
-                patch("research.marketdata.stablecoins.load_stablecoins", return_value=StableMap({"": "USDC"}, {})):
+                patch("research.marketdata.export.default_client"), \
+                patch("research.marketdata.export.load_stablecoins", return_value=StableMap({"": "USDC"}, {})):
             main(["export", *args])
     return run
 
@@ -373,6 +374,16 @@ def test_cli_range_export_with_default_folder_and_selection_file(md_session, cli
     with open(folder / "coins.csv", encoding="utf-8") as f:
         assert {r["coin"]: r["day_volume_usd_at_selection"] for r in csv.DictReader(f)}["W"] == "42"
     assert f"runs {ra}, {rb}: 2 coins" in capsys.readouterr().out
+
+
+def test_export_run_uses_selection_file(md_session, cli, tmp_path):
+    from research.marketdata.selection import SelectionRow, write_selection
+    run_id = _seed(md_session)
+    sel = tmp_path / "sel.csv"
+    write_selection(sel, [SelectionRow("W", "native", 42.0, "2026-11-12T10:00:00Z")])
+    cli("--run", str(run_id), "--out", str(tmp_path / "o"), "--selection-file", str(sel))
+    with open(tmp_path / "o" / "coins.csv", encoding="utf-8") as f:
+        assert {r["coin"]: r["day_volume_usd_at_selection"] for r in csv.DictReader(f)}["W"] == "42"
 
 
 def test_cli_run_export_is_unchanged(md_session, cli, tmp_path, capsys):

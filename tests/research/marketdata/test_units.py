@@ -1,10 +1,11 @@
 from decimal import Decimal
 
 import numpy as np
+import pyarrow as pa
 import pytest
 
 from research.marketdata.schema import Bbo, Trade
-from research.marketdata.units import PX_SCALE, SCALES, SZ_SCALE, from_fixed, to_fixed, to_float
+from research.marketdata.units import PX_SCALE, SCALES, SZ_SCALE, from_fixed, to_fixed, to_float_array
 
 
 def test_scales():
@@ -53,16 +54,17 @@ def test_to_fixed_never_rounds_long_inputs():
 
 
 def test_to_float_is_exact_above_2_53():
-    out = to_float([2**60 + 1, None, -5], 10**8)
-    assert out.dtype == np.float64
-    assert out[0] == float(Decimal(2**60 + 1) / 10**8)
-    assert np.isnan(out[1])
-    assert out[2] == -5e-8
+    out = to_float_array([2**60 + 1, None, -5, 2**63 - 1], 10**8)
+    assert out.type == pa.float64()
+    assert out[0].as_py() == float(Decimal(2**60 + 1) / 10**8)
+    assert out[1].as_py() is None                      # a null stays null
+    assert out[2].as_py() == -5e-8
+    assert out[3].as_py() == float(2**63 - 1) / 1e8
 
 
 def test_to_float_takes_arrays_and_converts_whole_and_fractional_parts():
-    out = to_float(np.array([9_724_858_600_000_000, 128_906_690_000_000, 1]), SZ_SCALE)
-    assert out.tolist() == [97248586.0, 1289066.9, 1e-8]
+    out = to_float_array(np.array([9_724_858_600_000_000, 128_906_690_000_000, 1]), SZ_SCALE)
+    assert out.to_pylist() == [97248586.0, 1289066.9, 1e-8]
 
 
 def test_scales_cover_every_fixed_point_column():

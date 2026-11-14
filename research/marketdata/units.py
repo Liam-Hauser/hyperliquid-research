@@ -78,8 +78,8 @@ def from_fixed(value: int | None, scale: int = PX_SCALE) -> float | None:
     return value / scale
 
 
-def to_float(values: Sequence[int | None] | np.ndarray, scale: int) -> np.ndarray:
-    """Fixed-point ints -> float64 in normal units, vectorised (None becomes NaN).
+def to_float_array(values: Sequence[int | None] | np.ndarray, scale: int):
+    """Fixed-point ints -> float64 arrow array in normal units, vectorised (None stays null).
 
     Split into whole and fractional parts first: a large size (e.g. 97,248,586 units =
     9.7e15 at 1e-8, above 2**53) does not convert to float exactly, but both parts do, so the
@@ -89,5 +89,4 @@ def to_float(values: Sequence[int | None] | np.ndarray, scale: int) -> np.ndarra
     ints = pa.array(values, pa.int64())
     whole = pc.divide(ints, scale)                      # integer division, truncating toward zero
     frac = pc.subtract(ints, pc.multiply(whole, scale))
-    out = pc.add(whole.cast(pa.float64()), pc.divide(frac.cast(pa.float64()), float(scale)))
-    return out.to_numpy(zero_copy_only=False)
+    return pc.add(whole.cast(pa.float64()), pc.divide(frac.cast(pa.float64()), float(scale)))

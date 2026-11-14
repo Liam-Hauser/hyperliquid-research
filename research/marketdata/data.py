@@ -7,7 +7,9 @@
 
 ``coins`` is one wire name ("BTC", "xyz:NVDA", a stablecoin pair "@230") or a list; ``start``/``end`` are
 anything ``parse_time`` accepts (naive times are UTC), and the range is ``[start, end)`` on exchange time.
-``source`` is None (the database in MARKET_DATA_DATABASE_URL) or a SQLAlchemy session factory.
+``source`` is None (the database in MARKET_DATA_DATABASE_URL), a path to an export folder (see
+``research.marketdata.export``; zip archives must be unzipped first) or a SQLAlchemy session factory; all
+three give the same frames for the same data.
 
 Times are ``datetime64[ns, UTC]``; prices and sizes float64 in normal units (stored as exact 1e-8 fixed
 point; the float is the nearest double); a missing book side is NaN. Prices are in the coin's own
@@ -18,10 +20,12 @@ returned frame.
 
 from __future__ import annotations
 
+import csv
 import functools
 import os
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -29,11 +33,11 @@ import pyarrow as pa
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import sessionmaker
 
-from research.marketdata.coverage import gaps, scope_range, subscription_intervals
+from research.marketdata.coverage import gaps, merge_intervals, scope_range, subscription_intervals
 from research.marketdata.schema import Asset, Bbo, Trade
 from research.marketdata.stablecoins import USDC, StableMap, load_stablecoins
 from research.marketdata.tracker import ACTIVITY_LOOKBACK_MS
-from research.marketdata.units import SCALES, to_float
+from research.marketdata.units import SCALES, to_float_array
 from research.timeutil import parse_time
 
 CHUNK_ROWS = 200_000
@@ -50,11 +54,22 @@ TRADE_COLUMNS = ["time", "recv_time", "coin", "stable", "tid", "side", "px", "sz
 
 # -- the rules and the queries shared with export ---------------------------------------------------
 
-def stream(session, query, chunk_rows: int = CHUNK_ROWS):
-    """The rows of ``query`` in lists of up to ``chunk_rows``, streamed from the server."""
-    result = session.execute(query.execution_options(yield_per=chunk_rows))
+# The arrow type of every stored column that is not fixed point (those are float64, see ``SCALES``).
+ARROW_TYPES = {
+    "id": pa.int64(), "coin_id": pa.int32(), "tid": pa.int64(), "server_time": pa.int64(),
+    "local_recv_time": pa.int64(), "connection_id": pa.int32(), "bid_n": pa.int32(), "ask_n": pa.int32(),
+    "side": pa.string(), "hash": pa.string(), "buyer": pa.string(), "seller": pa.string(),
+}
+
+
+def column_chunks(session, query, columns: list[str], chunk_rows: int = CHUNK_ROWS) -> Iterator[dict[str, pa.Array]]:
+    """``query`` streamed from the server in chunks of up to ``chunk_rows`` rows, one arrow array per
+    selected column (``columns`` name them in order): fixed-point columns (``SCALES``) as float64 in
+    normal units, nulls kept."""
+    result = session.connection().execute(query.execution_options(stream_results=True, yield_per=chunk_rows))
     while rows := result.fetchmany(chunk_rows):
-        yield rows
+        yield {name: to_float_array(values, SCALES[name]) if name in SCALES else pa.array(values, ARROW_TYPES[name])
+               for name, values in zip(columns, zip(*rows))}
 
 
 def first_bbo_ids(session, conn_ids: Iterable[int], coin_ids: Iterable[int], hi_ms: int | None = None) -> set[int]:
@@ -110,8 +125,213 @@ def replay_flags(trades: pd.DataFrame, first_recv: pd.Series | None = None) -> p
     ``trades`` itself, which is right only when the frame holds each connection's whole data."""
     if first_recv is None:
         first_recv = trades.groupby(["connection_id", "coin"])["local_recv_time"].transform("min")
-    first = (trades["local_recv_time"] == first_recv).fillna(False).astype(bool)
-    return first & trades[list(AT_RECV)].isna().all(axis=1)
+    no_book = trades[list(AT_RECV)].isna().all(axis=1).to_numpy()
+    return pd.Series(_replay(trades["local_recv_time"].to_numpy(), first_recv.to_numpy(dtype="float64"), no_book),
+                     index=trades.index)
+
+
+def _replay(recv: np.ndarray, first_recv: np.ndarray, no_book: np.ndarray) -> np.ndarray:
+    """The two conditions of ``replay_flags`` on arrays (``first_recv`` is NaN where there is none)."""
+    return (recv == first_recv) & no_book
+
+
+def database_replay(session, columns: dict[str, pa.Array]) -> np.ndarray:
+    """``replay_flags`` of trades read from the database (any slice of their connections' data). ``columns``:
+    arrow arrays ``coin_id``, ``connection_id``, ``local_recv_time`` and the ``AT_RECV`` columns, as
+    ``column_chunks`` gives them."""
+    coin_ids, recv = _ints(columns["coin_id"]), _ints(columns["local_recv_time"])
+    conn = columns["connection_id"].fill_null(0).to_numpy(zero_copy_only=False).astype("int64")
+    no_book = np.logical_and.reduce([np.isnan(_numpy(columns[c])) for c in AT_RECV])
+    candidate = no_book & columns["connection_id"].is_valid().to_numpy(zero_copy_only=False)
+    pairs = set(zip(conn[candidate].tolist(), coin_ids[candidate].tolist()))
+    first = first_trade_recv(session, pairs, int(recv[candidate].max()) + CLOCK_SLACK_MS + 1 if pairs else 0)
+    first_recv = np.full(len(recv), np.nan)
+    for i in np.flatnonzero(candidate):
+        first_recv[i] = first.get((int(conn[i]), int(coin_ids[i])), np.nan)
+    return _replay(recv, first_recv, no_book)
+
+
+# -- sources: the database and export folders -------------------------------------------------------
+# Each answers the same questions in the same terms; the frames are built from the answers below.
+
+def _unknown(names: list[str], known) -> None:
+    missing = [n for n in names if n not in known]
+    if missing:
+        raise ValueError(f"unknown coin(s): {', '.join(map(repr, missing))}")
+
+
+def _coin_ids(session, names: list[str]) -> dict[str, int]:
+    """name -> asset id, in name order; a perp wins over a same-named spot asset. ValueError names unknown coins."""
+    found: dict[str, int] = {}
+    for name, coin_id, kind in session.execute(
+            select(Asset.name, Asset.id, Asset.asset_type).where(Asset.name.in_(names))):
+        if name not in found or kind != "spot":
+            found[name] = coin_id
+    _unknown(names, found)
+    return {n: found[n] for n in sorted(names)}
+
+
+def _read(session, query, columns: list[str]) -> dict[str, pa.Array]:
+    """``query`` streamed into one arrow array per column (see ``column_chunks``)."""
+    parts = list(column_chunks(session, query, columns))
+    return {name: pa.chunked_array([p[name] for p in parts], pa.float64() if name in SCALES else ARROW_TYPES[name])
+            .combine_chunks() for name in columns}
+
+
+def _ints(values: pa.Array) -> np.ndarray:
+    return values.cast(pa.int64()).to_numpy(zero_copy_only=False)
+
+
+def _numpy(values: pa.Array) -> np.ndarray:
+    return values.to_numpy(zero_copy_only=False)
+
+
+def _nullable_ints(values: pa.Array) -> pd.arrays.IntegerArray:
+    values = values.cast(pa.int64())
+    return pd.arrays.IntegerArray(values.fill_null(0).to_numpy(zero_copy_only=False),
+                                  values.is_null().to_numpy(zero_copy_only=False))
+
+
+class _Database:
+    def __init__(self, factory: sessionmaker):
+        self.factory = factory
+
+    def __enter__(self):
+        self.session = self.factory()
+        return self
+
+    def __exit__(self, *exc):
+        self.session.close()
+
+    def bbo(self, names: list[str], lo: int, hi: int) -> dict:
+        cols = ["id", "coin_id", "server_time", "local_recv_time", "connection_id",
+                "bid_px", "bid_sz", "bid_n", "ask_px", "ask_sz", "ask_n"]
+        ids = _coin_ids(self.session, names)
+        got = _read(self.session, select(*(getattr(Bbo, c) for c in cols))
+                    .where(Bbo.coin_id.in_(list(ids.values())), Bbo.server_time >= lo, Bbo.server_time < hi)
+                    .order_by(Bbo.coin_id, Bbo.server_time, Bbo.id), cols)
+        conn = _nullable_ints(got["connection_id"])
+        seeds = first_bbo_ids(self.session, {int(c) for c in conn.dropna()}, ids.values(), hi)
+        return {**got, "ms": _ints(got["server_time"]), "recv": _ints(got["local_recv_time"]),
+                "coin": _lookup(_ints(got["coin_id"]), {i: n for n, i in ids.items()}),
+                "seed": np.isin(_ints(got["id"]), np.fromiter(seeds, "int64", len(seeds)))}
+
+    def trades(self, names: list[str], lo: int, hi: int) -> dict:
+        cols = ["coin_id", "tid", "server_time", "local_recv_time", "connection_id", "side", "px", "sz",
+                "hash", "buyer", "seller", *AT_RECV]
+        ids = _coin_ids(self.session, names)
+        got = _read(self.session, select(*(getattr(Trade, c) for c in cols))
+                    .where(Trade.coin_id.in_(list(ids.values())), Trade.server_time >= lo, Trade.server_time < hi)
+                    .order_by(Trade.coin_id, Trade.server_time, Trade.tid), cols)
+        return {**got, "ms": _ints(got["server_time"]), "recv": _ints(got["local_recv_time"]),
+                "coin": _lookup(_ints(got["coin_id"]), {i: n for n, i in ids.items()}),
+                "replay": database_replay(self.session, got)}
+
+    def stables(self, names: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+        """(coin -> the stablecoin it is priced in, non-USDC stablecoin -> its spot pair vs USDC)."""
+        stables = _stable_map()
+        return {n: stables.stable_of(n) for n in names}, stables.pair_of
+
+    def pair_quotes(self, pair: str, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray] | None:
+        """(time ms, mid) of the pair's bbo rows: the last one before ``lo``, then those in ``[lo, hi)``;
+        None if the pair was never collected."""
+        pair_id = self.session.scalar(select(Asset.id).where(Asset.name == pair, Asset.asset_type == "spot"))
+        if pair_id is None:
+            return None
+        cols = ["server_time", "bid_px", "ask_px"]
+        last_before = (select(Bbo.server_time, Bbo.bid_px, Bbo.ask_px)
+                       .where(Bbo.coin_id == pair_id, Bbo.server_time < lo)
+                       .order_by(Bbo.server_time.desc(), Bbo.id.desc()).limit(1))
+        inside = (select(Bbo.server_time, Bbo.bid_px, Bbo.ask_px)
+                  .where(Bbo.coin_id == pair_id, Bbo.server_time >= lo, Bbo.server_time < hi)
+                  .order_by(Bbo.server_time, Bbo.id))
+        quotes = [_read(self.session, q, cols) for q in (last_before, inside)]
+        return (np.concatenate([_ints(q["server_time"]) for q in quotes]),
+                np.concatenate([(_numpy(q["bid_px"]) + _numpy(q["ask_px"])) / 2 for q in quotes]))
+
+    def intervals(self, names: list[str], lo: int, top: int) -> dict[tuple[str, str], list[tuple[int, int]]]:
+        """(coin, channel) -> the merged intervals inside ``[lo, top)`` during which it was being collected."""
+        ids = _coin_ids(self.session, names)
+        if top <= lo:
+            return {}
+        now = _now()
+        found = subscription_intervals(self.session, scope_range(self.session, lo, top, now), ids.values(), now,
+                                       (lo, top))
+        name_of = {i: n for n, i in ids.items()}
+        return {(name_of[coin_id], channel): spans for (coin_id, channel), spans in found.items()}
+
+
+class _Folder:
+    """An export folder: bbo.parquet, trades.parquet, coverage.csv, coins.csv (old folders have no ``replay``)."""
+
+    def __init__(self, path: Path):
+        if not (path / "coins.csv").is_file():
+            raise ValueError(f"{path} is not an export folder (no coins.csv there; unzip an archive first)")
+        self.path = path
+        with open(path / "coins.csv", newline="", encoding="utf-8") as f:
+            self.coins = {row["coin"]: row for row in csv.DictReader(f)}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def _table(self, file: str, names: list[str], lo: int | None = None, hi: int | None = None, columns=None):
+        """The rows of ``names`` (and, with ``lo``/``hi``, with ``lo <= server_time < hi``) as a dict of arrays."""
+        import pyarrow.parquet as pq
+        _unknown(names, self.coins)
+        filters = [("coin", "in", names)]
+        if lo is not None:
+            filters += [("server_time", ">=", lo), ("server_time", "<", hi)]
+        table = pq.read_table(self.path / file, columns=columns, filters=filters)
+        return {name: table[name].combine_chunks() for name in table.column_names}
+
+    def bbo(self, names: list[str], lo: int, hi: int) -> dict:
+        got = self._table("bbo.parquet", names, lo, hi)
+        return {**got, "ms": _ints(got["server_time"]), "recv": _ints(got["local_recv_time"]),
+                "coin": got["coin"], "seed": _numpy(got["is_snapshot"])}
+
+    def trades(self, names: list[str], lo: int, hi: int) -> dict:
+        import pyarrow.parquet as pq
+        old = "replay" not in pq.read_schema(self.path / "trades.parquet").names
+        got = self._table("trades.parquet", names, *((None, None) if old else (lo, hi)))
+        ms = _ints(got["server_time"])
+        if old:      # the rule over the folder's trades of these coins, then the window
+            book = pd.DataFrame({"connection_id": _nullable_ints(got["connection_id"]), "coin": _numpy(got["coin"]),
+                                 "local_recv_time": _ints(got["local_recv_time"]),
+                                 **{c: _numpy(got[c]) for c in AT_RECV}})
+            got["replay"] = pa.array(replay_flags(book).to_numpy())
+            keep = (ms >= lo) & (ms < hi)
+            got, ms = {name: array.filter(pa.array(keep)) for name, array in got.items()}, ms[keep]
+        return {**got, "ms": ms, "recv": _ints(got["local_recv_time"]), "replay": _numpy(got["replay"])}
+
+    def stables(self, names: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+        """As ``_Database.stables``, from coins.csv: a blank cell is an unknown stablecoin ("?"), a spot pair's
+        cell reads "USDH/USDC" (priced in USDC)."""
+        _unknown(names, self.coins)
+        cell = {coin: row["stablecoin"] for coin, row in self.coins.items()}
+        return ({n: cell[n].split("/")[-1] or "?" for n in names},
+                {c.split("/")[0]: coin for coin, c in cell.items() if "/" in c})
+
+    def pair_quotes(self, pair: str, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray] | None:
+        if pair not in self.coins:
+            return None
+        got = self._table("bbo.parquet", [pair], 0, hi, ["server_time", "bid_px", "ask_px"])
+        t = _ints(got["server_time"])
+        mid = (_numpy(got["bid_px"]) + _numpy(got["ask_px"])) / 2
+        keep = np.concatenate([np.flatnonzero(t < lo)[-1:], np.flatnonzero(t >= lo)])
+        return t[keep], mid[keep]
+
+    def intervals(self, names: list[str], lo: int, top: int) -> dict[tuple[str, str], list[tuple[int, int]]]:
+        _unknown(names, self.coins)
+        raw: dict[tuple[str, str], list[tuple[int, int]]] = {}
+        with open(self.path / "coverage.csv", newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                begin, end = max(int(row["start_ms"]), lo), min(int(row["end_ms"]), top)
+                if row["coin"] in names and begin < end:
+                    raw.setdefault((row["coin"], row["channel"]), []).append((begin, end))
+        return {key: merge_intervals(spans) for key, spans in raw.items()}
 
 
 # -- loading --------------------------------------------------------------------------------------
@@ -129,12 +349,12 @@ def _stable_map() -> StableMap:
     return load_stablecoins(default_client())
 
 
-def _factory(source) -> sessionmaker:
+def _source(source) -> _Database | _Folder:
     if source is None:
-        return _default_factory()
+        return _Database(_default_factory())
     if isinstance(source, (str, os.PathLike)):
-        raise NotImplementedError("export folders cannot be read yet; use the database (source=None)")
-    return source
+        return _Folder(Path(source))
+    return _Database(source)
 
 
 def _now() -> int:
@@ -153,46 +373,6 @@ def _range(start, end) -> tuple[int, int]:
     if hi <= lo:
         raise ValueError(f"the end ({end!r}) must be after the start ({start!r})")
     return lo, hi
-
-
-def _coin_ids(session, names: list[str]) -> dict[str, int]:
-    """name -> asset id, in name order; a perp wins over a same-named spot asset. ValueError names unknown coins."""
-    found: dict[str, int] = {}
-    for name, coin_id, kind in session.execute(
-            select(Asset.name, Asset.id, Asset.asset_type).where(Asset.name.in_(names))):
-        if name not in found or kind != "spot":
-            found[name] = coin_id
-    missing = [n for n in names if n not in found]
-    if missing:
-        raise ValueError(f"unknown coin(s): {', '.join(map(repr, missing))}")
-    return {n: found[n] for n in sorted(names)}
-
-
-def _read(session, query, columns: list[str]) -> dict[str, np.ndarray | pa.Array]:
-    """``query`` streamed into one array per column (``columns`` name the selected columns in order):
-    fixed-point columns (``SCALES``) as float64 in normal units, the others as arrow arrays (nulls kept)."""
-    parts: list[list] = [[] for _ in columns]
-    for rows in stream(session, query):
-        for name, part, values in zip(columns, parts, zip(*rows)):
-            part.append(to_float(values, SCALES[name]) if name in SCALES else pa.array(values))
-    out: dict[str, np.ndarray | pa.Array] = {}
-    for name, part in zip(columns, parts):
-        if name in SCALES:
-            out[name] = np.concatenate(part) if part else np.empty(0)
-        else:       # a chunk of nulls only has the null type
-            kind = next((a.type for a in part if a.type != pa.null()), pa.int64())
-            out[name] = pa.concat_arrays([a.cast(kind) for a in part]) if part else pa.array([], kind)
-    return out
-
-
-def _ints(values: pa.Array) -> np.ndarray:
-    return values.cast(pa.int64()).to_numpy(zero_copy_only=False)
-
-
-def _nullable_ints(values: pa.Array) -> pd.arrays.IntegerArray:
-    values = values.cast(pa.int64())
-    return pd.arrays.IntegerArray(values.fill_null(0).to_numpy(zero_copy_only=False),
-                                  values.is_null().to_numpy(zero_copy_only=False))
 
 
 def _times(ms: np.ndarray) -> pd.DatetimeIndex:
@@ -222,40 +402,27 @@ def _interval_of(ms: np.ndarray, intervals: list[tuple[int, int]]) -> np.ndarray
     return np.where((i >= 0) & (ms < ends[np.maximum(i, 0)]), i, -1)
 
 
-def _with_usdc_rate(session, df: pd.DataFrame, ms: np.ndarray, stables: StableMap, names: Iterable[str],
+def _with_usdc_rate(src, df: pd.DataFrame, ms: np.ndarray, stables: set[str], pair_of: dict[str, str],
                     lo: int, hi: int) -> pd.DataFrame:
-    """Adds ``usdc_rate`` when one of ``names`` is not priced in USDC (see ``load_bbo``)."""
-    wanted = {stables.stable_of(n) for n in names} - {USDC}
+    """Adds ``usdc_rate`` when one of the loaded coins is not priced in USDC (see ``load_bbo``)."""
+    wanted = stables - {USDC}
     if not wanted:
         return df
     stable = df["stable"].to_numpy()
     rate = np.where(stable == USDC, 1.0, np.nan)
-    now = _now()
     for coin in sorted(wanted):
         rows = np.flatnonzero(stable == coin)
-        pair = stables.pair_of.get(coin)
-        pair_id = None if pair is None or not len(rows) else session.scalar(
-            select(Asset.id).where(Asset.name == pair, Asset.asset_type == "spot"))
-        if pair_id is None:
+        pair = pair_of.get(coin)
+        quotes = None if pair is None or not len(rows) else src.pair_quotes(pair, lo, hi)
+        if quotes is None:
             continue
-        cols = ["server_time", "bid_px", "ask_px"]
-        last_before = (select(Bbo.server_time, Bbo.bid_px, Bbo.ask_px)
-                       .where(Bbo.coin_id == pair_id, Bbo.server_time < lo)
-                       .order_by(Bbo.server_time.desc(), Bbo.id.desc()).limit(1))
-        inside = (select(Bbo.server_time, Bbo.bid_px, Bbo.ask_px)
-                  .where(Bbo.coin_id == pair_id, Bbo.server_time >= lo, Bbo.server_time < hi)
-                  .order_by(Bbo.server_time, Bbo.id))
-        quotes = [_read(session, q, cols) for q in (last_before, inside)]
-        pair_t = np.concatenate([_ints(q["server_time"]) for q in quotes])
-        right = pd.DataFrame({"t": pair_t, "pair_t": pair_t,
-                              "rate": np.concatenate([(q["bid_px"] + q["ask_px"]) / 2 for q in quotes])})
+        pair_t, pair_mid = quotes
+        right = pd.DataFrame({"t": pair_t, "pair_t": pair_t, "rate": pair_mid})
         left = pd.DataFrame({"t": ms[rows], "row": rows}).sort_values("t", kind="stable")
         matched = pd.merge_asof(left, right, on="t", direction="backward", allow_exact_matches=True)
         # The pair row must lie in the same covered stretch as the row: never a mid from before a pair gap.
         first = min(lo, int(pair_t[0])) if len(pair_t) else lo
-        top = min(hi, now)
-        covered = [] if top <= first else subscription_intervals(
-            session, scope_range(session, first, top, now), [pair_id], now, (first, top)).get((pair_id, "bbo"), [])
+        covered = src.intervals([pair], first, min(hi, _now())).get((pair, "bbo"), [])
         at_row = _interval_of(matched["t"].to_numpy(), covered)
         at_pair = _interval_of(matched["pair_t"].fillna(-1).to_numpy("int64"), covered)
         same = (at_row >= 0) & (at_row == at_pair)
@@ -263,14 +430,14 @@ def _with_usdc_rate(session, df: pd.DataFrame, ms: np.ndarray, stables: StableMa
     return df.assign(usdc_rate=rate)
 
 
-def _finish(session, df: pd.DataFrame, ms: np.ndarray, names: list[str], lo: int, hi: int,
+def _finish(src, df: pd.DataFrame, ms: np.ndarray, names: list[str], lo: int, hi: int,
             columns: list[str]) -> pd.DataFrame:
     """Sort by coin (stable: rows arrive in time order per coin), add ``stable`` and ``usdc_rate``."""
     order = np.argsort(df["coin"].to_numpy().astype(str), kind="stable")
     df, ms = df.iloc[order].reset_index(drop=True), ms[order]
-    stables = _stable_map()
-    df["stable"] = _lookup(df["coin"].to_numpy(), {n: stables.stable_of(n) for n in names})
-    df = _with_usdc_rate(session, df, ms, stables, names, lo, hi)
+    stable_of, pair_of = src.stables(names)
+    df["stable"] = _lookup(df["coin"].to_numpy(), stable_of)
+    df = _with_usdc_rate(src, df, ms, set(stable_of.values()), pair_of, lo, hi)
     return df[columns + [c for c in ("usdc_rate",) if c in df]]
 
 
@@ -292,27 +459,17 @@ def load_bbo(coins: str | Sequence[str], start, end, *, source=None) -> pd.DataF
     (never guessed). The coin -> stablecoin map comes from the Hyperliquid API, once per process."""
     lo, hi = _range(start, end)
     names = _names(coins)
-    cols = ["id", "coin_id", "server_time", "local_recv_time", "connection_id",
-            "bid_px", "bid_sz", "bid_n", "ask_px", "ask_sz", "ask_n"]
-    with _factory(source)() as session:
-        ids = _coin_ids(session, names)
-        got = _read(session, select(*(getattr(Bbo, c) for c in cols))
-                    .where(Bbo.coin_id.in_(list(ids.values())), Bbo.server_time >= lo, Bbo.server_time < hi)
-                    .order_by(Bbo.coin_id, Bbo.server_time, Bbo.id), cols)
-        conn = _nullable_ints(got["connection_id"])
-        seeds = first_bbo_ids(session, {int(c) for c in conn.dropna()}, ids.values(), hi)
-        name_of = {i: n for n, i in ids.items()}
-        ms = _ints(got["server_time"])
+    with _source(source) as src:
+        got = src.bbo(names, lo, hi)
+        bid_px, ask_px = _numpy(got["bid_px"]), _numpy(got["ask_px"])
         df = pd.DataFrame({
-            "time": _times(ms), "recv_time": _times(_ints(got["local_recv_time"])),
-            "coin": _lookup(_ints(got["coin_id"]), name_of),
-            "bid_px": got["bid_px"], "bid_sz": got["bid_sz"], "bid_n": _nullable_ints(got["bid_n"]),
-            "ask_px": got["ask_px"], "ask_sz": got["ask_sz"], "ask_n": _nullable_ints(got["ask_n"]),
-            "mid": (got["bid_px"] + got["ask_px"]) / 2, "spread": got["ask_px"] - got["bid_px"],
-            "seed": np.isin(_ints(got["id"]), np.fromiter(seeds, "int64", len(seeds))),
-            "connection_id": conn,
+            "time": _times(got["ms"]), "recv_time": _times(got["recv"]), "coin": _objects(got["coin"]),
+            "bid_px": bid_px, "bid_sz": _numpy(got["bid_sz"]), "bid_n": _nullable_ints(got["bid_n"]),
+            "ask_px": ask_px, "ask_sz": _numpy(got["ask_sz"]), "ask_n": _nullable_ints(got["ask_n"]),
+            "mid": (bid_px + ask_px) / 2, "spread": ask_px - bid_px, "seed": got["seed"],
+            "connection_id": _nullable_ints(got["connection_id"]),
         })
-        return _finish(session, df, ms, names, lo, hi, BBO_COLUMNS)
+        return _finish(src, df, got["ms"], names, lo, hi, BBO_COLUMNS)
 
 
 def load_trades(coins: str | Sequence[str], start, end, *, source=None) -> pd.DataFrame:
@@ -329,31 +486,15 @@ def load_trades(coins: str | Sequence[str], start, end, *, source=None) -> pd.Da
     first message that arrives before any book on the connection is flagged too (rare)."""
     lo, hi = _range(start, end)
     names = _names(coins)
-    cols = ["coin_id", "tid", "server_time", "local_recv_time", "connection_id", "side", "px", "sz",
-            "hash", "buyer", "seller", *AT_RECV]
-    with _factory(source)() as session:
-        ids = _coin_ids(session, names)
-        got = _read(session, select(*(getattr(Trade, c) for c in cols))
-                    .where(Trade.coin_id.in_(list(ids.values())), Trade.server_time >= lo, Trade.server_time < hi)
-                    .order_by(Trade.coin_id, Trade.server_time, Trade.tid), cols)
-        coin_ids, recv, conn = _ints(got["coin_id"]), _ints(got["local_recv_time"]), _nullable_ints(got["connection_id"])
-        name_of = {i: n for n, i in ids.items()}
-        book = pd.DataFrame({"connection_id": conn, "coin": coin_ids, "local_recv_time": recv,
-                             **{c: got[c] for c in AT_RECV}})
-        candidate = (book[list(AT_RECV)].isna().all(axis=1) & book["connection_id"].notna()).to_numpy()
-        pairs = set(zip(conn[candidate].astype("int64").tolist(), coin_ids[candidate].tolist()))
-        first = first_trade_recv(session, pairs, int(recv[candidate].max()) + CLOCK_SLACK_MS + 1 if pairs else 0)
-        first_recv = np.full(len(book), np.nan)
-        for i in np.flatnonzero(candidate):
-            first_recv[i] = first.get((int(conn[i]), int(coin_ids[i])), np.nan)
-        ms = _ints(got["server_time"])
+    with _source(source) as src:
+        got = src.trades(names, lo, hi)
         df = pd.DataFrame({
-            "time": _times(ms), "recv_time": _times(recv), "coin": _lookup(coin_ids, name_of),
-            "tid": _ints(got["tid"]), "side": _objects(got["side"]), "px": got["px"], "sz": got["sz"],
-            "replay": replay_flags(book, pd.Series(first_recv)).to_numpy(), "connection_id": conn,
+            "time": _times(got["ms"]), "recv_time": _times(got["recv"]), "coin": _objects(got["coin"]),
+            "tid": _ints(got["tid"]), "side": _objects(got["side"]), "px": _numpy(got["px"]), "sz": _numpy(got["sz"]),
+            "replay": got["replay"], "connection_id": _nullable_ints(got["connection_id"]),
             **{c: _objects(got[c]) for c in ("hash", "buyer", "seller")},
         })
-        return _finish(session, df, ms, names, lo, hi, TRADE_COLUMNS)
+        return _finish(src, df, got["ms"], names, lo, hi, TRADE_COLUMNS)
 
 
 def _spans(coins, start, end, channel: str | None, source, complement: bool) -> pd.DataFrame:
@@ -361,15 +502,12 @@ def _spans(coins, start, end, channel: str | None, source, complement: bool) -> 
     names = _names(coins)
     if channel is not None and channel not in CHANNELS:
         raise ValueError(f"channel must be one of {', '.join(CHANNELS)}, not {channel!r}")
-    now = _now()
-    top = min(hi, now)
-    with _factory(source)() as session:
-        ids = _coin_ids(session, names)
-        found = {} if top <= lo else subscription_intervals(
-            session, scope_range(session, lo, top, now), ids.values(), now, (lo, top))
-    rows = [(name, ch, s, e) for name, coin_id in ids.items() for ch in ([channel] if channel else CHANNELS)
-            for s, e in (gaps(found.get((coin_id, ch), []), lo, top) if complement and top > lo
-                         else found.get((coin_id, ch), []))]
+    top = min(hi, _now())
+    with _source(source) as src:
+        found = src.intervals(names, lo, top)
+    rows = [(name, ch, s, e) for name in sorted(names) for ch in ([channel] if channel else CHANNELS)
+            for s, e in (gaps(found.get((name, ch), []), lo, top) if complement and top > lo
+                         else found.get((name, ch), []))]
     cols = list(zip(*rows)) or [(), (), (), ()]
     return pd.DataFrame({"coin": _objects(cols[0]), "channel": _objects(cols[1]),
                          "start": _times(np.array(cols[2], dtype="int64")),
