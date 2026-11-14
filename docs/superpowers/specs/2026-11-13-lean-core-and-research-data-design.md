@@ -159,6 +159,12 @@ In, per the core audit:
   1e8 can pass as exact on the finer 1e-8 storage grid). A value further off the coin's grid but
   representable at 1e-8 is stored unchanged with a once-per-coin warning, never dropped; anything else
   is rejected as today. Stored rows are not rewritten.
+- Laptop sleep (owner's decision 2026-11-14, after the 48 h run lost 4.5 h and 6 h to Modern Standby):
+  the collector holds a Windows keep-awake request (`SetThreadExecutionState`) while collecting (stops
+  idle sleep, not lid or sleep button), and after a long freeze logs one clear "system was asleep or
+  frozen for X" line instead of a burst of catch-up status lines. `doctor.ps1` fails, rather than
+  silently passing, when a laptop's lid action cannot be read or would sleep, and the runbook gets a
+  hands-on lid-close test.
 - Tracker: one insert helper, one close-connection helper, one end-run helper (`close_stale` reuses
   them); truncate `runs.notes` and `end_detail` once, at the tracker.
 - Remove the impossible Ctrl+C-on-the-websocket-thread branches.
