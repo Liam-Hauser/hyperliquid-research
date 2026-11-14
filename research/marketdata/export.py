@@ -142,8 +142,9 @@ def export_range(session_factory, start_ms: int, end_ms: int, out_dir: str | Pat
     """Write every row with ``start_ms <= server_time < end_ms`` of every run overlapping that range.
 
     Refused (ValueError) when ``end_ms <= start_ms``, when no connection overlaps the range, or when an
-    overlapping run is still active. A run that was never closed (a crash) ends at its last stored row. Without ``selection_file``
-    the earliest run's log supplies the 24 h volumes. Other options as `export_run`."""
+    overlapping run is still active. A run that was never closed (a crash) ends at its last
+    stored row. Without ``selection_file`` the earliest run's log supplies the 24 h volumes. Other options as
+    `export_run`."""
     if end_ms <= start_ms:
         raise ValueError(f"the end ({_utc(end_ms)}) must be after the start ({_utc(start_ms)})")
     now = _now(now_ms)

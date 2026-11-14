@@ -9,7 +9,11 @@
 anything ``parse_time`` accepts (naive times are UTC), and the range is ``[start, end)`` on exchange time.
 ``source`` is None (the database in MARKET_DATA_DATABASE_URL), a path to an export folder (see
 ``research.marketdata.export``; zip archives must be unzipped first) or a SQLAlchemy session factory; all
-three give the same frames for the same data.
+three give the same frames for the same data, with one exception: an old export folder (``trades.parquet``
+without a ``replay`` column) derives ``replay`` from the folder's own rows, so it can differ from the
+database when a windowed export cut off a connection's first trades message; and reading it loads every
+row of the requested coins from ``trades.parquet`` before windowing (memory is not bounded by the returned
+frame there).
 
 Times are ``datetime64[ns, UTC]``; prices and sizes float64 in normal units (stored as exact 1e-8 fixed
 point; the float is the nearest double); a missing book side is NaN. Prices are in the coin's own
@@ -30,6 +34,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import sessionmaker
 
@@ -131,7 +136,8 @@ def replay_flags(trades: pd.DataFrame, first_recv: pd.Series | None = None) -> p
 
 
 def _replay(recv: np.ndarray, first_recv: np.ndarray, no_book: np.ndarray) -> np.ndarray:
-    """The two conditions of ``replay_flags`` on arrays (``first_recv`` is NaN where there is none)."""
+    """The two conditions of ``replay_flags`` on arrays (``first_recv`` is NaN where there is none). Both
+    callers must derive ``no_book`` from ``AT_RECV``."""
     return (recv == first_recv) & no_book
 
 
@@ -279,7 +285,6 @@ class _Folder:
 
     def _table(self, file: str, names: list[str], lo: int | None = None, hi: int | None = None, columns=None):
         """The rows of ``names`` (and, with ``lo``/``hi``, with ``lo <= server_time < hi``) as a dict of arrays."""
-        import pyarrow.parquet as pq
         _unknown(names, self.coins)
         filters = [("coin", "in", names)]
         if lo is not None:
@@ -293,11 +298,11 @@ class _Folder:
                 "coin": got["coin"], "seed": _numpy(got["is_snapshot"])}
 
     def trades(self, names: list[str], lo: int, hi: int) -> dict:
-        import pyarrow.parquet as pq
         old = "replay" not in pq.read_schema(self.path / "trades.parquet").names
         got = self._table("trades.parquet", names, *((None, None) if old else (lo, hi)))
         ms = _ints(got["server_time"])
-        if old:      # the rule over the folder's trades of these coins, then the window
+        if old:      # the rule over the folder's own rows of these coins (every row is read, then windowed):
+            #           a windowed export that cut off a connection's first message can differ from the database
             book = pd.DataFrame({"connection_id": _nullable_ints(got["connection_id"]), "coin": _numpy(got["coin"]),
                                  "local_recv_time": _ints(got["local_recv_time"]),
                                  **{c: _numpy(got[c]) for c in AT_RECV}})
@@ -483,7 +488,10 @@ def load_trades(coins: str | Sequence[str], start, end, *, source=None) -> pd.Da
     hours. The rule (see ``replay_flags``): the trade is in the first trades message stored for its
     (connection_id, coin) over the connection's whole data (its local_recv_time is that pair's minimum), and
     its mid_at_recv, best_bid_at_recv and best_ask_at_recv are all null. Known limit: a live trade in that
-    first message that arrives before any book on the connection is flagged too (rare)."""
+    first message that arrives before any book on the connection is flagged too (rare). From an old export
+    folder (no ``replay`` column) it is derived from the folder's own rows instead, which differs from the
+    database when a windowed export cut off a connection's first message; that read also loads every row
+    of the requested coins before windowing."""
     lo, hi = _range(start, end)
     names = _names(coins)
     with _source(source) as src:

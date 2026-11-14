@@ -306,7 +306,10 @@ gaps = load_gaps("BTC", "2026-11-13", "2026-11-14")        # when nothing was be
 ```
 
 Pass `source="export/run_17"` to any of these to read an export folder instead of the database (same frames;
-old folders work too; unzip archives first).
+unzip archives first). Old folders (no `replay` column in `trades.parquet`) derive `replay` from the
+folder's own rows, so it can differ from the database when a windowed export cut off a connection's first
+message, and reading one loads all rows of the requested coins from `trades.parquet` before windowing (memory
+is not bounded by the returned frame).
 
 BBO rows are **change-only**: a row is stored only when the best bid/offer changes, so a quiet market has gaps
 between rows -- carry the last row forward to get the book at a given time; several rows can share a `server_time`

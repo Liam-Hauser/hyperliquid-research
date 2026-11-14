@@ -364,6 +364,8 @@ def test_folder_and_database_give_identical_frames(md_session, md_session_factor
 
 
 def test_old_export_folder_without_replay_loads_the_same(md_session, md_session_factory, tmp_path):
+    # The fixture is a full export (the window holds every connection's whole data); a windowed export that
+    # cut off a connection's first message can differ from the database for old folders (data.py docstring).
     import pyarrow.parquet as pq
     _export_world(md_session, md_session_factory, tmp_path / "out")
     path = tmp_path / "out" / "trades.parquet"
