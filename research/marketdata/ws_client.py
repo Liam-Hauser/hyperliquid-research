@@ -18,7 +18,7 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,31 +26,23 @@ import websocket
 
 WS_URL = "wss://api.hyperliquid.xyz/ws"
 
-DETAIL_MAX_CHARS = 128
 # A connection that lived longer than this resets the reconnect backoff.
 BACKOFF_RESET_AFTER_MS = 60_000
+
+_PING = json.dumps({"method": "ping"})
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class DisconnectInfo:
-    """Why a connection ended.
-
-    reason: close | error | timeout | shutdown
-    initiator: us | exchange | network
-    detail: free text, truncated to 128 chars
-    last_packet_ms: receipt time of the last packet on that connection, if any
-    """
+    """Why a connection ended (``reason`` and ``initiator`` take the values of the connections table
+    columns end_reason and ended_by); ``last_packet_ms`` is the receipt time of the last packet, if any."""
 
     reason: str
     initiator: str
     detail: str | None
     last_packet_ms: int | None
-
-    def __post_init__(self) -> None:
-        if self.detail is not None and len(self.detail) > DETAIL_MAX_CHARS:
-            object.__setattr__(self, "detail", self.detail[:DETAIL_MAX_CHARS])
 
 
 def create_socket(url: str, **kwargs: Any) -> Any:
@@ -79,7 +71,6 @@ class HyperliquidWsClient:
         on_disconnect: Callable[[DisconnectInfo], None] = _noop,
         ping_interval_s: float = 20.0,
         pong_timeout_s: float = 30.0,
-        ping_max_gap_s: float = 30.0,
         recv_poll_s: float = 1.0,
         connect_timeout_s: float = 10.0,
         backoff_initial_s: float = 1.0,
@@ -95,7 +86,6 @@ class HyperliquidWsClient:
         self._on_disconnect = on_disconnect
         self._ping_interval_ms = ping_interval_s * 1000
         self._pong_timeout_ms = pong_timeout_s * 1000
-        self._ping_max_gap_ms = ping_max_gap_s * 1000
         self._recv_poll_s = recv_poll_s
         self._connect_timeout_s = connect_timeout_s
         self._backoff_initial_s = backoff_initial_s
@@ -105,11 +95,12 @@ class HyperliquidWsClient:
         self._sleep = sleep
 
         self._lock = threading.Lock()
-        self._subscriptions: list[tuple[str, str]] = []  # guarded by _lock
-        self._pending: list[tuple[str, str]] = []  # guarded by _lock
+        # Insertion-ordered sets (dicts), all guarded by _lock.
+        self._subscriptions: dict[tuple[str, str], None] = {}
+        self._pending: list[tuple[str, str]] = []
         # Snapshot subscriptions: sent on every connection after the data subscriptions, without
         # an on_subscribed callback; the consumer unsubscribes on the live connection once served.
-        self._snapshot_subs: list[tuple[str, str]] = []  # guarded by _lock
+        self._snapshot_subs: dict[tuple[str, str], None] = {}
         self._pending_snapshots: list[tuple[str, str]] = []  # guarded by _lock
         self._pending_unsubs: list[tuple[str, str]] = []  # guarded by _lock; live connection only
         self._connections = 0
@@ -125,7 +116,7 @@ class HyperliquidWsClient:
         with self._lock:
             if key in self._subscriptions:
                 return
-            self._subscriptions.append(key)
+            self._subscriptions[key] = None
             self._pending.append(key)
 
     def subscribe_snapshot(self, channel: str, coin: str) -> None:
@@ -136,7 +127,7 @@ class HyperliquidWsClient:
         with self._lock:
             if key in self._snapshot_subs:
                 return
-            self._snapshot_subs.append(key)
+            self._snapshot_subs[key] = None
             self._pending_snapshots.append(key)
 
     def unsubscribe_current(self, channel: str, coin: str) -> None:
@@ -168,16 +159,14 @@ class HyperliquidWsClient:
     def _serve_one_connection(self, stop: threading.Event) -> tuple[DisconnectInfo, int] | None:
         """Run one connection to completion; None if it could not be opened."""
         # The handshake gets its own (longer) timeout; recv then polls every recv_poll_s.
+        sock = None
         try:
             sock = self._socket_factory(self._url, timeout=self._connect_timeout_s)
+            sock.settimeout(self._recv_poll_s)
         except Exception as exc:  # noqa: BLE001 - any connect failure is retried
             logger.warning("websocket connect to %s failed: %r", self._url, exc)
-            return None
-        try:
-            sock.settimeout(self._recv_poll_s)
-        except Exception as exc:  # noqa: BLE001 - treat like a failed connect
-            logger.warning("websocket settimeout failed: %r", exc)
-            self._close(sock)
+            if sock is not None:
+                self._close(sock)
             return None
 
         connected_ms = self._clock_ms()
@@ -193,13 +182,12 @@ class HyperliquidWsClient:
 
         last_packet_ms: int | None = None
         try:
-            self._send_subscriptions(sock, to_send)
+            self._send(sock, "subscribe", to_send, notify=True)
             self._send(sock, "subscribe", snapshots)
-            last_activity_ms = connected_ms
             # Hyperliquid closes a connection that has *sent* nothing for 60 s, however busy it is
-            # receiving, so a ping goes out at least every ping_max_gap_s on the data path as well.
-            last_ping_sent_ms = connected_ms
-            ping_sent_ms: int | None = None  # outstanding ping (dead-socket rule); any packet clears it
+            # receiving, so a ping goes out every ping_interval_s since the last one, busy or idle.
+            last_ping_ms = connected_ms
+            unanswered_ms: int | None = None  # first ping sent since the last packet (dead-socket rule)
             while True:
                 if stop.is_set():
                     info = DisconnectInfo("shutdown", "us", None, last_packet_ms)
@@ -209,42 +197,31 @@ class HyperliquidWsClient:
                         to_send, self._pending = self._pending, []
                         snapshots, self._pending_snapshots = self._pending_snapshots, []
                         unsubs, self._pending_unsubs = self._pending_unsubs, []
-                    self._send_subscriptions(sock, to_send)
+                    self._send(sock, "subscribe", to_send, notify=True)
                     self._send(sock, "subscribe", snapshots)
                     self._send(sock, "unsubscribe", unsubs)
                 try:
                     raw = sock.recv()
                 except websocket.WebSocketTimeoutException:
-                    now = self._clock_ms()
-                    if ping_sent_ms is not None:
-                        if now - ping_sent_ms >= self._pong_timeout_ms:
-                            info = DisconnectInfo(
-                                "timeout",
-                                "network",
-                                f"no packet for {self._pong_timeout_ms / 1000:g} s after ping",
-                                last_packet_ms,
-                            )
-                            break
-                    elif now - last_activity_ms >= self._ping_interval_ms:
-                        self._send_ping(sock)
-                        ping_sent_ms = last_ping_sent_ms = now
-                    if now - last_ping_sent_ms >= self._ping_max_gap_ms:
-                        self._send_ping(sock)
-                        last_ping_sent_ms = now
-                        if ping_sent_ms is None:
-                            ping_sent_ms = now
-                    continue
-                recv_ms = self._clock_ms()
+                    raw = None
+                now = self._clock_ms()
                 if raw == "":
                     # websocket-client returns "" when the server sends a close frame.
                     info = DisconnectInfo("close", "exchange", "close frame", last_packet_ms)
                     break
-                last_packet_ms = last_activity_ms = recv_ms
-                ping_sent_ms = None
-                self._dispatch(raw, recv_ms)
-                if recv_ms - last_ping_sent_ms >= self._ping_max_gap_ms:
-                    self._send_ping(sock)
-                    last_ping_sent_ms = ping_sent_ms = recv_ms
+                if raw is not None:
+                    last_packet_ms, unanswered_ms = now, None
+                    self._dispatch(raw, now)
+                elif unanswered_ms is not None and now - unanswered_ms >= self._pong_timeout_ms:
+                    info = DisconnectInfo(
+                        "timeout", "network",
+                        f"no packet for {self._pong_timeout_ms / 1000:g} s after ping", last_packet_ms)
+                    break
+                if now - last_ping_ms >= self._ping_interval_ms:
+                    sock.send(_PING)
+                    last_ping_ms = now
+                    if unanswered_ms is None:
+                        unanswered_ms = now
         except websocket.WebSocketConnectionClosedException as exc:
             info = DisconnectInfo("close", "exchange", repr(exc), last_packet_ms)
         except Exception as exc:  # noqa: BLE001 - any socket failure ends the connection
@@ -264,19 +241,11 @@ class HyperliquidWsClient:
             )
         return info, ended_ms - connected_ms
 
-    def _send_subscriptions(self, sock: Any, subs: list[tuple[str, str]]) -> None:
-        for channel, coin in subs:
-            sock.send(json.dumps({"method": "subscribe", "subscription": {"type": channel, "coin": coin}}))
-            self._safe_call("on_subscribed", self._on_subscribed, channel, coin, self._clock_ms())
-
-    @staticmethod
-    def _send_ping(sock: Any) -> None:
-        sock.send(json.dumps({"method": "ping"}))
-
-    @staticmethod
-    def _send(sock: Any, method: str, subs: list[tuple[str, str]]) -> None:
+    def _send(self, sock: Any, method: str, subs: Iterable[tuple[str, str]], notify: bool = False) -> None:
         for channel, coin in subs:
             sock.send(json.dumps({"method": method, "subscription": {"type": channel, "coin": coin}}))
+            if notify:
+                self._safe_call("on_subscribed", self._on_subscribed, channel, coin, self._clock_ms())
 
     def _dispatch(self, raw: str | bytes, recv_ms: int) -> None:
         try:

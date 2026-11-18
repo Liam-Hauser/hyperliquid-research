@@ -9,15 +9,11 @@ convention of the sibling market_making_hyperliquid `assets` model."""
 
 from __future__ import annotations
 
-import logging
-
 from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session
 
 from research.marketdata.schema import Asset
 from research.marketdata.coins import dex_of, is_spot
-
-logger = logging.getLogger(__name__)
 
 SPOT_INDEX_BASE = 10000
 HIP3_INDEX_BASE = 100000
@@ -57,42 +53,37 @@ class NoAvailableCoins(ValueError):
     """Every requested coin is unknown or delisted (a configuration problem, not a transient failure)."""
 
 
-def find_unavailable(client, coins: list[str]) -> tuple[list[str], list[str]]:
-    """(unknown, delisted) among ``coins`` against the live metadata; read-only, no database."""
-    by_name = _resolve(client, coins)
+def _unavailable(by_name: dict, coins: list[str]) -> tuple[list[str], list[str]]:
     unknown = [c for c in coins if c not in by_name]
     delisted = [c for c in coins if c in by_name and by_name[c][2].get("isDelisted", False)]
     return unknown, delisted
+
+
+def describe_unavailable(unknown: list[str], delisted: list[str]) -> str:
+    """The message for unavailable coins, e.g. ``unknown coins: X; delisted coins: Y`` (empty parts left out)."""
+    return "; ".join(f"{label} coins: {', '.join(names)}"
+                     for label, names in (("unknown", unknown), ("delisted", delisted)) if names)
+
+
+def find_unavailable(client, coins: list[str]) -> tuple[list[str], list[str]]:
+    """(unknown, delisted) among ``coins`` against the live metadata; read-only, no database."""
+    return _unavailable(_resolve(client, coins), coins)
 
 
 def sync_perp_assets(session: Session, client, coins: list[str], now_ms: int,
                      skip_unavailable: bool = False) -> dict[str, int]:
     """Upsert the given native and/or HIP-3 perps by (asset_type, name). Flushes, does not commit.
 
-    Unknown or delisted coins raise ValueError, unless ``skip_unavailable``: then they are logged at
-    WARNING by name and left out of the result (a restarted campaign keeps going without them);
-    it still raises if no coin is left."""
+    Unknown or delisted coins raise ValueError, unless ``skip_unavailable``: then they are left out of
+    the result (a restarted campaign keeps going without them; the collector names them and raises
+    NoAvailableCoins if none is left)."""
     by_name = _resolve(client, coins)
-
-    unknown = [c for c in coins if c not in by_name]
-    delisted = [c for c in coins if c in by_name and by_name[c][2].get("isDelisted", False)]
-    if skip_unavailable and (unknown or delisted):
-        if unknown:
-            logger.warning("skipping unknown coins: %s", ", ".join(unknown))
-        if delisted:
-            logger.warning("skipping delisted coins: %s", ", ".join(delisted))
+    unknown, delisted = _unavailable(by_name, coins)
+    if unknown or delisted:
+        if not skip_unavailable:
+            raise ValueError(describe_unavailable(unknown, delisted))
         dropped = {*unknown, *delisted}
         coins = [c for c in coins if c not in dropped]
-        if not coins:
-            raise NoAvailableCoins("no available coins left: "
-                             f"unknown: {', '.join(unknown) or '-'}; delisted: {', '.join(delisted) or '-'}")
-    elif unknown or delisted:
-        parts = []
-        if unknown:
-            parts.append(f"unknown coins: {', '.join(unknown)}")
-        if delisted:
-            parts.append(f"delisted coins: {', '.join(delisted)}")
-        raise ValueError("; ".join(parts))
 
     existing = {
         a.name: a
@@ -101,7 +92,6 @@ def sync_perp_assets(session: Session, client, coins: list[str], now_ms: int,
                 [(by_name[c][0], c) for c in coins]))
         ).scalars()
     }
-    result: dict[str, int] = {}
     for coin in coins:
         kind, index, entry = by_name[coin]
         only_isolated = bool(entry.get("onlyIsolated", False))
@@ -128,6 +118,4 @@ def sync_perp_assets(session: Session, client, coins: list[str], now_ms: int,
             asset.only_isolated = only_isolated
             asset.synced_at = now_ms
     session.flush()
-    for coin in coins:
-        result[coin] = existing[coin].id
-    return result
+    return {coin: existing[coin].id for coin in coins}

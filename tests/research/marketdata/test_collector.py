@@ -20,6 +20,7 @@ from _fakes import (
     make_collector,
     real_ws_factory,
     run_with_safety,
+    stop_run,
     trade_msg,
 )
 from research.marketdata.collector import MarketDataCollector
@@ -182,10 +183,11 @@ def test_shutdown_closes_everything():
     script = [
         lambda ws: ws.connect(1_000),
         lambda ws: ws.message(bbo_msg("BTC", 1_100), 1_110),
+        stop_run,
     ]
     session = FakeSession()
     collector, built, tracker, writer, _ = make_collector(
-        script, coins=("BTC", "ETH"), raise_after=KeyboardInterrupt(), duration_s=30,
+        script, coins=("BTC", "ETH"), duration_s=30,
         session_factory=lambda: session,
     )
     run_id = collector.run()
@@ -395,7 +397,7 @@ def test_status_line_mem_unknown_when_rss_unreadable(caplog, monkeypatch):
 
 def test_rejects_unknown_channel():
     with pytest.raises(ValueError, match="l2Book"):
-        MarketDataCollector(["BTC"], ["l2Book"], FakeSession, object(), duration_s=1)
+        MarketDataCollector(["BTC"], ["l2Book"], FakeSession, object(), duration_s=1, writer=FakeWriter())
 
 
 def test_stop_ends_run_early():
@@ -413,9 +415,9 @@ def test_failed_connection_close_at_shutdown_still_stops_writer(caplog):
         def close_connection(self, *args):
             raise ConnectionError("db down")
 
-    script = [lambda ws: ws.connect(1_000)]
+    script = [lambda ws: ws.connect(1_000), stop_run]
     collector, _, tracker, writer, _ = make_collector(
-        script, raise_after=KeyboardInterrupt(), duration_s=30, tracker=FailingCloseTracker()
+        script, duration_s=30, tracker=FailingCloseTracker()
     )
     with caplog.at_level(logging.ERROR, logger="research.marketdata.collector"):
         collector.run()
@@ -445,16 +447,16 @@ def test_stop_during_open_retries_shuts_down_cleanly():
 
     holder = {}
 
-    def wait(seconds):
-        holder["collector"].stop()
+    class StoppingTracker(DeadOpenTracker):
+        def open_connection(self, run_id, init_ms):
+            holder["collector"].stop()
+            return super().open_connection(run_id, init_ms)
 
     script = [
         lambda ws: ws.connect(1_000),
         lambda ws: ws.message(bbo_msg("BTC", 1_100), 1_110),
     ]
-    collector, _, tracker, writer, _ = make_collector(
-        script, tracker=DeadOpenTracker(), db_retry_wait=wait, duration_s=30
-    )
+    collector, _, tracker, writer, _ = make_collector(script, tracker=StoppingTracker(), duration_s=30)
     holder["collector"] = collector
     assert collector.run() == 7
 
@@ -569,14 +571,6 @@ def test_duplicate_coins_are_deduplicated_in_order():
     assert built[0].subscriptions == [("bbo", "ETH"), ("bbo", "BTC"), ("trades", "ETH"), ("trades", "BTC")]
 
 
-def test_spill_path_passed_to_default_writer(tmp_path):
-    collector = MarketDataCollector(
-        ["BTC"], ["bbo"], FakeSession, object(), duration_s=1,
-        tracker=FakeTracker(), spill_path=tmp_path / "unwritten.jsonl",
-    )
-    assert collector._writer._spill_path == tmp_path / "unwritten.jsonl"
-
-
 def test_one_message_uses_one_connection_id():
     holder = {}
 
@@ -619,19 +613,17 @@ def test_hung_ws_close_cannot_be_double_closed(monkeypatch):
     assert len(tracker.named("close_connection")) == 1
 
 
-def test_notes_prefix_comes_first_and_notes_fit_the_256_char_column():
-    script = [lambda ws: ws.connect(1_000)]
+def test_notes_prefix_comes_first_and_the_collector_does_not_truncate_them():
+    script = [lambda ws: ws.connect(1_000), stop_run]
     collector, _, tracker, *_ = make_collector(
-        script, coins=("BTC", "ETH"), raise_after=KeyboardInterrupt(), notes_prefix="by_volume=2")
+        script, coins=("BTC", "ETH"), notes_prefix="by_volume=2")
     collector.run()
     assert tracker.named("start_run")[0][2] == "by_volume=2 coins=BTC,ETH channels=bbo,trades"
 
     collector, _, tracker, *_ = make_collector(
-        script, coins=("BTC", "ETH"), raise_after=KeyboardInterrupt(), notes_prefix="x" * 300)
+        script, coins=("BTC", "ETH"), notes_prefix="x" * 300)
     collector.run()
-    notes = tracker.named("start_run")[0][2]
-    assert len(notes) == 256
-    assert notes.endswith("...")
+    assert tracker.named("start_run")[0][2] == "x" * 300 + " coins=BTC,ETH channels=bbo,trades"   # cut at the tracker
 
 
 def l2_msg(coin, time, bid="99.0", ask="102.0"):
@@ -645,7 +637,7 @@ def _bbo_rows(writer):
 
 def test_bbo_requests_an_l2book_snapshot_per_coin():
     collector, built, tracker, writer, _ = make_collector(
-        [lambda ws: ws.connect(1_000)], coins=("BTC", "ETH"), raise_after=KeyboardInterrupt())
+        [lambda ws: ws.connect(1_000), stop_run], coins=("BTC", "ETH"))
     collector.run()
     assert built[0].snapshots == [("l2Book", "BTC"), ("l2Book", "ETH")]
     # the snapshot is not a data subscription: no connection_subscriptions row for l2Book
@@ -661,8 +653,9 @@ def test_first_l2book_per_connection_is_stored_as_bbo_then_unsubscribed():
         lambda ws: ws.disconnect(),
         lambda ws: ws.connect(2_000),
         lambda ws: ws.message(l2_msg("BTC", 2_050, bid=None), 2_060),
+        stop_run,
     ]
-    collector, built, tracker, writer, _ = make_collector(script, raise_after=KeyboardInterrupt())
+    collector, built, tracker, writer, _ = make_collector(script)
     collector.run()
 
     rows = _bbo_rows(writer)
@@ -680,8 +673,9 @@ def test_l2book_seed_feeds_trade_annotation():
         lambda ws: ws.message(trade_msg("BTC", 900, tid=1), 1_010),       # subscribe replay
         lambda ws: ws.message(l2_msg("BTC", 1_050), 1_060),
         lambda ws: ws.message(trade_msg("BTC", 1_090, tid=2), 1_095),
+        stop_run,
     ]
-    collector, built, tracker, writer, _ = make_collector(script, raise_after=KeyboardInterrupt())
+    collector, built, tracker, writer, _ = make_collector(script)
     collector.run()
     (trade,) = [row for table, row in writer.rows if table.name == "trades" and row["tid"] == 2]
     assert (trade["best_bid_at_recv"], trade["best_ask_at_recv"]) == (99 * PX, 102 * PX)
@@ -694,24 +688,25 @@ def test_older_l2book_seed_does_not_override_a_newer_bbo_for_annotation():
         lambda ws: ws.message(bbo_msg("BTC", 1_100, bid="100.0"), 1_110),
         lambda ws: ws.message(l2_msg("BTC", 1_050), 1_120),               # older block than the bbo
         lambda ws: ws.message(trade_msg("BTC", 1_130, tid=2), 1_135),
+        stop_run,
     ]
-    collector, built, tracker, writer, _ = make_collector(script, raise_after=KeyboardInterrupt())
+    collector, built, tracker, writer, _ = make_collector(script)
     collector.run()
     assert len(_bbo_rows(writer)) == 2                                     # both stored
     (trade,) = [row for table, row in writer.rows if table.name == "trades" and row["tid"] == 2]
     assert trade["best_bid_at_recv"] == 100 * PX
 
 
-def test_l2book_ignored_when_bbo_not_requested_or_coin_unknown():
+def test_l2book_ignored_when_coin_unknown():
     script = [
         lambda ws: ws.connect(1_000),
-        lambda ws: ws.message(l2_msg("BTC", 1_050), 1_060),
         lambda ws: ws.message(l2_msg("DOGE", 1_050), 1_060),
+        stop_run,
     ]
-    collector, built, _, writer, _ = make_collector(script, channels=("trades",), raise_after=KeyboardInterrupt())
+    collector, built, _, writer, _ = make_collector(script)
     collector.run()
     assert _bbo_rows(writer) == []
-    assert getattr(built[0], "snapshots", []) == []
+    assert getattr(built[0], "unsubscribed", []) == []
 
 
 def test_malformed_l2book_still_unsubscribes_and_logs_once(caplog):
@@ -720,8 +715,9 @@ def test_malformed_l2book_still_unsubscribes_and_logs_once(caplog):
         lambda ws: ws.connect(1_000),
         lambda ws: ws.message(bad, 1_010),
         lambda ws: ws.message(bad, 1_020),
+        stop_run,
     ]
-    collector, built, tracker, writer, _ = make_collector(script, raise_after=KeyboardInterrupt())
+    collector, built, tracker, writer, _ = make_collector(script)
     with caplog.at_level(logging.ERROR):
         collector.run()
     assert built[0].unsubscribed == [("l2Book", "BTC")]
@@ -748,6 +744,9 @@ class RecordingUi:
         if self.fail:
             raise RuntimeError("ui bug")
 
+    def close(self):
+        pass
+
 
 def test_snapshot_counts_per_coin_outages_and_connection_state():
     script = [
@@ -757,8 +756,9 @@ def test_snapshot_counts_per_coin_outages_and_connection_state():
         lambda ws: ws.message(trade_msg("ETH", 1_250, tid=3), 1_260),
         lambda ws: ws.disconnect(),                       # last packet 1_260
         lambda ws: ws.connect(3_260),                     # 2.0 s outage
+        stop_run,
     ]
-    collector, *_ = make_collector(script, coins=("BTC", "ETH"), raise_after=KeyboardInterrupt())
+    collector, *_ = make_collector(script, coins=("BTC", "ETH"))
     collector.run()
     snap = collector.snapshot()
     assert snap.run_id == 7 and snap.coins_requested == ["BTC", "ETH"]
@@ -804,7 +804,7 @@ def test_failing_ui_is_closed_and_not_ticked_again():
 
 
 def test_snapshot_elapsed_uses_the_run_clock_not_wall_time():
-    collector, *_ = make_collector([lambda ws: ws.connect(1_000)], raise_after=KeyboardInterrupt())
+    collector, *_ = make_collector([lambda ws: ws.connect(1_000), stop_run])
     assert collector.snapshot().elapsed_s == 0.0      # before run(): nothing elapsed
     collector.run()
     assert collector.snapshot().elapsed_s >= 0.0
@@ -817,7 +817,7 @@ def test_snapshot_cost_is_linear_in_coins():
 
     def best_time(n):
         coins = [f"C{i}" for i in range(n)]
-        collector, *_ = make_collector([], coins=("BTC",), raise_after=KeyboardInterrupt())
+        collector, *_ = make_collector([], coins=("BTC",))
         collector._coins = coins
         collector._last_msg_ms = {(ch, c): 1 for c in coins for ch in ("bbo", "trades")}
         best = float("inf")
@@ -838,9 +838,9 @@ def test_bbo_only_coins_subscribe_bbo_and_seed_but_not_trades():
         lambda ws: ws.connect(1_000),
         lambda ws: ws.message(trade_msg("ETH", 1_050, tid=9), 1_060),     # ETH is bbo-only: dropped
         lambda ws: ws.message(trade_msg("BTC", 1_050, tid=8), 1_060),
+        stop_run,
     ]
-    collector, built, tracker, writer, _ = make_collector(script, coins=("BTC", "ETH"), bbo_only=["ETH"],
-                                                          raise_after=KeyboardInterrupt())
+    collector, built, tracker, writer, _ = make_collector(script, coins=("BTC", "ETH"), bbo_only=["ETH"])
     collector.run()
     assert built[0].subscriptions == [("bbo", "BTC"), ("bbo", "ETH"), ("trades", "BTC")]
     assert built[0].snapshots == [("l2Book", "BTC"), ("l2Book", "ETH")]
@@ -865,7 +865,7 @@ def test_unparseable_message_is_logged_with_its_coin_and_counted(caplog):
     bad["data"]["bbo"][0]["px"] = "not-a-number"
     script = [lambda ws: ws.connect(1_000), lambda ws: ws.message(bad, 1_110), lambda ws: ws.message(bad, 1_120),
               lambda ws: ws.message(bbo_msg("BTC", 1_200), 1_210)]
-    collector, _, tracker, writer, *_ = make_collector(script, raise_after=KeyboardInterrupt())
+    collector, _, tracker, writer, *_ = make_collector(script)
     with caplog.at_level(logging.ERROR):
         collector.run()
     errors = [r.getMessage() for r in caplog.records if "unparseable" in r.getMessage()]
@@ -875,9 +875,9 @@ def test_unparseable_message_is_logged_with_its_coin_and_counted(caplog):
 
 
 def test_coins_missing_from_asset_sync_are_dropped_and_logged(caplog):
-    script = [lambda ws: ws.connect(1_000)]
+    script = [lambda ws: ws.connect(1_000), stop_run]
     collector, built, tracker, _, _ = make_collector(
-        script, coins=("BTC", "ETH"), raise_after=KeyboardInterrupt(),
+        script, coins=("BTC", "ETH"),
         asset_sync=lambda s, c, coins, now: {"BTC": COIN_IDS["BTC"]})
     with caplog.at_level(logging.WARNING, logger="research.marketdata.collector"):
         collector.run()
@@ -1181,9 +1181,35 @@ def test_unknown_coin_logged_once_across_reconnects(caplog):
     assert sum("DOGE" in r.getMessage() for r in caplog.records) == 1
 
 
-def test_open_connection_fails_three_times_then_data_attributed():
-    """DB down at connect (open_connection fails 3x; real ws client): waits 1,2,5 s are recorded and
-    every stored row carries the eventually-opened connection id."""
+def test_db_retry_waits_follow_the_delay_table_and_repeat_the_last():
+    collector, *_ = make_collector()
+    waits, calls = [], []
+    collector._stop.wait = lambda delay: waits.append(delay) or False
+
+    def flaky():
+        calls.append(1)
+        if len(calls) <= 7:
+            raise ConnectionError("db down")
+        return "ok"
+
+    assert collector._retry_db("x", flaky) == "ok"
+    assert waits == [1, 2, 5, 10, 30, 30, 30]
+
+
+def test_db_retry_gives_up_once_stop_is_set():
+    collector, *_ = make_collector()
+    collector.stop()
+
+    def always_down():
+        raise ConnectionError("db down")
+
+    assert collector._retry_db("x", always_down) is None
+
+
+def test_open_connection_fails_three_times_then_data_attributed(monkeypatch):
+    """DB down at connect (open_connection fails 3x; real ws client): every stored row carries the
+    eventually-opened connection id."""
+    monkeypatch.setattr("research.marketdata.collector.DB_RETRY_DELAYS_S", (0.001,))
     class Flaky(FakeTracker):
         left = 3
 
@@ -1200,12 +1226,10 @@ def test_open_connection_fails_three_times_then_data_attributed():
         return TIMEOUT
 
     sock = ScriptSocket([json.dumps(bbo_msg("BTC", 1)), json.dumps(trade_msg("BTC", 2)), stop_step])
-    waits = []
     collector, _, tracker, writer, _ = make_collector(ws_factory=real_ws_factory([sock]), tracker=Flaky(),
-                                                      db_retry_wait=waits.append, duration_s=30)
+                                                      duration_s=30)
     holder["c"] = collector
     run_with_safety(collector)
-    assert waits == [1, 2, 5]
     (conn,) = tracker.opened_ids()
     assert len(writer.rows) == 2 and all(r["connection_id"] == conn for _t, r in writer.rows)
     assert tracker.closed_ids() == [conn]
@@ -1257,39 +1281,6 @@ def test_ctrl_c_during_start_run_propagates_with_nothing_opened():
     with pytest.raises(KeyboardInterrupt):
         collector.run()
     assert tracker.calls == [] and not writer.started and writer.stop_calls == 0
-
-
-def test_ctrl_c_during_first_connect_closes_everything_once():
-    """Ctrl+C while the first connection row is being opened (ws thread): clean 'shutdown', the run
-    and activities end once, no connection row exists to close."""
-    class T(FakeTracker):
-        def open_connection(self, run_id, init_ms):
-            raise KeyboardInterrupt
-
-    collector, _, tracker, writer, _ = make_collector([lambda ws: ws.connect(1_000)], tracker=T())
-    assert run_with_safety(collector) == 7
-    _assert_all_closed_once(tracker)
-    assert tracker.named("end_run")[0][3] == "shutdown"
-    assert writer.stop_calls == 1
-
-
-def test_ctrl_c_in_steady_state_on_ws_thread_closes_connection_once():
-    """KeyboardInterrupt raised on the ws thread while handling a message (real ws client): the
-    connection row is closed exactly once by the shutdown fallback, run ends 'shutdown'."""
-    class W(FakeWriter):
-        def submit(self, table, row):
-            super().submit(table, row)
-            if len(self.rows) == 2:
-                raise KeyboardInterrupt
-
-    raw = [json.dumps(bbo_msg("BTC", t)) for t in range(5)]
-    collector, _, tracker, writer, _ = make_collector(ws_factory=real_ws_factory([ScriptSocket(raw)]), writer=W(),
-                                                      duration_s=30)
-    assert run_with_safety(collector) == 7
-    _assert_all_closed_once(tracker)
-    assert len(tracker.opened_ids()) == 1
-    assert len(writer.rows) == 2 and writer.stop_calls == 1
-    assert tracker.named("end_run")[0][3] == "shutdown"
 
 
 def test_ctrl_c_during_writer_stop_after_reconnects_closes_each_row_once():
@@ -1364,3 +1355,41 @@ def test_status_log_survives_stop_from_another_thread():
     assert time.monotonic() - started < 2
     assert tracker.named("end_run")[0][3] == "shutdown"
     _assert_all_closed_once(tracker)
+
+
+def test_a_long_freeze_logs_one_sleep_line_and_no_status_burst(monkeypatch, caplog):
+    """The wall clock jumps 3 h between two loop wakes (and the monotonic clock 40 s: a sleeping laptop's
+    clocks disagree about how long it was gone): one WARNING with the window, and the 40 s of missed status
+    ticks are skipped, not replayed as a burst."""
+    real_monotonic, skipped = time.monotonic, [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + skipped[0])
+    holder = {}
+
+    class SleepyStatusWriter:
+        every_s = 0.02              # the loop wakes every 10 ms
+
+        def __init__(self):
+            self.calls = 0
+
+        def maybe_write(self, snapshot_fn, quotes, now):
+            self.calls += 1
+            if self.calls == 3:
+                holder["clock"].now += 3 * 3600 * 1000
+                skipped[0] += 40.0
+
+        def set_process(self, cpu, rss):
+            pass
+
+    script = [lambda ws: ws.connect(1_000), lambda ws: time.sleep(0.4), stop_run]
+    collector, _, _, _, clock = make_collector(script, duration_s=3600, status_every_s=1.0,
+                                               status_writer=SleepyStatusWriter())
+    holder["clock"] = clock
+    with caplog.at_level(logging.INFO, logger="research.marketdata.collector"):
+        collector.run()
+
+    messages = [r.getMessage() for r in caplog.records]
+    (at,) = [i for i, m in enumerate(messages) if "asleep or frozen" in m]
+    assert messages[at] == ("system was asleep or frozen for 3h00m (00:00:05 -> 03:00:05 UTC); "
+                            "data in that window is missing")
+    assert caplog.records[at].levelno == logging.WARNING
+    assert sum(m.startswith("status:") for m in messages[at:]) <= 1

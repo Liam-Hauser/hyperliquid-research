@@ -1,36 +1,16 @@
-"""Background batched database writer for the market-data collector.
+"""Background batched database writer: ``submit()`` never blocks the websocket thread; one thread inserts
+rows in batches (INSERT ... ON CONFLICT DO NOTHING). Nothing is silently dropped.
 
-Single responsibility: accept rows from the websocket thread without ever
-blocking it, and insert them into Postgres in batches on a dedicated thread.
-A failed batch is retried (same rows, last retry delay repeating forever) so
-nothing is ever dropped; duplicate keys are silently ignored.
-
-Error handling: transient database errors (connection loss etc.) retry the same
-batch forever. A non-transient error (e.g. a foreign-key violation) isolates the
-offending rows by bisection, writes the good rows, and quarantines each bad row
-(JSON lines file and/or ERROR log) so a poison row can never stall the writer.
-
-Shutdown with the database down: if ``stop()`` times out (the thread is still
-retrying) or the thread died, every row not yet committed -- still queued or in
-the batch being retried -- is first written as JSON lines
-``{"table": name, "row": row}`` to ``spill_path`` (or, without one, counted in
-an ERROR log), and only then is the error raised. The daemon thread may still
-commit a spilled batch afterwards, so a spill file can contain rows that are
-already in the database; ``reload_jsonl`` re-inserts with ON CONFLICT DO
-NOTHING, so trades dedupe by primary key on reload (bbo rows would duplicate).
-
-Queue cap during a long outage: with a ``spill_path``, whenever a transient
-failure leaves more than ``max_queue_rows`` rows queued, the writer thread moves
-the oldest queued rows (down to half the cap) to the spill file before its next
-retry, so memory stays bounded for weeks-long outages. The batch being retried
-is never spilled, and a spilled row is never written to the database by this
-writer, so each row ends up in exactly one place (reload the file with
-``reload_jsonl``). Without a ``spill_path`` there is no cap: nothing is dropped.
-
-Known limitation: if a commit succeeds server-side but the connection drops
-before the acknowledgement arrives, the retry re-inserts the batch. `trades`
-dedupes on its primary key, but `bbo` rows get a fresh identity id, so that
-rare ambiguous-commit case can leave duplicate bbo rows.
+- Transient database errors retry the same batch forever. A non-transient one (e.g. a foreign-key
+  violation) is isolated by bisection: good rows are written, each bad row is quarantined (JSON lines
+  file and/or ERROR log), so a poison row never stalls the writer.
+- If ``stop()`` times out or the thread died, every uncommitted row is spilled to ``spill_path`` as JSON
+  lines (or, without one, counted in an ERROR log) before the error is raised. The file may hold rows
+  committed after all; ``reload_jsonl`` re-inserts them with ON CONFLICT DO NOTHING (bbo would duplicate).
+- With a ``spill_path``, past ``max_queue_rows`` the writer thread moves the oldest queued rows (down to
+  half the cap) to the same file, so a weeks-long outage cannot exhaust memory. No ``spill_path``, no cap.
+- Known limitation: a commit whose acknowledgement is lost is retried; `trades` dedupe on their primary
+  key, but `bbo` rows can end up duplicated.
 """
 
 from __future__ import annotations
@@ -43,6 +23,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable
+from operator import itemgetter
 from typing import Any
 
 from sqlalchemy import Table
@@ -87,7 +68,7 @@ def _insert_rows(session: Any, table: Table, rows: list[dict[str, Any]]) -> None
     columns = list(rows[0])
     sql = (f'INSERT INTO "{table.name}" ({", ".join(f'"{c}"' for c in columns)}) VALUES %s '
            "ON CONFLICT DO NOTHING")
-    values = [tuple(row[c] for c in columns) for row in rows]
+    values = list(map(itemgetter(*columns), rows))
     try:
         with dbapi.cursor() as cursor:
             execute_values(cursor, sql, values, page_size=max(len(values), 1))
@@ -286,10 +267,10 @@ class BatchWriter:
 
     def _flush(self, batch: list[_Item]) -> None:
         """Write one batch; transient errors retry, poison rows are quarantined."""
-        # Group by (table, key set) so every executemany has uniform keys.
+        # Group by (table, key order) so every insert has uniform keys (collector rows have a fixed order).
         groups: dict[tuple[Table, tuple[str, ...]], list[dict[str, Any]]] = {}
         for table, row in batch:
-            groups.setdefault((table, tuple(sorted(row))), []).append(row)
+            groups.setdefault((table, tuple(row)), []).append(row)
         grouped = [(table, rows) for (table, _keys), rows in groups.items()]
 
         exc = self._try_write(grouped)

@@ -26,7 +26,7 @@ def test_collect_parses_args(patched, market_client, capsys):
     patched.return_value.run.assert_called_once_with()
     assert "7" in capsys.readouterr().out
 
-    quarantine = Path(kwargs["quarantine_path"])
+    quarantine = Path(kwargs["writer"]._quarantine_path)
     assert quarantine.parent == Path("logs")
     assert quarantine.name.startswith("quarantine_") and quarantine.suffix == ".jsonl"
     assert len(list(Path("logs").glob("collect_*.log"))) == 1
@@ -154,13 +154,29 @@ def test_refused_database_urls_create_no_files(patched, monkeypatch, url, named)
     assert not Path("logs").exists()
 
 
-def test_collect_passes_spill_path_with_same_stamp(patched):
+def test_collect_builds_the_writer_with_spill_path_and_the_same_stamp(patched):
     main(["collect", "--coins", "BTC", "--hours", "1"])
     _args, kwargs = patched.call_args
-    spill, quarantine = Path(kwargs["spill_path"]), Path(kwargs["quarantine_path"])
+    spill, quarantine = Path(kwargs["writer"]._spill_path), Path(kwargs["writer"]._quarantine_path)
     assert spill.parent == Path("logs") and spill.suffix == ".jsonl"
     assert spill.name.startswith("unwritten_")
     assert spill.name.removeprefix("unwritten_") == quarantine.name.removeprefix("quarantine_")
+
+
+def test_collect_runs_inside_keep_awake(patched):
+    events = []
+
+    class Spy:
+        def __enter__(self):
+            events.append("enter")
+
+        def __exit__(self, *exc):
+            events.append("exit")
+
+    patched.return_value.run.side_effect = lambda: events.append("run") or 5
+    with patch("research.marketdata.collect_cli.keep_awake", Spy):
+        main(["collect", "--coins", "BTC", "--hours", "1"])
+    assert events == ["enter", "run", "exit"]
 
 
 @pytest.mark.parametrize("where", ["construct", "run"])

@@ -1,12 +1,11 @@
-"""Fixed-point units for stored prices and sizes.
+"""Fixed-point units for stored prices and sizes: integers at a scale of 10**8, converted from the wire
+strings with ``Decimal`` (exact, never via float). 10**8 is exact for every perp (prices have at most 6
+decimals, sizes at most szDecimals <= 5) and fits BigInteger.
 
-STATED DIRECTION (the user's own words): "we want to use units of half ticks
-everywhere". That is where storage is headed; it is NOT done yet. Prices and
-sizes are stored interim as integers at a fixed scale of 10**8, converted
-from the wire strings with ``Decimal`` (exact, never via float).
-
-Why the interim scale is 10**8: it is exact for every perp (prices have at
-most 6 decimals, sizes at most szDecimals <= 5 decimals) and fits BigInteger.
+Direction (the user's own words): "we want to use units of half ticks everywhere". Not done yet, and note
+that Hyperliquid's tick is not constant per coin: prices are limited to 5 significant figures and at most
+(6 - szDecimals) decimals, so a half-tick unit depends on the coin AND the price level. Also unaligned:
+the C++ side (market_making_hyperliquid/src/Types.hpp) uses `price_multiplier = 100000` (10**5).
 """
 
 from __future__ import annotations
@@ -18,16 +17,6 @@ from typing import Literal
 
 import numpy as np
 
-# "we want to use units of half ticks everywhere" -- the user's direction.
-# Converting storage to half-tick units is future work, not done here.
-#
-# Caveat for that future work: Hyperliquid's tick is NOT constant per coin.
-# Prices are limited to 5 significant figures and at most (6 - szDecimals)
-# decimals, so the tick -- and therefore a half-tick unit -- depends on the
-# coin AND on the price level. Converting needs both.
-#
-# Also not yet aligned: the C++ side (market_making_hyperliquid/src/Types.hpp)
-# uses `price_multiplier = 100000` (10**5), not 10**8.
 PX_SCALE = 10**8
 SZ_SCALE = 10**8
 

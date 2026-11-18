@@ -63,19 +63,27 @@ def test_full_lifecycle(md_session, md_session_factory):
         assert all(x.connection_id == conn_id and x.coin_id == coin_id for x in subs)
 
 
-def test_notes_truncated(md_session, md_session_factory):
+def test_notes_truncated_once_at_the_tracker(md_session, md_session_factory):
     tracker = CollectionTracker(md_session_factory)
-    run_id = tracker.start_run(1, "x" * 300, None)
+    long_id = tracker.start_run(1, "x" * 400, None)
+    limit_id = tracker.start_run(2, "y" * 256, None)
     with md_session_factory() as s:
-        run = s.get(Run, run_id)
-        assert run.notes == "x" * 256
-        assert run.git_hash is None
+        assert s.get(Run, long_id).notes == "x" * 253 + "..."
+        assert s.get(Run, limit_id).notes == "y" * 256        # at the limit: untouched
+        assert s.get(Run, long_id).git_hash is None
 
 
-def test_git_hash_returns_sha_or_none(tmp_path):
+def test_end_detail_is_cut_at_the_tracker(md_session, md_session_factory):
+    tracker = CollectionTracker(md_session_factory)
+    conn_id = tracker.open_connection(tracker.start_run(1, None, None), 2)
+    tracker.close_connection(conn_id, DisconnectInfo("error", "network", "d" * 500, None), 3, 0, 0)
+    with md_session_factory() as s:
+        assert s.get(Connection, conn_id).end_detail == "d" * 128
+
+
+def test_git_hash_returns_sha_or_none():
     from research.marketdata.tracker import git_hash
 
-    assert git_hash(str(tmp_path)) is None
     sha = git_hash()
     assert sha is None or len(sha) == 40
 
@@ -147,7 +155,7 @@ def test_close_stale_closes_a_crashed_run_at_its_last_stored_row_exactly_once(md
     ok, bad, c_ok, c_bad1, c_bad2, c_empty, bad2 = _crashed_campaign(md_session)
     tracker = CollectionTracker(md_session_factory)
     with caplog.at_level(logging.WARNING):
-        assert tracker.close_stale(9_999_999) == [bad, bad2]        # several stale runs: all closed
+        tracker.close_stale(9_999_999)                              # several stale runs: all closed
     assert [r.getMessage() for r in caplog.records if "stale" in r.getMessage()] == [
         f"closed stale run {bad} (ended abruptly) at 1970-01-01 00:20:00 UTC",
         f"closed stale run {bad2} (ended abruptly) at 1970-01-01 00:21:40 UTC"]
@@ -167,7 +175,9 @@ def test_close_stale_closes_a_crashed_run_at_its_last_stored_row_exactly_once(md
         assert activity == {ok: 5_000, bad: 1_200_050}      # (bad2 had no activity row)
         closed_run = s.get(Run, ok)
         assert (closed_run.ended_time, closed_run.end_reason) == (5_000, "shutdown")
-    assert tracker.close_stale(9_999_999) == []                       # idempotent
+    caplog.clear()
+    tracker.close_stale(9_999_999)                                    # idempotent
+    assert "closed stale run" not in caplog.text
     with md_session_factory() as s:
         assert s.get(Run, bad).ended_time == 1_200_050
 
@@ -209,10 +219,11 @@ def test_a_timeout_leaves_that_run_open_and_closes_the_others(md_session, md_ses
         return real(session, conns, now_ms)
 
     monkeypatch.setattr(tr, "last_activity", flaky)
-    assert CollectionTracker(md_session_factory).close_stale(9_999_999) == [bad2]
+    CollectionTracker(md_session_factory).close_stale(9_999_999)
     assert "could not close stale run" in caplog.text
     with md_session_factory() as s:
         assert s.get(Run, bad).ended_time is None
+        assert s.get(Run, bad2).ended_time is not None
 
 
 # -- last_activity cost bounds (no database: a scripted session) --------------------------------------------

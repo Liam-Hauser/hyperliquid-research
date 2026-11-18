@@ -105,7 +105,7 @@ def test_ping_when_idle_and_timeout():
     client = make_client(factory, clock, rec, sleep=sleep, ping_interval_s=20.0, pong_timeout_s=30.0)
     client.run(stop)
 
-    assert sock.sent == [{"method": "ping"}]
+    assert sock.sent == [{"method": "ping"}] * 2      # 21_000 and, 20 s later, 50_999: still unanswered
     assert rec.messages == [(json.loads(BBO_RAW), 1_000)]
     assert len(rec.disconnects) == 1
     info = rec.disconnects[0]
@@ -131,8 +131,8 @@ def test_pong_resets_heartbeat():
         [
             at(21_000, timeout),  # idle since connect at 1_000: ping
             at(22_000, PONG_RAW),  # pong arrives
-            at(41_999, timeout),  # 19.999 s since pong: no new ping, and no timeout
-            at(51_000, timeout),  # 30 s after first ping, but pong cleared it: second ping, no timeout
+            at(40_999, timeout),  # 19.999 s since the last ping sent: no new ping, and no timeout
+            at(51_000, timeout),  # 30 s after the first ping, but the pong cleared it: second ping, no timeout
             stop_then_timeout(stop),
         ]
     )
@@ -144,9 +144,9 @@ def test_pong_resets_heartbeat():
     assert [d.reason for d in rec.disconnects] == ["shutdown"]
 
 
-def test_busy_connection_still_pings_every_30_s():
-    """A connection whose recv never times out (data every 500 ms) still sends a ping every 30 s:
-    the server drops clients that send nothing for 60 s, however much it sends them."""
+def test_busy_connection_pings_every_20_s():
+    """A connection whose recv never times out (a message every second) still pings 20 s after the last
+    ping was sent: the server drops clients that send nothing for 60 s, however much it sends them."""
     stop = threading.Event()
     clock = FakeClock(1_000)
     rec = Recorder()
@@ -159,7 +159,7 @@ def test_busy_connection_still_pings_every_30_s():
 
         return step
 
-    script = [data_at(1_000 + 500 * i) for i in range(1, 131)]  # 65 fake seconds of data
+    script = [data_at(1_000 + 1_000 * i) for i in range(1, 66)]  # 65 fake seconds of data
     script.append(stop_then_timeout(stop))
     sock = ScriptSocket(script)
     original_send = sock.send
@@ -173,13 +173,13 @@ def test_busy_connection_still_pings_every_30_s():
     client = make_client(SocketFactory([sock]), clock, rec, ping_interval_s=20.0, pong_timeout_s=30.0)
     client.run(stop)
 
-    assert ping_times == [31_000, 61_000]
-    assert len(rec.messages) == 130
+    assert ping_times == [21_000, 41_000, 61_000]
+    assert len(rec.messages) == 65
     assert [d.reason for d in rec.disconnects] == ["shutdown"]
 
 
-def test_max_gap_ping_on_busy_connection_is_cleared_by_the_next_packet():
-    """A ping sent on the data path arms the dead-socket rule, and the next packet disarms it."""
+def test_a_ping_sent_on_the_data_path_is_cleared_by_the_next_packet():
+    """A ping sent while data flows arms the dead-socket rule, and the next packet disarms it."""
     stop = threading.Event()
     clock = FakeClock(1_000)
     rec = Recorder()
@@ -194,10 +194,10 @@ def test_max_gap_ping_on_busy_connection_is_cleared_by_the_next_packet():
     timeout = websocket.WebSocketTimeoutException("timed out")
     sock = ScriptSocket(
         [
-            at(31_000, BBO_RAW),  # 30 s since connect without sending: ping on the data path
-            at(32_000, BBO_RAW),  # any packet clears the outstanding ping
-            at(51_999, timeout),  # idle 19.999 s, last ping 20.999 s ago: nothing
-            at(61_000, timeout),  # 30 s after the data-path ping: not a timeout (cleared); ping again
+            at(21_000, BBO_RAW),  # 20 s since connect without sending: ping on the data path
+            at(22_000, BBO_RAW),  # any packet clears the outstanding ping
+            at(40_999, timeout),  # 19.999 s since that ping: nothing
+            at(51_000, timeout),  # 30 s after the data-path ping: not a timeout (cleared); ping again
             stop_then_timeout(stop),
         ]
     )
@@ -244,7 +244,7 @@ def test_close_frame_counts_as_server_close():
     assert rec.messages == []
 
 
-def test_socket_error_is_error_network_with_truncated_detail():
+def test_socket_error_is_error_network_with_the_full_detail():
     stop = threading.Event()
     rec = Recorder()
     sock = ScriptSocket([OSError("x" * 500)])
@@ -258,8 +258,7 @@ def test_socket_error_is_error_network_with_truncated_detail():
 
     info = rec.disconnects[0]
     assert (info.reason, info.initiator) == ("error", "network")
-    assert info.detail == repr(OSError("x" * 500))[:128]
-    assert len(info.detail) == 128
+    assert info.detail == repr(OSError("x" * 500))   # cut once, at the tracker
 
 
 def test_backoff_doubles_and_caps():
@@ -668,7 +667,7 @@ def test_silent_from_connect_times_out_with_no_last_packet():
     client = make_client(SocketFactory([sock]), clock, rec, sleep=sleep)
     client.run(stop)
 
-    assert sock.sent == [{"method": "ping"}]
+    assert sock.sent == [{"method": "ping"}] * 2      # 20_000 and 49_999: pings go on while one is unanswered
     assert [(d.reason, d.initiator, d.last_packet_ms) for d in rec.disconnects] == [("timeout", "network", None)]
 
 

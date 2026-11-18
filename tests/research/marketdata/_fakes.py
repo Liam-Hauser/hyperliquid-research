@@ -235,6 +235,11 @@ class ScriptedWs:
             self.disconnect("shutdown", "us")
 
 
+def stop_run(ws):
+    """Script step: end the run, as collector.stop() does."""
+    ws.stop_event.set()
+
+
 class ScriptExhausted(BaseException):
     """Not an Exception, so nothing under test can swallow it: a runaway test fails fast."""
 

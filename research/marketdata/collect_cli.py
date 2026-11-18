@@ -1,7 +1,8 @@
 """`python -m research.cli collect ...` : argument parsing, safety guards and wiring for one collection run.
 
 Single responsibility: turn CLI arguments plus MARKET_DATA_DATABASE_URL into a configured
-`MarketDataCollector` (session factory, market client, logging, quarantine and spill files) and run it.
+`MarketDataCollector` (session factory, market client, logging, batch writer with quarantine and spill
+files) and run it, asking Windows not to sleep meanwhile.
 All collection logic lives in `research.marketdata.collector`."""
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from research.marketdata.dashboard import (
     glyphs_for, render, windows_key,
 )
 from research.marketdata.inventory import InventoryView, load_inventory, print_plain, run_viewer
+from research.marketdata.keepawake import keep_awake
 from research.marketdata import status_page
 from research.marketdata.stablecoins import resolve_quotes
 from research.marketdata.status_file import (
@@ -40,9 +42,10 @@ from research.marketdata.status_file import (
     read_status_file, snapshot_from_json,
 )
 from research.marketdata.parsers import DATA_CHANNELS
-from research.marketdata.assets import NoAvailableCoins, find_unavailable, sync_perp_assets
+from research.marketdata.assets import NoAvailableCoins, describe_unavailable, find_unavailable, sync_perp_assets
 from research.marketdata.selection import SelectionRow, read_selection, write_selection
 from research.marketdata.universe import UNIVERSES, CoinVolume, list_perp_volumes, select_volume_ladder
+from research.marketdata.writer import BatchWriter
 from research.timeutil import parse_time
 
 # Databases that belong to other systems or are test databases: never collect into these.
@@ -424,12 +427,7 @@ def _resolve_coins(args, client) -> tuple[list[str], str, bool]:
         if path is not None:   # a typo must not become the campaign's coin list
             unknown, delisted = find_unavailable(client, [n for n, _, _ in selected])
             if unknown or delisted:
-                parts = []
-                if unknown:
-                    parts.append(f"unknown coins: {', '.join(unknown)}")
-                if delisted:
-                    parts.append(f"delisted coins: {', '.join(delisted)}")
-                raise _ConfigError("; ".join(parts) + f" (selection file {path} not written)")
+                raise _ConfigError(f"{describe_unavailable(unknown, delisted)} (selection file {path} not written)")
     if path is not None:
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         write_selection(path, [SelectionRow(n, u, v, stamp) for n, u, v in selected])
@@ -527,15 +525,14 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             logging.getLogger().addHandler(events)
             status_writer = StatusFileWriter(status_path, events=events)
             collector_extra["status_writer"] = status_writer
-            collector_extra["quotes"] = quotes
         if from_file:   # a restart skips coins delisted since the selection; a first start is strict
             collector_extra["asset_sync"] = functools.partial(sync_perp_assets, skip_unavailable=True)
         collector = MarketDataCollector(
             coins, args.channels, session_factory, client,
             duration_s=duration_s,
             notes_prefix=notes_prefix,
-            quarantine_path=log_dir / f"quarantine_{stamp}.jsonl",
-            spill_path=log_dir / f"unwritten_{stamp}.jsonl",
+            writer=BatchWriter(session_factory, quarantine_path=log_dir / f"quarantine_{stamp}.jsonl",
+                               spill_path=log_dir / f"unwritten_{stamp}.jsonl"),
             ui=ui,
             ui_interval_s=0.2,   # key polling; the dashboard still redraws once a second
             bbo_only=extra,      # stablecoin pairs: the conversion needs their book only
@@ -543,7 +540,8 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             **collector_extra,
         )
         try:
-            run_id = collector.run()
+            with keep_awake():
+                run_id = collector.run()
             low_disk = collector.stopped_for_low_disk is True   # `is True`: stays False for test doubles
         except NoAvailableCoins as exc:
             if not from_file:

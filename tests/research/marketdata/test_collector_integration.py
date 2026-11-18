@@ -20,6 +20,7 @@ from research.marketdata.schema import (
     Trade,
 )
 from research.marketdata.tracker import CollectionTracker
+from research.marketdata.units import Grid
 from research.marketdata.writer import BatchWriter
 
 pytestmark = pytest.mark.integration
@@ -47,9 +48,12 @@ def test_collector_end_to_end(md_session, md_session_factory):
         FakeMarketClient(),
         duration_s=0.3,
         ws_client_factory=lambda **kw: ScriptedWs(SCRIPT, **kw),
+        writer=BatchWriter(md_session_factory),
         clock_ms=lambda: 5_000,
     )
     run_id = collector.run()
+
+    assert collector._grids == {"BTC": Grid(5, False)}   # the real asset sync and grid query ran
 
     with md_session_factory() as s:
         run = s.get(Run, run_id)
@@ -111,10 +115,11 @@ def trades(*tids):
     return trades_msg("BTC", *((tid, 1_000 * tid) for tid in tids))
 
 
-def test_storm_poison_and_outage_end_to_end(md_session, md_session_factory, tmp_path):
+def test_storm_poison_and_outage_end_to_end(md_session, md_session_factory, tmp_path, monkeypatch):
     """5 reconnect cycles, one bbo whose order count overflows INTEGER (poison) and a 4-call DB
     outage mid-run: every run/connection/subscription/activity row is closed, no row lacks a
     connection, trade tids are unique, the poison row is quarantined and row counts match."""
+    monkeypatch.setattr("research.marketdata.collector.DB_RETRY_DELAYS_S", (0.01,))
     db = OutageFactory(md_session_factory)
     script = []
     for k in range(5):
@@ -145,7 +150,6 @@ def test_storm_poison_and_outage_end_to_end(md_session, md_session_factory, tmp_
         tracker=CollectionTracker(db),
         writer=writer,
         clock_ms=lambda: 90_000,
-        db_retry_wait=lambda _d: time.sleep(0.01),
     )
     run_id = collector.run()
 

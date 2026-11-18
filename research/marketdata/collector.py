@@ -13,12 +13,12 @@ status. Every websocket callback (``_on_connect`` / ``_on_subscribed`` /
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import logging
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import select
@@ -35,7 +35,6 @@ from research.marketdata.parsers import (
 from research.marketdata.schema import Asset, Bbo, Trade
 from research.marketdata.tracker import CollectionTracker, git_hash
 from research.marketdata.units import Grid
-from research.marketdata.writer import BatchWriter
 from research.marketdata.ws_client import DisconnectInfo, HyperliquidWsClient
 
 logger = logging.getLogger(__name__)
@@ -44,6 +43,8 @@ WS_JOIN_TIMEOUT_S = 30.0
 WRITER_STOP_TIMEOUT_S = 60.0
 # The main thread checks that the writer thread is alive at least this often.
 WRITER_CHECK_INTERVAL_S = 5.0
+# The main loop wakes every few seconds, so a gap this long between two wakes means the process was frozen.
+SLEEP_GAP_S = 30.0
 # Bookkeeping-write retry delays; the last one repeats until success or stop.
 DB_RETRY_DELAYS_S = (1, 2, 5, 10, 30)
 UNATTRIBUTED_LOG_INTERVAL_S = 60.0
@@ -56,7 +57,6 @@ _PendingClose = tuple[int, DisconnectInfo, int, int, int]
 
 def _epoch_ms() -> int:
     return time.time_ns() // 1_000_000
-
 
 
 @dataclass(frozen=True)
@@ -102,54 +102,26 @@ def _message_coin(msg: dict) -> Any:
     return "?"
 
 
-RUN_NOTES_MAX = 256  # length of runs.notes
 # Hyperliquid's documented per-IP websocket subscription limit. Subscriptions over it would be
 # rejected by the exchange yet still get a connection_subscriptions row: a silent gap. Refuse up front.
 MAX_WS_SUBSCRIPTIONS = 1000
 
+
 class MarketDataCollector:
     """Collect ``channels`` for ``coins`` for ``duration_s`` seconds.
 
-    Trade annotation: ``best_bid_at_recv`` / ``best_ask_at_recv`` are the latest
-    bbo of the same coin received on the *same connection* when the trade
-    arrived -- it may already reflect the trade (post-trade); for a pre-trade
-    mid use the bbo table (last row with server_time < trade.server_time).
-    The first ``trades`` message per (connection, coin) is the subscribe
-    snapshot (~30 replayed recent trades): its trades get None. This uses
-    message order only, never a comparison of exchange and local clocks.
-    ``mid_at_recv = (bid_px + ask_px) // 2``, i.e. floored at the 10**8
-    fixed-point scale, and only when both sides exist.
+    Trade annotation: ``best_bid_at_recv`` / ``best_ask_at_recv`` are the latest bbo of the same coin on
+    the *same connection* when the trade arrived (it may already reflect the trade: use the bbo table for
+    a pre-trade mid); ``mid_at_recv = (bid_px + ask_px) // 2`` when both exist. The first ``trades``
+    message per (connection, coin) is the subscribe snapshot (~30 replayed trades): its trades get None.
+    Only message order is used, never exchange vs local clocks. Replays inside a reconnect gap are stored
+    too, so estimators must drop the gap windows of ``coverage()``.
 
-    Reconnects: each new connection replays ~30 recent trades, some with
-    server_time inside the gap; they are stored (deduped by primary key), so
-    estimators must drop gap windows from ``coverage()`` rather than treat them
-    as thin. ``connections.num_trades`` counts trade records received on the
-    connection, replayed duplicates included.
-
-    Writer health: the main thread checks ``writer.stats()["alive"]`` on every
-    status tick and at least every ``WRITER_CHECK_INTERVAL_S``; a dead writer
-    is logged at ERROR, stops the run, and the run ends 'error'. Rows the
-    writer could not commit at shutdown are spilled to ``spill_path``
-    (reload with ``research.marketdata.writer.reload_jsonl``).
-
-    No unattributed rows: ``open_connection`` / ``add_subscription`` are retried
-    (``DB_RETRY_DELAYS_S``, waiting with ``db_retry_wait``, default ``stop.wait``)
-    until they succeed or stop is set. The ws client only subscribes after
-    ``on_connect`` returns, so a DB outage at connect time shows up as a data
-    gap. A record arriving with no recorded connection is dropped and counted
-    (``dropped_unattributed`` in the status line), never stored with a NULL
-    connection_id. A failed ``close_connection`` is queued with its original
-    ended_ms and retried on the next connect and once more at shutdown.
-    Closing takes ownership of the connection id atomically (it is cleared
-    before the DB call), so a hung ws-thread close and the shutdown fallback
-    can never both close the same row. Duplicate ``coins`` are dropped,
-    order preserved. Records on a channel that was not requested are dropped
-    (logged once per (channel, coin)), so stored data always matches coverage().
-    With ``bbo`` requested, each (re)connect also takes one ``l2Book`` snapshot per
-    coin and stores its top of book as a bbo row: the bbo channel sends nothing on
-    subscribe, so without it a quiet book has no known state until its first change.
-    ``notes_prefix`` (e.g. the --by-volume selection) leads ``runs.notes``, which is
-    cut to 256 characters.
+    No unattributed rows: connection and subscription writes retry until they succeed or stop is set; a
+    record with no recorded connection is dropped and counted, never stored with a NULL connection_id
+    (nor on an unrequested channel). Closing a connection takes ownership of its id atomically (cleared
+    before the DB call), so a hung ws-thread close and the shutdown fallback can never both close one
+    row; a failed close is queued with its original ended_ms and retried.
     """
 
     def __init__(
@@ -160,23 +132,19 @@ class MarketDataCollector:
         market_client: Any,
         *,
         duration_s: float,
-        ws_client_factory: Callable[..., Any] = HyperliquidWsClient,
+        writer: Any,
         tracker: Any = None,
-        writer: Any = None,
         asset_sync: Callable[..., dict[str, int]] = sync_perp_assets,
         stale_warn_s: float = 300,
         status_every_s: float = 60,
         clock_ms: Callable[[], int] = _epoch_ms,
-        quarantine_path: Any = None,
-        spill_path: Any = None,
-        db_retry_wait: Callable[[float], Any] | None = None,
         notes_prefix: str = "",
         bbo_only: Any = (),
         ui: Any = None,
         ui_interval_s: float = 1.0,
         disk_guard: Any = None,
         status_writer: Any = None,
-        quotes: Any = None,
+        ws_client_factory: Callable[..., Any] = HyperliquidWsClient,
     ) -> None:
         unknown = [c for c in channels if c not in DATA_CHANNELS]
         if unknown:
@@ -190,10 +158,11 @@ class MarketDataCollector:
             raise ValueError("no channels given")
         self._coins = list(dict.fromkeys(coins))
         self._channels = list(channels)
-        # Coins collected on the bbo channel only (e.g. stablecoin/USDC pairs for conversion).
-        self._bbo_only = set(bbo_only) & set(self._coins) if "bbo" in channels else set()
-        total = sum(len(self._channels_of(c)) + (1 if "bbo" in self._channels_of(c) else 0)
-                    for c in self._coins)                      # + the l2Book seed per bbo coin
+        # coin -> the channels collected for it (stablecoin/USDC pairs in ``bbo_only`` get the book only)
+        bbo_only = set(bbo_only)
+        self._allowed: dict[str, frozenset[str]] = {
+            c: frozenset(["bbo"] if c in bbo_only and "bbo" in channels else channels) for c in self._coins}
+        total = sum(len(a) + ("bbo" in a) for a in self._allowed.values())   # + the l2Book seed per bbo coin
         if total > MAX_WS_SUBSCRIPTIONS:
             raise ValueError(
                 f"{len(self._coins)} coins need {total} websocket subscriptions, over "
@@ -204,13 +173,7 @@ class MarketDataCollector:
         self._duration_s = duration_s
         self._ws_client_factory = ws_client_factory
         self._tracker = tracker if tracker is not None else CollectionTracker(session_factory)
-        self._writer = (
-            writer
-            if writer is not None
-            else BatchWriter(
-                session_factory, quarantine_path=quarantine_path, spill_path=spill_path
-            )
-        )
+        self._writer = writer
         self._asset_sync = asset_sync
         self._notes_prefix = notes_prefix
         self._disk_guard = disk_guard       # .check() -> "ok"|"warn"|"stop", .lowest_gb; None: unguarded
@@ -219,10 +182,8 @@ class MarketDataCollector:
         self._ui = ui                      # optional live display: ui.tick(CollectorSnapshot)
         self._ui_interval_s = ui_interval_s
         # Headless live view: .maybe_write(snapshot_fn, quotes, now) every loop tick (it decides when a
-        # write is due); `quotes` is the QuoteInfo stored in the file for `watch`. The status tick
-        # hands it this process's cpu/memory via .set_process(cpu_pct, rss_mb) if it has one.
+        # write is due); the status tick hands it this process's cpu/memory via .set_process(cpu, rss_mb).
         self._status_writer = status_writer
-        self._quotes = quotes
         self._coin_bbo: dict[str, int] = {}
         self._coin_trades: dict[str, int] = {}
         self._started_ms: int | None = None
@@ -234,7 +195,6 @@ class MarketDataCollector:
         self._stale_warn_ms = stale_warn_s * 1000
         self._status_every_s = status_every_s
         self._clock_ms = clock_ms
-        self._db_retry_wait = db_retry_wait
 
         self._stop = threading.Event()
         self._started = False
@@ -294,15 +254,12 @@ class MarketDataCollector:
             logger.warning("dropping %d coin(s) the asset sync did not return: %s",
                            len(missing), ", ".join(missing))
             self._coins = [c for c in self._coins if c in self._coin_ids]
-            self._bbo_only &= set(self._coins)
             if not self._coins:
                 raise NoAvailableCoins(f"no coins left to collect: {', '.join(missing)}")
 
         notes = f"coins={','.join(self._coins)} channels={','.join(self._channels)}"
         if self._notes_prefix:
             notes = f"{self._notes_prefix} {notes}"
-        if len(notes) > RUN_NOTES_MAX:  # runs.notes is String(256); the full list is in the log
-            notes = notes[: RUN_NOTES_MAX - 3] + "..."
         try:   # runs a crashed process left open would block exports of any later range
             self._tracker.close_stale(now)
         except Exception:  # noqa: BLE001 - housekeeping only: never prevent a collection
@@ -331,7 +288,7 @@ class MarketDataCollector:
                 )
                 for channel in self._channels:
                     for coin in self._coins:
-                        if channel not in self._channels_of(coin):
+                        if channel not in self._allowed[coin]:
                             continue
                         self._ws.subscribe(channel, coin)
                         # Staleness clock starts at subscribe time, so a channel that
@@ -346,7 +303,7 @@ class MarketDataCollector:
                 ws_thread = threading.Thread(target=self._ws_main, name="marketdata-ws", daemon=True)
                 ws_thread.start()
             self._wait()
-            if self._ws_exc is not None and not isinstance(self._ws_exc, KeyboardInterrupt):
+            if self._ws_exc is not None:
                 raise self._ws_exc
         except KeyboardInterrupt:
             if run_id is None:
@@ -366,16 +323,10 @@ class MarketDataCollector:
         try:
             self._ws.run(self._stop)
         except BaseException as exc:  # noqa: BLE001 - handed to the main thread
-            if isinstance(exc, KeyboardInterrupt):
-                logger.info("interrupted; shutting down")
-            else:
-                logger.exception("websocket thread crashed")
+            logger.exception("websocket thread crashed")
             self._ws_exc = exc
         finally:
             self._stop.set()
-
-    def _channels_of(self, coin: str) -> list[str]:
-        return ["bbo"] if coin in self._bbo_only else self._channels
 
     def snapshot(self) -> CollectorSnapshot:
         """A display snapshot; reads plain counters without locks (any thread, any time)."""
@@ -415,7 +366,7 @@ class MarketDataCollector:
         if self._status_writer is None:
             return
         try:
-            self._status_writer.maybe_write(self.snapshot, self._quotes, time.monotonic())
+            self._status_writer.maybe_write(self.snapshot, None, time.monotonic())
         except Exception:  # noqa: BLE001 - the status file must never stop collection
             logger.exception("status file update failed and was disabled; collection continues")
             self._status_writer = None
@@ -428,6 +379,7 @@ class MarketDataCollector:
         next_status = start + self._status_every_s
         next_ui = start if self._ui is not None else float("inf")
         last_tick = (start, dict(self._writer.stats()["written"]))
+        last_wake, last_wall_ms = start, self._clock_ms()
         try:
             while not self._stop.is_set():
                 now = time.monotonic()
@@ -441,7 +393,15 @@ class MarketDataCollector:
                 wake = min(deadline, next_status, next_ui, now + self._tick_s())
                 if self._stop.wait(max(0.0, wake - now)):
                     break
-                if time.monotonic() >= next_status:
+                now, wall_ms = time.monotonic(), self._clock_ms()
+                # Either clock may or may not count the time a suspended machine was gone: take the larger gap.
+                gap_s = max(now - last_wake, (wall_ms - last_wall_ms) / 1000)
+                if gap_s > SLEEP_GAP_S:
+                    self._log_sleep_gap(gap_s, last_wall_ms, wall_ms)
+                    if now >= next_status:   # missed ticks are not replayed: the next one is the first after now
+                        next_status += self._status_every_s * ((now - next_status) // self._status_every_s + 1)
+                last_wake, last_wall_ms = now, wall_ms
+                if now >= next_status:
                     last_tick = self._log_status(last_tick)
                     next_status += self._status_every_s
                 elif not self._check_writer(self._writer.stats()):
@@ -452,19 +412,24 @@ class MarketDataCollector:
             self._stop.set()
             self._close_ui()  # restore the terminal so the shutdown log is visible
 
+    @staticmethod
+    def _log_sleep_gap(gap_s: float, start_ms: int, end_ms: int) -> None:
+        def utc(ms: int) -> str:
+            return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%H:%M:%S")
+
+        logger.warning("system was asleep or frozen for %dh%02dm (%s -> %s UTC); data in that window is missing",
+                       gap_s // 3600, gap_s % 3600 // 60, utc(start_ms), utc(end_ms))
+
     def _tick_s(self) -> float:
         """Longest sleep between loop iterations: the writer check, or the status file's period."""
-        every = getattr(self._status_writer, "every_s", None)
-        if isinstance(every, (int, float)) and every > 0:
-            return min(WRITER_CHECK_INTERVAL_S, every / 2)
-        return WRITER_CHECK_INTERVAL_S
+        every = self._status_writer.every_s if self._status_writer is not None else 0
+        return min(WRITER_CHECK_INTERVAL_S, every / 2) if every > 0 else WRITER_CHECK_INTERVAL_S
 
     def _close_ui(self) -> None:
-        close = getattr(self._ui, "close", None)
-        if close is None:
+        if self._ui is None:
             return
         try:
-            close()
+            self._ui.close()
         except Exception:  # noqa: BLE001
             logger.exception("dashboard close failed")
 
@@ -489,11 +454,11 @@ class MarketDataCollector:
             result = self._log_status_line(last_tick)
         except Exception:  # noqa: BLE001 - a status line bug must never stop collection
             self._log_status_failure("status line")
-        for name, part in (("staleness check", self._log_staleness), ("disk check", self._check_disk)):
-            try:
-                part()
-            except Exception:  # noqa: BLE001 - same: log once, carry on
-                self._log_status_failure(name)
+        try:
+            self._log_staleness()
+        except Exception:  # noqa: BLE001 - same: log once, carry on
+            self._log_status_failure("staleness check")
+        self._check_disk()   # guards itself
         return result
 
     def _log_status_failure(self, part: str) -> None:
@@ -519,12 +484,6 @@ class MarketDataCollector:
         from research.marketdata.dashboard import rss_mb   # lazy: dashboard imports this module
 
         mem = rss_mb()
-        set_process = getattr(self._status_writer, "set_process", None)
-        if set_process is not None:   # `watch` shows the collector's own cpu/memory, not its own
-            try:
-                set_process(cpu_pct, mem)
-            except Exception:  # noqa: BLE001 - display data only
-                logger.exception("status file process numbers not updated")
         logger.info(
             "status: %s queued=%d quarantined=%d dropped_unattributed=%d "
             "reconnects=%d connection_id=%s cpu=%.1f%% mem=%s",
@@ -537,6 +496,8 @@ class MarketDataCollector:
             cpu_pct,
             f"{mem:.0f}MB" if mem is not None else "?",
         )
+        if self._status_writer is not None:   # `watch` shows the collector's own cpu/memory
+            self._status_writer.set_process(cpu_pct, mem)
         return now, written
 
     def _check_disk(self) -> None:
@@ -612,7 +573,7 @@ class MarketDataCollector:
             step("join websocket thread", lambda: self._join_ws(ws_thread))
         # The ws thread may have failed after run() stopped waiting on it.
         ws_exc = self._ws_exc
-        if not failed and ws_exc is not None and not isinstance(ws_exc, KeyboardInterrupt):
+        if not failed and ws_exc is not None:
             reason = "error"
             first_exc = first_exc or ws_exc
 
@@ -661,7 +622,6 @@ class MarketDataCollector:
 
     def _retry_db(self, name: str, fn: Callable[[], Any]) -> Any:
         """Call fn until it succeeds; None if stop is set first."""
-        wait = self._db_retry_wait or self._stop.wait
         attempt = 0
         while True:
             try:
@@ -670,10 +630,7 @@ class MarketDataCollector:
                 delay = DB_RETRY_DELAYS_S[min(attempt, len(DB_RETRY_DELAYS_S) - 1)]
                 attempt += 1
                 logger.exception("%s failed (attempt %d); retrying in %ss", name, attempt, delay)
-            if self._stop.is_set():
-                return None
-            wait(delay)
-            if self._stop.is_set():
+            if self._stop.wait(delay):
                 return None
 
     def _on_connect(self, ms: int) -> None:
@@ -739,7 +696,7 @@ class MarketDataCollector:
                     logger.warning("dropping messages for unrequested coin %s", record.coin)
                 continue
             channel = "bbo" if isinstance(record, BboRecord) else "trades"
-            if channel not in self._channels_of(record.coin):
+            if channel not in self._allowed[record.coin]:
                 # Never store data outside coverage(): no subscription row backs it.
                 if (channel, record.coin) not in self._unrequested_logged:
                     self._unrequested_logged.add((channel, record.coin))
@@ -750,15 +707,14 @@ class MarketDataCollector:
             if connection_id is None:
                 self._drop_unattributed()
                 continue
-            if isinstance(record, BboRecord):
-                self._last_msg_ms[("bbo", record.coin)] = recv_ms
+            self._last_msg_ms[(channel, record.coin)] = recv_ms
+            if channel == "bbo":
                 self._coin_bbo[record.coin] = self._coin_bbo.get(record.coin, 0) + 1
                 self._latest_bbo[record.coin] = record
                 self._writer.submit(
                     _BBO_TABLE, self._bbo_row(record, coin_id, connection_id, recv_ms)
                 )
-            elif isinstance(record, TradeRecord):
-                self._last_msg_ms[("trades", record.coin)] = recv_ms
+            else:
                 self._num_trades += 1
                 # The first trades message per (connection, coin) is the subscribe snapshot.
                 if record.coin not in self._trades_seen:
@@ -777,7 +733,7 @@ class MarketDataCollector:
         data = msg.get("data")
         coin = data.get("coin") if isinstance(data, dict) else None
         coin_id = self._coin_ids.get(coin) if isinstance(coin, str) else None
-        if coin_id is None or "bbo" not in self._channels or coin in self._book_seeded:
+        if coin_id is None or coin in self._book_seeded:
             return
         # Mark and unsubscribe before parsing: a malformed snapshot must not leave the
         # (heavy) l2Book stream subscribed, raising on every block, for the whole run.

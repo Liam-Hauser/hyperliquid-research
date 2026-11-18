@@ -1,9 +1,7 @@
-import logging
-
 import pytest
 from sqlalchemy import func, select
 
-from research.marketdata.assets import sync_perp_assets
+from research.marketdata.assets import describe_unavailable, sync_perp_assets
 from research.marketdata.schema import Asset
 
 META = {
@@ -129,16 +127,18 @@ def test_spot_pairs_sync_as_spot_with_offset_index(md_session):
         sync_perp_assets(md_session, client, ["@999"], 3000)
 
 
-def test_delisted_coin_in_selection_is_skipped_not_fatal(md_session, caplog):
-    with caplog.at_level(logging.WARNING, logger="research.marketdata.assets"):
-        ids = sync_perp_assets(md_session, FakeClient(), ["BTC", "MATIC", "NOPE"], 0,
-                               skip_unavailable=True)
+def test_delisted_coin_in_selection_is_skipped_not_fatal(md_session):
+    """Skipped coins are simply absent from the result; the collector names them (once) and raises
+    NoAvailableCoins when none is left."""
+    ids = sync_perp_assets(md_session, FakeClient(), ["BTC", "MATIC", "NOPE"], 0, skip_unavailable=True)
     assert list(ids) == ["BTC"]
-    warned = " ".join(r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
-    assert "MATIC" in warned and "NOPE" in warned
+    assert sync_perp_assets(md_session, FakeClient(), ["MATIC", "NOPE"], 0, skip_unavailable=True) == {}
 
-    with pytest.raises(ValueError, match="MATIC.*NOPE|NOPE.*MATIC"):
-        sync_perp_assets(md_session, FakeClient(), ["MATIC", "NOPE"], 0, skip_unavailable=True)
+
+def test_describe_unavailable():
+    assert describe_unavailable(["X"], ["Y"]) == "unknown coins: X; delisted coins: Y"
+    assert describe_unavailable(["X", "Z"], []) == "unknown coins: X, Z"
+    assert describe_unavailable([], ["Y"]) == "delisted coins: Y"
 
 
 def test_default_still_raises_on_unavailable(md_session):

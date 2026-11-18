@@ -189,7 +189,7 @@ def test_replace_retries_when_a_reader_holds_the_file_then_gives_up(tmp_path, ca
 def real_collector(n):
     """A real MarketDataCollector (no network) with n coins and realistic per-coin state."""
     coins = [f"COIN{i}" for i in range(n)]
-    collector, *_ = make_collector([], coins=("BTC",), raise_after=KeyboardInterrupt())
+    collector, *_ = make_collector([], coins=("BTC",))
     collector._coins = coins
     collector._latest_bbo = {c: BboRecord(c, 1_700_000_000_000 + i, (100 + i) * PX, PX, 3, (101 + i) * PX, PX, 2)
                              for i, c in enumerate(coins)}
@@ -279,13 +279,12 @@ class RecordingWriter:
         self.process = (cpu, rss)
 
 
-def test_collector_calls_the_status_writer_each_tick_with_the_snapshot_and_quotes():
+def test_collector_calls_the_status_writer_each_tick_with_the_snapshot():
     writer = RecordingWriter()
-    collector, *_ = make_collector([lambda ws: ws.connect(1_000)], status_writer=writer, quotes=QUOTES,
-                                   duration_s=0.3)
+    collector, *_ = make_collector([lambda ws: ws.connect(1_000)], status_writer=writer, duration_s=0.3)
     collector.run()
     assert len(writer.calls) >= 3                      # every loop tick, not just once
-    assert all(isinstance(s, CollectorSnapshot) and q is QUOTES for s, q, _ in writer.calls)
+    assert all(isinstance(s, CollectorSnapshot) and q is None for s, q, _ in writer.calls)   # quotes: Task 8
 
 
 def test_collector_hands_its_own_cpu_and_memory_to_the_writer_at_the_status_tick():
@@ -310,11 +309,11 @@ def test_a_failing_status_writer_never_stops_collection_and_is_dropped(caplog):
 def test_collector_writes_a_real_status_file_without_any_dashboard(tmp_path):
     path = tmp_path / "status.json"
     collector, *_ = make_collector([lambda ws: ws.connect(1_000)], duration_s=0.2,
-                                   status_writer=StatusFileWriter(path, every_s=0.0), quotes=QUOTES)
+                                   status_writer=StatusFileWriter(path, every_s=0.0))
     collector.run()
     collector._status_writer.close()
     snap, quotes = snapshot_from_json(read_status_file(path))
-    assert quotes == QUOTES and snap.coins_requested == ["BTC"] and snap.connected
+    assert quotes is None and snap.coins_requested == ["BTC"] and snap.connected
 
 
 # -- CLI -------------------------------------------------------------------------------------------
@@ -331,7 +330,7 @@ def test_collect_passes_a_status_writer_headless_or_not_and_empty_disables_it(pa
     kwargs = _collect_kwargs(patched, ["collect", "--coins", "BTC", "--hours", "1"])
     assert isinstance(kwargs["status_writer"], StatusFileWriter)
     assert str(kwargs["status_writer"].path) == os.path.join("logs", "status.json")
-    assert kwargs["quotes"] is QUOTES and kwargs["ui"] is None       # headless: no dashboard, still a file
+    assert kwargs["ui"] is None                                      # headless: no dashboard, still a file
     assert not any(isinstance(h, EventBuffer) for h in logging.getLogger().handlers)   # cleaned up
     kwargs = _collect_kwargs(patched, ["collect", "--coins", "BTC", "--hours", "1", "--status-file", ""])
     assert "status_writer" not in kwargs

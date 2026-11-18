@@ -8,7 +8,7 @@ Each method opens its own short session and commits.
 Closing is idempotent: every close/end UPDATE only touches rows whose end
 column is still NULL, so a second close never overwrites the first one's
 values. ``close_connection`` / ``end_run`` return False (and log a WARNING)
-when there was nothing left to close.
+when there was nothing left to close. Free text is cut to its column here, once.
 """
 
 from __future__ import annotations
@@ -50,12 +50,11 @@ STATEMENT_TIMEOUT = "120s"     # for the queries that look for a crashed connect
 logger = logging.getLogger(__name__)
 
 
-def git_hash(repo_dir: str | None = None) -> str | None:
-    """`git rev-parse HEAD` in repo_dir (default cwd); None on any failure."""
+def git_hash() -> str | None:
+    """`git rev-parse HEAD` in the current directory; None on any failure."""
     try:
         result = subprocess.run(
             ["git", "rev-parse", "HEAD"],
-            cwd=repo_dir,
             capture_output=True,
             text=True,
             timeout=GIT_TIMEOUT_S,
@@ -124,36 +123,26 @@ class CollectionTracker:
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
 
-    def start_run(self, init_ms: int, notes: str | None, git_hash: str | None) -> int:
-        run = Run(
-            kind="collector",
-            init_time=init_ms,
-            git_hash=git_hash,
-            notes=None if notes is None else notes[:NOTES_MAX_CHARS],
-        )
+    def _insert(self, obj) -> int:
         with self._session_factory() as session:
-            session.add(run)
+            session.add(obj)
             session.commit()
-            return run.id
+            return obj.id
+
+    def start_run(self, init_ms: int, notes: str | None, git_hash: str | None) -> int:
+        if notes is not None and len(notes) > NOTES_MAX_CHARS:   # the full list is in the log
+            notes = notes[: NOTES_MAX_CHARS - 3] + "..."
+        return self._insert(Run(kind="collector", init_time=init_ms, git_hash=git_hash, notes=notes))
 
     def open_connection(self, run_id: int, init_ms: int) -> int:
-        conn = Connection(run_id=run_id, init_time=init_ms)
-        with self._session_factory() as session:
-            session.add(conn)
-            session.commit()
-            return conn.id
+        return self._insert(Connection(run_id=run_id, init_time=init_ms))
 
-    def add_subscription(self, connection_id: int, coin_id: int, channel: str, at_ms: int) -> int:
-        sub = ConnectionSubscription(
-            connection_id=connection_id,
-            coin_id=coin_id,
-            channel=channel,
-            subscribed_at=at_ms,
-        )
-        with self._session_factory() as session:
-            session.add(sub)
-            session.commit()
-            return sub.id
+    def add_subscription(self, connection_id: int, coin_id: int, channel: str, at_ms: int) -> None:
+        self._insert(ConnectionSubscription(
+            connection_id=connection_id, coin_id=coin_id, channel=channel, subscribed_at=at_ms))
+
+    def start_activity(self, run_id: int, coin_id: int, at_ms: int) -> None:
+        self._insert(RunAssetActivity(run_id=run_id, coin_id=coin_id, activity="collecting", started_at=at_ms))
 
     def close_connection(
         self,
@@ -166,72 +155,37 @@ class CollectionTracker:
         """Close the connection and its open subscriptions; False if it was already closed."""
         detail = None if info.detail is None else info.detail[:DETAIL_MAX_CHARS]
         with self._session_factory() as session:
-            session.execute(
-                update(ConnectionSubscription)
-                .where(
-                    ConnectionSubscription.connection_id == connection_id,
-                    ConnectionSubscription.unsubscribed_at.is_(None),
-                )
-                .values(unsubscribed_at=ended_ms)
-            )
-            result = session.execute(
-                update(Connection)
-                .where(Connection.id == connection_id, Connection.ended_time.is_(None))
-                .values(
-                    ended_time=ended_ms,
-                    end_reason=info.reason,
-                    ended_by=info.initiator,
-                    end_detail=detail,
-                    num_packets=num_packets,
-                    num_trades=num_trades,
-                )
-            )
+            result = self._close_conn(session, connection_id, ended_ms, end_reason=info.reason,
+                                      ended_by=info.initiator, end_detail=detail,
+                                      num_packets=num_packets, num_trades=num_trades)
             session.commit()
         if result.rowcount == 0:
             logger.warning("connection %d was already closed (or does not exist); left as is", connection_id)
             return False
         return True
 
-    def start_activity(self, run_id: int, coin_id: int, at_ms: int) -> None:
-        with self._session_factory() as session:
-            session.add(
-                RunAssetActivity(
-                    run_id=run_id, coin_id=coin_id, activity="collecting", started_at=at_ms
-                )
-            )
-            session.commit()
-
     def end_activities(self, run_id: int, at_ms: int) -> None:
         with self._session_factory() as session:
-            session.execute(
-                update(RunAssetActivity)
-                .where(RunAssetActivity.run_id == run_id, RunAssetActivity.ended_at.is_(None))
-                .values(ended_at=at_ms)
-            )
+            self._end_activities(session, run_id, at_ms)
             session.commit()
 
     def end_run(self, run_id: int, ended_ms: int, reason: str) -> bool:
         """End the run; False if it was already ended."""
         with self._session_factory() as session:
-            result = session.execute(
-                update(Run)
-                .where(Run.id == run_id, Run.ended_time.is_(None))
-                .values(ended_time=ended_ms, end_reason=reason)
-            )
+            result = self._end_run(session, run_id, ended_ms, reason)
             session.commit()
         if result.rowcount == 0:
             logger.warning("run %d was already ended (or does not exist); left as is", run_id)
             return False
         return True
 
-    def close_stale(self, now_ms: int) -> list[int]:
-        """Close every collector run a crashed process left open; returns their ids.
+    def close_stale(self, now_ms: int) -> None:
+        """Close every collector run a crashed process left open (each is logged with its end).
 
         The collector is the single writer (one per machine, under a lock), so a run still open when a
         collector starts is stale. Each open connection ends at its last stored row (never later than
         ``now_ms``; its init_time if it stored nothing), the run at its latest connection end. The next
         run's start time is deliberately not used: it would pretend the dead time was covered."""
-        closed: list[int] = []
         with self._session_factory() as session:
             stale = list(session.scalars(
                 select(Run).where(Run.kind == "collector", Run.ended_time.is_(None)).order_by(Run.id)))
@@ -249,25 +203,39 @@ class CollectionTracker:
                 for conn in open_conns:
                     end = seen[conn.id]
                     ends.append(end)
-                    session.execute(
-                        update(ConnectionSubscription)
-                        .where(ConnectionSubscription.connection_id == conn.id,
-                               ConnectionSubscription.unsubscribed_at.is_(None))
-                        .values(unsubscribed_at=end))
-                    session.execute(
-                        update(Connection).where(Connection.id == conn.id, Connection.ended_time.is_(None))
-                        .values(ended_time=end, end_reason="error", ended_by="network",
-                                end_detail=STALE_DETAIL))
+                    self._close_conn(session, conn.id, end, end_reason="error", ended_by="network",
+                                     end_detail=STALE_DETAIL)
                 run_end = max([run.init_time, *ends])
-                session.execute(
-                    update(RunAssetActivity)
-                    .where(RunAssetActivity.run_id == run.id, RunAssetActivity.ended_at.is_(None))
-                    .values(ended_at=run_end))
-                session.execute(
-                    update(Run).where(Run.id == run.id, Run.ended_time.is_(None))
-                    .values(ended_time=run_end, end_reason="error"))
+                self._end_activities(session, run.id, run_end)
+                self._end_run(session, run.id, run_end, "error")
                 session.commit()
-                closed.append(run.id)
                 logger.warning("closed stale run %d (ended abruptly) at %s UTC", run.id,
                                datetime.fromtimestamp(run_end / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
-        return closed
+
+    # The idempotent close/end statements shared by the normal paths and close_stale: each only touches
+    # rows whose end column is still NULL.
+
+    @staticmethod
+    def _close_conn(session: Session, connection_id: int, ended_ms: int, **values):
+        """Unsubscribe the connection's open subscriptions and close it if still open; the Connection result."""
+        session.execute(
+            update(ConnectionSubscription)
+            .where(ConnectionSubscription.connection_id == connection_id,
+                   ConnectionSubscription.unsubscribed_at.is_(None))
+            .values(unsubscribed_at=ended_ms))
+        return session.execute(
+            update(Connection).where(Connection.id == connection_id, Connection.ended_time.is_(None))
+            .values(ended_time=ended_ms, **values))
+
+    @staticmethod
+    def _end_activities(session: Session, run_id: int, at_ms: int) -> None:
+        session.execute(
+            update(RunAssetActivity)
+            .where(RunAssetActivity.run_id == run_id, RunAssetActivity.ended_at.is_(None))
+            .values(ended_at=at_ms))
+
+    @staticmethod
+    def _end_run(session: Session, run_id: int, ended_ms: int, reason: str):
+        return session.execute(
+            update(Run).where(Run.id == run_id, Run.ended_time.is_(None))
+            .values(ended_time=ended_ms, end_reason=reason))
