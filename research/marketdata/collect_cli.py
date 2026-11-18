@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import json
 import shutil
 import logging
 import math
@@ -30,16 +31,15 @@ from research.marketdata.coins import dex_of
 from research.marketdata.collector import MarketDataCollector
 from research.marketdata.diskguard import DiskGuard
 from research.marketdata.dashboard import (
-    EventBuffer, Extras, FOOTER_ROWS, HEADER_ROWS, RemoteFrame, TerminalDashboard, dashboard_supported,
+    EventBuffer, FOOTER_ROWS, HEADER_ROWS, RemoteFrame, TerminalDashboard, dashboard_supported,
     glyphs_for, render, windows_key,
 )
 from research.marketdata.inventory import InventoryView, load_inventory, print_plain, run_viewer
 from research.marketdata.keepawake import keep_awake
 from research.marketdata import status_page
-from research.marketdata.stablecoins import resolve_quotes
+from research.marketdata.stablecoins import NO_QUOTES, resolve_quotes
 from research.marketdata.status_file import (
-    DEFAULT_PATH as DEFAULT_STATUS_FILE, STALE_AFTER_S, StatusFileWriter, extras_from_json,
-    read_status_file, snapshot_from_json,
+    DEFAULT_PATH as DEFAULT_STATUS_FILE, StatusFileWriter, parse_status, status_age_s,
 )
 from research.marketdata.parsers import DATA_CHANNELS
 from research.marketdata.assets import NoAvailableCoins, describe_unavailable, find_unavailable, sync_perp_assets
@@ -488,7 +488,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             logger.info("collecting until %s UTC (%.1f h)", f"{args.until:%Y-%m-%d %H:%M}", duration_s / 3600)
         client = default_client(max_retries=5)
         coins, notes_prefix, from_file = _resolve_coins(args, client)
-        quotes, extra = None, []
+        quotes, extra = NO_QUOTES, []
         if "bbo" in args.channels:
             # Coins priced in another stablecoin also need that stablecoin's USDC spot pair, so the
             # dashboard can show USDC prices. Stored prices stay raw; the pairs are ordinary rows.
@@ -497,8 +497,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             except Exception as exc:  # noqa: BLE001 - display-only: never abort a collection for it
                 logger.warning("stablecoin lookup failed (%s); collecting without USDC conversion pairs",
                                exc)
-                quotes = None
-            extra = [p for p in quotes.pair_coins if p not in coins] if quotes is not None else []
+            extra = [p for p in quotes.pair_coins if p not in coins]
             for pair in extra:
                 logger.info("also collecting %s (%s) to convert prices to USDC", quotes.labels[pair], pair)
             if extra:
@@ -523,7 +522,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
         if status_path:   # written headless too: `watch` draws the same dashboard from this file
             events = EventBuffer()   # recent WARNING+ lines for the file (the log file has them all)
             logging.getLogger().addHandler(events)
-            status_writer = StatusFileWriter(status_path, events=events)
+            status_writer = StatusFileWriter(status_path, events=events, quotes=quotes)
             collector_extra["status_writer"] = status_writer
         if from_file:   # a restart skips coins delisted since the selection; a first start is strict
             collector_extra["asset_sync"] = functools.partial(sync_perp_assets, skip_unavailable=True)
@@ -584,47 +583,37 @@ def add_watch_parser(subparsers) -> None:
 
 class StatusWatcher:
     """Callable for ``TerminalDashboard.tick``: the latest ``RemoteFrame`` from the status file, or a
-    message string. Reads the file at most once per ``min_interval_s``; a missing or half-written
+    message string. The file is parsed again only when its bytes changed; a missing or half-written
     file keeps the previous good frame (or a message) and is simply read again later."""
 
-    def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time,
-                 monotonic: Callable[[], float] = time.monotonic, min_interval_s: float = 1.0) -> None:
+    def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time) -> None:
         self.path = Path(path)
         self._clock = clock
-        self._monotonic = monotonic
-        self._min_interval_s = min_interval_s
-        self._read_at = float("-inf")
-        self._written_at_ms: float | None = None
+        self._raw: bytes | None = None
+        self._doc: dict | None = None
         self._parsed: tuple | None = None     # (snapshot, quotes, extras) of the last good file
         self._message = "no status file yet"
 
     def __call__(self) -> RemoteFrame | str:
-        now = self._monotonic()
-        if now - self._read_at >= self._min_interval_s:
-            self._read_at = now
-            self._refresh()
-        if self._parsed is None:
-            return self._message
-        snap, quotes, extras = self._parsed
-        age = self._clock() - self._written_at_ms / 1000
-        return RemoteFrame(snap, quotes, extras, age if age > STALE_AFTER_S else None)
-
-    def _refresh(self) -> None:
-        doc = read_status_file(self.path)
-        if doc is None:
+        try:
+            raw = self.path.read_bytes()
+        except OSError:
+            raw = None
+        if raw is None:
             if self._parsed is None:
                 self._message = (f"status file {self.path} unreadable, retrying" if self.path.exists()
                                  else f"no status file yet ({self.path}): is the collector running?")
-            return
-        try:
-            snap, quotes = snapshot_from_json(doc)
-            parsed = (snap, quotes, extras_from_json(doc))
-            written_at = float(doc["written_at"])
-        except (KeyError, TypeError, ValueError):
-            if self._parsed is None:
-                self._message = f"{self.path} is not a collector status file; waiting"
-            return
-        self._parsed, self._written_at_ms = parsed, written_at
+        elif raw != self._raw:
+            self._raw = raw
+            try:
+                doc = json.loads(raw)
+                self._parsed, self._doc = parse_status(doc), doc
+            except ValueError:    # half-written, or not a status file: keep the last good frame
+                if self._parsed is None:
+                    self._message = f"{self.path} is not a collector status file; waiting"
+        if self._parsed is None:
+            return self._message
+        return RemoteFrame(*self._parsed, status_age_s(self._doc, self._clock()))
 
 
 # -- status-page: the same status file as a read-only web page for a phone (Tailscale) -------------
@@ -720,12 +709,9 @@ def run_watch(args, *, stream=None, key_source: Callable[[], str | None] = windo
         if isinstance(frame, str):
             print(frame, file=stream)
             return 1
-        ex = frame.extras
-        lines = render(frame.snap, Extras({}, ex.cpu_pct, ex.rss_mb, ex.events, ex.errors),
-                       width=shutil.get_terminal_size((120, 40)).columns,
+        lines = render(frame.snap, frame.extras, width=shutil.get_terminal_size((120, 40)).columns,
                        height=len(frame.snap.coins) + HEADER_ROWS + FOOTER_ROWS, color=False,
-                       glyphs=glyphs_for(stream), quotes=frame.quotes, stale_age_s=frame.stale_age_s,
-                       remote=True)
+                       glyphs=glyphs_for(stream), quotes=frame.quotes, age_s=frame.age_s, remote=True)
         print("\n".join(line.rstrip() for line in lines), file=stream)
         return 0
     quit_requested = False

@@ -1,7 +1,7 @@
 """Stablecoin per coin and the USDC spot pair that converts it; no network."""
 import pytest
 
-from research.marketdata.stablecoins import load_stablecoins, resolve_quotes
+from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo, load_stablecoins, resolve_quotes
 
 SPOT = {
     "tokens": [{"index": 0, "name": "USDC", "szDecimals": 8}, {"index": 360, "name": "USDH", "szDecimals": 2},
@@ -58,3 +58,11 @@ def test_unknown_collateral_without_a_usdc_pair_fails_clearly():
         resolve_quotes(Client(), ["odd:X"])
     with pytest.raises(ValueError, match="no USDC spot pair"):
         resolve_quotes(Client(), ["unlisted:X"])
+
+
+def test_quote_info_stable_and_label_accessors_and_the_empty_default():
+    q = QuoteInfo({"flx:GOLD": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
+    assert [q.stable(c) for c in ("flx:GOLD", "@230", "BTC")] == ["USDH", "USDC", "-"]
+    assert (q.label("@230"), q.label("BTC")) == ("USDH/USDC", "BTC")
+    assert NO_QUOTES == QuoteInfo({}, {}) and NO_QUOTES.pair_coins == [] and NO_QUOTES.pair_for("BTC") is None
+    assert (NO_QUOTES.stable("BTC"), NO_QUOTES.label("BTC")) == ("-", "BTC")

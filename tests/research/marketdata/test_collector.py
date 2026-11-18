@@ -697,16 +697,18 @@ def test_older_l2book_seed_does_not_override_a_newer_bbo_for_annotation():
     assert trade["best_bid_at_recv"] == 100 * PX
 
 
-def test_l2book_ignored_when_coin_unknown():
+def test_l2book_ignored_when_bbo_not_requested_or_coin_unknown():
     script = [
         lambda ws: ws.connect(1_000),
-        lambda ws: ws.message(l2_msg("DOGE", 1_050), 1_060),
+        lambda ws: ws.message(l2_msg("BTC", 1_050), 1_060),    # a trades-only run: never stored
+        lambda ws: ws.message(l2_msg("DOGE", 1_050), 1_060),   # not a requested coin
         stop_run,
     ]
-    collector, built, _, writer, _ = make_collector(script)
+    collector, built, _, writer, _ = make_collector(script, channels=("trades",))
     collector.run()
     assert _bbo_rows(writer) == []
     assert getattr(built[0], "unsubscribed", []) == []
+    assert getattr(built[0], "snapshots", []) == []
 
 
 def test_malformed_l2book_still_unsubscribes_and_logs_once(caplog):
@@ -761,11 +763,11 @@ def test_snapshot_counts_per_coin_outages_and_connection_state():
     collector, *_ = make_collector(script, coins=("BTC", "ETH"))
     collector.run()
     snap = collector.snapshot()
-    assert snap.run_id == 7 and snap.coins_requested == ["BTC", "ETH"]
+    assert snap.run_id == 7 and [c.coin for c in snap.coins] == ["BTC", "ETH"]
     by = {c.coin: c for c in snap.coins}
     assert (by["BTC"].bbo_count, by["BTC"].trade_count) == (2, 0)
     assert (by["ETH"].bbo_count, by["ETH"].trade_count) == (0, 0)   # its only trade is the subscribe replay
-    assert by["BTC"].bbo is None          # latest bbo is per connection; cleared at the reconnect
+    assert (by["BTC"].bid_px, by["BTC"].ask_px) == (None, None)   # latest bbo is per connection; cleared at the reconnect
     assert (snap.outages, snap.outage_ms) == (1, 2_000)
     assert snap.reconnects == 0           # ScriptedWs reports 0; the real client counts
 
@@ -1371,7 +1373,7 @@ def test_a_long_freeze_logs_one_sleep_line_and_no_status_burst(monkeypatch, capl
         def __init__(self):
             self.calls = 0
 
-        def maybe_write(self, snapshot_fn, quotes, now):
+        def maybe_write(self, snapshot_fn, now):
             self.calls += 1
             if self.calls == 3:
                 holder["clock"].now += 3 * 3600 * 1000
@@ -1389,7 +1391,7 @@ def test_a_long_freeze_logs_one_sleep_line_and_no_status_burst(monkeypatch, capl
 
     messages = [r.getMessage() for r in caplog.records]
     (at,) = [i for i, m in enumerate(messages) if "asleep or frozen" in m]
-    assert messages[at] == ("system was asleep or frozen for 3h00m (00:00:05 -> 03:00:05 UTC); "
-                            "data in that window is missing")
+    assert messages[at] == ("system was asleep or frozen for 3h00m (1970-01-01 00:00:05 -> 03:00:05 UTC); "
+                            "data in that window may be missing")
     assert caplog.records[at].levelno == logging.WARNING
     assert sum(m.startswith("status:") for m in messages[at:]) <= 1

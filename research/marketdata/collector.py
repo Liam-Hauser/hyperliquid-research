@@ -62,7 +62,8 @@ def _epoch_ms() -> int:
 @dataclass(frozen=True)
 class CoinSnapshot:
     coin: str
-    bbo: BboRecord | None        # latest BBO on the current connection (None until one arrives)
+    bid_px: int | None           # latest BBO on the current connection (None until one arrives)
+    ask_px: int | None
     bbo_count: int               # bbo rows submitted this run (incl. l2Book starting rows)
     trade_count: int             # live trades this run (the trades replayed on each subscribe are stored,
                                  # but not counted here, so they never inflate a coin's trade rate)
@@ -77,8 +78,6 @@ class CollectorSnapshot:
     started_ms: int | None
     elapsed_s: float             # on the same monotonic clock as the run's deadline
     duration_s: float
-    channels: list[str]
-    coins_requested: list[str]
     connected: bool
     connected_since_ms: int | None
     down_since_ms: int | None    # set while disconnected after a drop
@@ -181,7 +180,7 @@ class MarketDataCollector:
         self.stopped_for_low_disk = False   # set when the disk guard ended the run (the CLI exits 4)
         self._ui = ui                      # optional live display: ui.tick(CollectorSnapshot)
         self._ui_interval_s = ui_interval_s
-        # Headless live view: .maybe_write(snapshot_fn, quotes, now) every loop tick (it decides when a
+        # Headless live view: .maybe_write(snapshot_fn, now) every loop tick (it decides when a
         # write is due); the status tick hands it this process's cpu/memory via .set_process(cpu, rss_mb).
         self._status_writer = status_writer
         self._coin_bbo: dict[str, int] = {}
@@ -335,15 +334,17 @@ class MarketDataCollector:
         for (_channel, coin), t in list(self._last_msg_ms.items()):   # one pass: linear in coins
             if t > last.get(coin, -1):
                 last[coin] = t
-        coins = [CoinSnapshot(coin, latest.get(coin), self._coin_bbo.get(coin, 0),
-                              self._coin_trades.get(coin, 0), last.get(coin))
-                 for coin in self._coins]
+        coins = []
+        for coin in self._coins:
+            b = latest.get(coin)
+            coins.append(CoinSnapshot(coin, b.bid_px if b else None, b.ask_px if b else None,
+                                      self._coin_bbo.get(coin, 0), self._coin_trades.get(coin, 0),
+                                      last.get(coin)))
         ws = self._ws
         return CollectorSnapshot(
             run_id=self._run_id, now_ms=self._clock_ms(), started_ms=self._started_ms,
             elapsed_s=(time.monotonic() - self._wait_start) if self._wait_start is not None else 0.0,
-            duration_s=self._duration_s, channels=list(self._channels),
-            coins_requested=list(self._coins), connected=self._connection_id is not None,
+            duration_s=self._duration_s, connected=self._connection_id is not None,
             connected_since_ms=self._connected_since_ms, down_since_ms=self._down_since_ms,
             reconnects=ws.reconnect_count if ws is not None else 0, outages=self._outages,
             outage_ms=self._outage_ms, writer=self._writer.stats(),
@@ -366,7 +367,7 @@ class MarketDataCollector:
         if self._status_writer is None:
             return
         try:
-            self._status_writer.maybe_write(self.snapshot, None, time.monotonic())
+            self._status_writer.maybe_write(self.snapshot, time.monotonic())
         except Exception:  # noqa: BLE001 - the status file must never stop collection
             logger.exception("status file update failed and was disabled; collection continues")
             self._status_writer = None
@@ -414,11 +415,12 @@ class MarketDataCollector:
 
     @staticmethod
     def _log_sleep_gap(gap_s: float, start_ms: int, end_ms: int) -> None:
-        def utc(ms: int) -> str:
-            return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%H:%M:%S")
+        def utc(ms: int, fmt: str) -> str:
+            return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime(fmt)
 
-        logger.warning("system was asleep or frozen for %dh%02dm (%s -> %s UTC); data in that window is missing",
-                       gap_s // 3600, gap_s % 3600 // 60, utc(start_ms), utc(end_ms))
+        # A stall of the main thread alone also lands here while data keeps flowing: "may be missing".
+        logger.warning("system was asleep or frozen for %dh%02dm (%s -> %s UTC); data in that window may be missing",
+                       gap_s // 3600, gap_s % 3600 // 60, utc(start_ms, "%Y-%m-%d %H:%M:%S"), utc(end_ms, "%H:%M:%S"))
 
     def _tick_s(self) -> float:
         """Longest sleep between loop iterations: the writer check, or the status file's period."""
@@ -733,7 +735,7 @@ class MarketDataCollector:
         data = msg.get("data")
         coin = data.get("coin") if isinstance(data, dict) else None
         coin_id = self._coin_ids.get(coin) if isinstance(coin, str) else None
-        if coin_id is None or coin in self._book_seeded:
+        if coin_id is None or "bbo" not in self._allowed.get(coin, ()) or coin in self._book_seeded:
             return
         # Mark and unsubscribe before parsing: a malformed snapshot must not leave the
         # (heavy) l2Book stream subscribed, raising on every block, for the whole run.

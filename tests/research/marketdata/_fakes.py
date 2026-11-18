@@ -12,7 +12,6 @@ from typing import Any
 import websocket
 
 from research.marketdata.collector import CoinSnapshot, CollectorSnapshot, MarketDataCollector
-from research.marketdata.parsers import BboRecord
 from research.marketdata.schema import Asset
 from research.marketdata.stablecoins import QuoteInfo
 from research.marketdata.ws_client import DisconnectInfo, HyperliquidWsClient
@@ -367,16 +366,14 @@ QUOTES = QuoteInfo({"BTC": "USDC", "xyz:NVDA": "USDH"}, {"USDH": "@230"}, {"@230
 
 def make_snap(n_coins=2, **kw):
     coins = [
-        CoinSnapshot("BTC", BboRecord("BTC", 1_700_000_000_123, 73748 * PX, PX, 3, 73749 * PX, PX // 2, 2),
-                     5_000, 400, 4_599_500),
-        CoinSnapshot("xyz:NVDA", BboRecord("xyz:NVDA", 7, None, None, None, 23103 * PX // 100, 3 * PX, 1),
-                     3, 0, None),                 # one side missing, no message yet
-        CoinSnapshot("@230", None, 0, 0, 4_000_000),   # no book at all
+        CoinSnapshot("BTC", 73748 * PX, 73749 * PX, 5_000, 400, 4_599_500),
+        CoinSnapshot("xyz:NVDA", None, 23103 * PX // 100, 3, 0, None),   # one side missing, no message yet
+        CoinSnapshot("@230", None, None, 0, 0, 4_000_000),               # no book at all
     ][:n_coins]
     base = dict(
         run_id=12, now_ms=4_600_000, started_ms=1_000_000, elapsed_s=3_600.5, duration_s=86_400.0,
-        channels=["bbo", "trades"], coins_requested=[c.coin for c in coins], connected=True,
-        connected_since_ms=1_000_000, down_since_ms=None, reconnects=2, outages=1, outage_ms=1_800,
+        connected=True, connected_since_ms=1_000_000, down_since_ms=None, reconnects=2, outages=1,
+        outage_ms=1_800,
         writer={"written": {"bbo": 1_204_331, "trades": 98_412}, "queued": 12, "quarantined": 0,
                 "failed_attempts": 1, "alive": True, "spilled": 0},
         dropped_unattributed=4, coins=coins, malformed=7, disk_free_gb=123.456)
@@ -385,7 +382,6 @@ def make_snap(n_coins=2, **kw):
 
 
 def big_snap(n):
-    coins = [CoinSnapshot(f"COIN{i}", BboRecord(f"COIN{i}", 1_700_000_000_000 + i, (100 + i) * PX, PX, 3,
-                                                (101 + i) * PX, PX, 2), 10_000 + i, 500 + i, 4_599_000)
+    coins = [CoinSnapshot(f"COIN{i}", (100 + i) * PX, (101 + i) * PX, 10_000 + i, 500 + i, 4_599_000)
              for i in range(n)]
-    return make_snap(0, coins=coins, coins_requested=[c.coin for c in coins])
+    return make_snap(0, coins=coins)

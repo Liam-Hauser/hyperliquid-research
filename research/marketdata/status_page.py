@@ -1,15 +1,12 @@
 """Read-only status page of a headless collector, for a phone browser over Tailscale.
 
-``serve`` answers ``GET``/``HEAD`` on ``/`` (a small self-contained HTML page that refreshes itself every
-10 s: no scripts, no external resources) and ``/status.json`` (the collector's status file). The file
-is read on every request; the collector writes it, this process never writes anything.
+The server answers ``GET /`` with a small self-contained HTML page that refreshes itself every 10 s
+(no scripts, no external resources); every other path is a 404 and every other method the stdlib's
+501. The status file is read on every request; the collector writes it, this process never does.
 
-Reachability is the point: the page must be visible only on this machine or on the Tailscale interface
-(a private WireGuard network), never on the LAN or the internet. ``allowed_bind`` is the allow-list
-(loopback, ``localhost``, IPv4 in 100.64.0.0/10) and ``make_server`` refuses any other host before it
-binds a socket. There is no wildcard bind and no way to turn the check off.
-
-No database access, no network client.
+The page must be visible only on this machine or on the Tailscale interface (a private WireGuard
+network), never on the LAN or the internet: ``allowed_bind`` is the allow-list (loopback,
+``localhost``, IPv4 in 100.64.0.0/10) and ``make_server`` refuses any other host before it binds.
 """
 
 from __future__ import annotations
@@ -17,8 +14,6 @@ from __future__ import annotations
 import collections
 import html as _html
 import ipaddress
-import json
-import math
 import logging
 import os
 import socket
@@ -29,11 +24,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from research.marketdata.coins import is_spot
 from research.marketdata.collector import CollectorSnapshot
 from research.marketdata.dashboard import RATE_WINDOW_S, STALE_S, _usdc_mid, fmt_duration, fmt_price
-from research.marketdata.coins import is_spot
+from research.marketdata.stablecoins import QuoteInfo
 from research.marketdata.status_file import (
-    DEFAULT_PATH, STALE_AFTER_S, extras_from_json, read_status_file, snapshot_from_json,
+    DEFAULT_PATH, STALE_AFTER_S, Extras, parse_status, read_status_file, status_age_s,
 )
 from research.marketdata.units import PX_SCALE
 
@@ -42,7 +38,6 @@ DEFAULT_PORT = 8787
 REFRESH_S = 10
 EVENT_LINES = 5
 REQUEST_TIMEOUT_S = 10.0         # a stalled client must not hold a thread forever
-MAX_DRAIN_BYTES = 64 * 1024      # request body read (and discarded) before a 405
 _TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")   # CGNAT range Tailscale assigns from
 
 
@@ -159,7 +154,7 @@ def _card(label: str, value: str, cls: str = "") -> str:
 
 def _state(snap: CollectorSnapshot, age_s: float | None) -> tuple[str, str, str]:
     """(label, css class, detail) of the collector."""
-    if age_s is None or not math.isfinite(age_s):
+    if age_s is None:
         return "STALE", "st-red", "status time unknown: the status file has no valid write time"
     if age_s > STALE_AFTER_S:
         return (f"STALE {fmt_duration(age_s)}", "st-red",
@@ -176,20 +171,11 @@ def _fmt_rate(rate: float | None) -> str:
     return "-" if rate is None else f"{rate:.1f}"
 
 
-def render_status_html(status: dict | None, age_s: float | None,
+def render_status_html(snap: CollectorSnapshot, quotes: QuoteInfo, extras: Extras, age_s: float | None,
                        rates: dict[str, float] | None = None) -> str:
-    """The whole page for one status document (``None``: no file yet) whose age is ``age_s``.
-    ``rates`` (coin -> bbo/s) adds a bbo/s column when given ("-" for a coin without a rate yet).
-    ``age_s`` None with a document means the write time is unknown: shown as STALE. Pure: no clock, no I/O. Every piece of
-    text from the document is HTML-escaped."""
-    if status is None:
-        return _message_page("no status file yet: is the collector running?")
-    try:
-        snap, quotes = snapshot_from_json(status)
-        extras = extras_from_json(status)
-    except (KeyError, TypeError, ValueError, IndexError):
-        return _message_page("not a collector status file; waiting", "st-red")
-
+    """The whole page for one parsed status document whose age is ``age_s`` (None: the write time is
+    unknown, shown as STALE). ``rates`` (coin -> bbo/s) adds a bbo/s column when given ("-" for a coin
+    without a rate yet). Pure: no clock, no I/O. Every piece of text from the document is HTML-escaped."""
     label, style, detail = _state(snap, age_s)
     run = f"run {snap.run_id}" if snap.run_id is not None else "run -"
     out = [f'<h1>hl collector &middot; {_e(run)}</h1>',
@@ -254,15 +240,14 @@ def render_status_html(status: dict | None, age_s: float | None,
             f'{_e(msg)}</li>' for stamp, level, msg in extras.events[-EVENT_LINES:]) + "</ul>")
     else:
         out.append('<div class="d">none</div>')
-    age = "" if age_s is None or not math.isfinite(age_s) else f" &middot; file age {_e(fmt_duration(age_s))}"
+    age = "" if age_s is None else f" &middot; file age {_e(fmt_duration(age_s))}"
     out.append(f'<footer>read-only &middot; refreshes every {REFRESH_S} s{age}</footer>')
     return _page("".join(out), f"hl collector {label}")
 
 
-def _coin_table(snap: CollectorSnapshot, quotes, rates: dict[str, float] | None) -> str:
-    labels = quotes.labels if quotes is not None else {}
-    by_coin = {c.coin: c for c in snap.coins}
-    convert = bool(quotes is not None and quotes.pair_of)
+def _coin_table(snap: CollectorSnapshot, quotes: QuoteInfo, rates: dict[str, float] | None) -> str:
+    convert = bool(quotes.pair_of)
+    by_coin = {c.coin: c for c in snap.coins} if convert else {}
     head = ["coin"] + (["stable"] if convert else []) + ["bid", "ask", "spread bp", "mid"]
     head += ["mid USDC"] if convert else []
     head += (["bbo/s"] if rates is not None else []) + ["bbo", "trades", "last"]
@@ -272,17 +257,15 @@ def _coin_table(snap: CollectorSnapshot, quotes, rates: dict[str, float] | None)
     for c in ordered:
         age = None if c.last_msg_ms is None else (snap.now_ms - c.last_msg_ms) / 1000
         health = "r" if not snap.connected else "y" if age is None or age > STALE_S else "g"
-        b = c.bbo
-        bid, ask = (b.bid_px, b.ask_px) if b else (None, None)
+        bid, ask = c.bid_px, c.ask_px
         if bid is not None and ask is not None and bid + ask > 0:
             spread = f"{(ask - bid) / ((bid + ask) / 2) * 1e4:.1f}"
             mid = fmt_price((bid + ask) // 2)
             usdc = _usdc_mid(c.coin, (bid + ask) / 2 / PX_SCALE, quotes, by_coin)
         else:
             spread = mid = usdc = "-"
-        stable = (quotes.stable_of.get(c.coin) if quotes is not None else None) or (
-            "USDC" if c.coin in labels else "-")
-        cells = [f'<td><span class="{health}">&#9679;</span> {_e(labels.get(c.coin, c.coin))}</td>']
+        stable = quotes.stable(c.coin)
+        cells = [f'<td><span class="{health}">&#9679;</span> {_e(quotes.label(c.coin))}</td>']
         if convert:
             cells.append(f'<td class="{"d" if stable in ("USDC", "-") else "c"}">{_e(stable)}</td>')
         cells += [f"<td>{_e(fmt_price(bid))}</td>", f"<td>{_e(fmt_price(ask))}</td>",
@@ -299,10 +282,12 @@ def _coin_table(snap: CollectorSnapshot, quotes, rates: dict[str, float] | None)
 
 # -- the server --------------------------------------------------------------------------------------
 
-_HTML = "text/html; charset=utf-8"
-_JSON = "application/json"
-# default-src 'none': even if text got through unescaped, nothing could load or run
-_CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    # default-src 'none': even if text got through unescaped, nothing could load or run
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+}
 
 
 class StatusHandler(BaseHTTPRequestHandler):
@@ -314,56 +299,21 @@ class StatusHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - silence request logging
         pass
 
-    def _send(self, code: int, content_type: str, body: bytes, *, head: bool = False,
-              extra: dict[str, str] | None = None) -> None:
+    def _send(self, code: int, body: bytes, content_type: str = "text/html; charset=utf-8") -> None:
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", _CSP)
-        for k, v in (extra or {}).items():
+        for k, v in _HEADERS.items():
             self.send_header(k, v)
         self.end_headers()
-        if not head:
-            self.wfile.write(body)
-
-    def _serve(self, head: bool) -> None:
-        path = self.path.split("?", 1)[0].split("#", 1)[0]   # not urlsplit: "//host/x" would parse as a host
-        if path not in ("/", "/status.json"):
-            self._send(404, "text/plain; charset=utf-8", b"not found\n", head=head)
-            return
-        status = read_status_file(self.server.status_file)      # type: ignore[attr-defined]
-        if path == "/status.json":
-            if status is None:
-                self._send(503, _JSON, b'{"error":"no status file yet"}', head=head)
-            else:
-                self._send(200, _JSON, json.dumps(status, separators=(",", ":")).encode(), head=head)
-            return
-        self._send(200, _HTML, self.server.page(status).encode(), head=head)   # type: ignore[attr-defined]
+        self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
-        self._serve(head=False)
-
-    def do_HEAD(self) -> None:  # noqa: N802
-        self._serve(head=True)
-
-    def _not_allowed(self) -> None:
-        # Read the request body first (at most 64 KiB): closing a socket with unread bytes makes
-        # Windows send a reset, which the client can see before it has read the 405.
-        try:
-            length = int(self.headers.get("Content-Length", 0))
-        except (TypeError, ValueError):
-            length = 0
-        if length > 0:
-            try:
-                self.rfile.read(min(length, MAX_DRAIN_BYTES))
-            except OSError:   # timed out or reset: reply anyway
-                pass
-        self._send(405, "text/plain; charset=utf-8", b"read-only: GET and HEAD only\n",
-                   extra={"Allow": "GET, HEAD"})
-
-    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _not_allowed  # noqa: N815
+        path = self.path.split("?", 1)[0].split("#", 1)[0]   # not urlsplit: "//host/x" would parse as a host
+        if path != "/":
+            self._send(404, b"not found\n", "text/plain; charset=utf-8")
+            return
+        self._send(200, self.server.page(read_status_file(self.server.status_file)).encode())   # type: ignore[attr-defined]
 
 
 class _StatusServer(ThreadingHTTPServer):
@@ -374,34 +324,25 @@ class _StatusServer(ThreadingHTTPServer):
     rates: RateTracker
 
     def server_bind(self) -> None:
-        # HTTPServer.server_bind = TCPServer.server_bind (SO_REUSEADDR/PORT, bind) + socket.getfqdn(host),
-        # a reverse DNS lookup that can stall for seconds at startup on a Tailscale address. Do the
-        # first part only; the name is informational.
+        # HTTPServer.server_bind also calls socket.getfqdn(host): a reverse DNS lookup that can stall
+        # for seconds on a Tailscale address. Do the TCPServer part only; the name is informational.
         socketserver.TCPServer.server_bind(self)
         self.server_name = str(self.server_address[0])
         self.server_port = self.server_address[1]
 
-    def page(self, status: dict | None) -> str:
-        """HTML for ``status`` using its age on this machine's clock."""
-        age = None
-        rates = None
-        if status is not None:
-            try:
-                raw = time.time() - float(status["written_at"]) / 1000
-                age = max(0.0, raw) if math.isfinite(raw) else None    # max() would turn nan into 0
-                rates = self.rates.update(snapshot_from_json(status)[0])
-            except (KeyError, TypeError, ValueError, IndexError):
-                age = None
-        return render_status_html(status, age, rates)
+    def page(self, doc: dict | None) -> str:
+        """HTML for the status document ``doc`` (None: no file yet), aged on this machine's clock."""
+        if doc is None:
+            return _message_page("no status file yet: is the collector running?")
+        try:
+            snap, quotes, extras = parse_status(doc)
+        except ValueError:
+            return _message_page("not a collector status file; waiting", "st-red")
+        return render_status_html(snap, quotes, extras, status_age_s(doc, time.time()), self.rates.update(snap))
 
 
 class _StatusServerV6(_StatusServer):
     address_family = socket.AF_INET6
-
-
-def server_class_for(host: str) -> type[_StatusServer]:
-    """An IPv6 literal (``::1``) needs an AF_INET6 server; everything else is IPv4."""
-    return _StatusServerV6 if ":" in host else _StatusServer
 
 
 def make_server(host: str, port: int, status_file: str | os.PathLike = DEFAULT_PATH) -> _StatusServer:
@@ -412,15 +353,10 @@ def make_server(host: str, port: int, status_file: str | os.PathLike = DEFAULT_P
                          f"address is allowed")
     if host.lower() == "localhost":
         host = "127.0.0.1"
-    srv = server_class_for(host)((host, port), StatusHandler)
+    srv = (_StatusServerV6 if ":" in host else _StatusServer)((host, port), StatusHandler)   # ::1 needs AF_INET6
     srv.status_file = Path(status_file)
     srv.rates = RateTracker()
     return srv
-
-
-def serve(host: str, port: int, status_file: str | os.PathLike = DEFAULT_PATH) -> None:
-    """Bind, then serve until interrupted (Ctrl+C)."""
-    serve_server(make_server(host, port, status_file))
 
 
 def serve_server(srv: _StatusServer) -> None:
@@ -435,7 +371,3 @@ def serve_server(srv: _StatusServer) -> None:
         pass
     finally:
         srv.server_close()
-
-
-__all__ = ["DEFAULT_HOST", "DEFAULT_PORT", "RateTracker", "allowed_bind", "make_server",
-           "render_status_html", "serve", "serve_server", "server_class_for"]

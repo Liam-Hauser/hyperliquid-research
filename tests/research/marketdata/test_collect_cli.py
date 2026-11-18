@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from research.cli import main
-from research.marketdata.stablecoins import QuoteInfo
+from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo
 from research.marketdata.universe import CoinVolume
 
 pytestmark = pytest.mark.usefixtures("isolated", "db_url")
@@ -330,6 +330,20 @@ def test_stablecoin_pairs_are_collected_bbo_only(patched, monkeypatch):
     monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes", lambda client, coins: quotes)
     main(["collect", "--coins", "flx:GOLD", "--hours", "1"])
     assert patched.call_args[1]["bbo_only"] == ["@230"]
+
+
+def test_the_status_file_writer_gets_the_resolved_quotes_or_no_quotes(patched, monkeypatch):
+    quotes = QuoteInfo({"flx:GOLD": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
+    monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes", lambda client, coins: quotes)
+    with patch("research.marketdata.collect_cli.StatusFileWriter") as writer_cls:
+        main(["collect", "--coins", "flx:GOLD", "--hours", "1"])
+        assert writer_cls.call_args.kwargs["quotes"] is quotes
+        main(["collect", "--coins", "flx:GOLD", "--hours", "1", "--channels", "trades"])   # no bbo: no lookup
+        assert writer_cls.call_args.kwargs["quotes"] is NO_QUOTES
+        monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes",
+                            lambda client, coins: (_ for _ in ()).throw(ConnectionError("api unreachable")))
+        main(["collect", "--coins", "flx:GOLD", "--hours", "1"])
+        assert writer_cls.call_args.kwargs["quotes"] is NO_QUOTES
 
 
 def _guarded_paths(patched, monkeypatch, url, data_dir):

@@ -21,7 +21,8 @@ ES_SYSTEM_REQUIRED = 0x00000001
 
 def _set_state(flags: int) -> bool:
     try:
-        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        if not ctypes.windll.kernel32.SetThreadExecutionState(flags):   # failure is a 0 return, not a raise
+            raise OSError("SetThreadExecutionState returned 0")
     except Exception as exc:  # noqa: BLE001 - a convenience: never a reason not to collect
         logger.warning("could not change the Windows sleep request (%r); the machine may sleep mid-run", exc)
         return False

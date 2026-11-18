@@ -163,7 +163,7 @@ machine without silent gaps or silent data loss. The behaviour that matters over
 snapshot every 2 s (atomically; negligible CPU), also with `--no-dashboard`. `python -m research.cli watch
 [--status-file PATH]` draws the same dashboard from that file (scrolling and the `i` data overview included; marked
 STALE when the file is older than 10 s), so it works over SSH. `python -m research.cli status-page --host
-<tailscale ip> [--port 8787]` serves a read-only phone page (auto-refresh every 10 s, `/status.json`) built from the
+<tailscale ip> [--port 8787]` serves a read-only phone page (auto-refresh every 10 s) built from the
 same file; it binds only to loopback or a Tailscale (100.64.0.0/10) address and refuses anything else, and it needs no
 database.
 

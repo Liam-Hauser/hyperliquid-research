@@ -18,16 +18,16 @@ import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Callable, Iterable, TextIO
+from typing import TYPE_CHECKING, Callable, Iterable, TextIO
 
-from research.marketdata.collector import CollectorSnapshot
-
-if False:  # pragma: no cover - typing only
-    from research.marketdata.inventory import InventoryView
-    from research.marketdata.stablecoins import QuoteInfo
-    from research.marketdata.status_file import RemoteExtras
 from research.marketdata.coins import is_spot
+from research.marketdata.collector import CollectorSnapshot
+from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo
+from research.marketdata.status_file import STALE_AFTER_S, Extras
 from research.marketdata.units import PX_SCALE, from_fixed
+
+if TYPE_CHECKING:
+    from research.marketdata.inventory import InventoryView
 
 GREEN, YELLOW, RED, CYAN, BOLD, DIM, RESET = "32", "33", "31", "36", "1", "2", "0"
 STALE_S = 300           # a coin with no message for this long is shown as quiet (yellow)
@@ -102,24 +102,14 @@ def _rule(title: str, width: int, style: str) -> list[Segment]:
 
 
 @dataclass(frozen=True)
-class Extras:
-    """Numbers the dashboard measures itself (not part of the collector snapshot)."""
-    bbo_rates: dict[str, float]
-    cpu_pct: float | None = None
-    rss_mb: float | None = None
-    events: tuple[tuple[str, int, str], ...] = ()   # (HH:MM:SS, levelno, message)
-    errors: int = 0
-
-
-@dataclass(frozen=True)
 class RemoteFrame:
     """What ``watch`` hands the dashboard instead of a live snapshot: a snapshot rebuilt from the
-    collector's status file, with the COLLECTOR's cpu/memory/events (not this process's) and, when
-    the file is too old, its age."""
+    collector's status file, with the COLLECTOR's cpu/memory/events (not this process's) and the
+    file's age (None: its write time is unknown)."""
     snap: CollectorSnapshot
-    quotes: "QuoteInfo | None"
-    extras: "RemoteExtras"
-    stale_age_s: float | None = None
+    quotes: QuoteInfo
+    extras: Extras
+    age_s: float | None
 
 
 def render_message(message: str, *, width: int, height: int, color: bool,
@@ -131,25 +121,25 @@ def render_message(message: str, *, width: int, height: int, color: bool,
     return lines[:max(1, height)]
 
 
-def _usdc_mid(coin: str, mid: float, quotes, by_coin) -> str:
+def _usdc_mid(coin: str, mid: float, quotes: QuoteInfo, by_coin: dict[str, CoinSnapshot]) -> str:
     """``mid`` in USDC: unchanged for USDC-priced coins, times the stablecoin/USDC pair's live mid
     otherwise ("-" until that pair has a book). Display only; stored prices stay raw."""
-    pair = quotes.pair_for(coin) if quotes is not None else None
+    pair = quotes.pair_for(coin)
     if pair is None:
         return f"{mid:.8g}"
     p = by_coin.get(pair)
-    b = p.bbo if p is not None else None
-    if b is None or b.bid_px is None or b.ask_px is None:
+    if p is None or p.bid_px is None or p.ask_px is None:
         return "-"
-    return f"{mid * (b.bid_px + b.ask_px) / 2 / PX_SCALE:.8g}"
+    return f"{mid * (p.bid_px + p.ask_px) / 2 / PX_SCALE:.8g}"
 
 
 def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height: int = 40,
            color: bool = True, glyphs: dict[str, str] = UNICODE_GLYPHS, offset: int = 0,
-           quotes: "QuoteInfo | None" = None, stale_age_s: float | None = None,
-           remote: bool = False) -> list[str]:
-    """Screen lines for one frame. ``remote``: drawn by ``watch`` from a status file (key hints differ);
-    ``stale_age_s``: the status file's age when it is too old, shown as a red ``STALE`` title."""
+           quotes: QuoteInfo = NO_QUOTES, rates: dict[str, float] | None = None,
+           remote: bool = False, age_s: float | None = None) -> list[str]:
+    """Screen lines for one frame. ``rates``: bbo/s per coin. ``remote``: drawn by ``watch`` from a
+    status file (key hints differ), whose age is ``age_s`` (None: unknown); when that is over
+    ``STALE_AFTER_S`` the title is a red ``STALE``."""
     dot, sep = glyphs["dot"], glyphs["sep"]
     now_s = snap.now_ms / 1000
     elapsed = snap.elapsed_s
@@ -161,8 +151,8 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
         state, state_style = "STARTING", YELLOW
     lines: list[list[Segment]] = []
     run = f"run {snap.run_id}" if snap.run_id is not None else "run -"
-    if stale_age_s is not None:
-        state, state_style = f"STALE {fmt_duration(stale_age_s)}", RED
+    if remote and (age_s is None or age_s > STALE_AFTER_S):
+        state, state_style = "STALE" if age_s is None else f"STALE {fmt_duration(age_s)}", RED
     lines.append(_rule(f"hl collector {sep} {run} {sep} {state}", width, state_style))
 
     # progress
@@ -218,10 +208,10 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
     lines.append([])
 
     # coin table
-    labels = quotes.labels if quotes is not None else {}
-    by_coin = {c.coin: c for c in snap.coins}
-    name_w = max([len(labels.get(c.coin, c.coin)) for c in snap.coins] + [4])
-    convert = bool(quotes is not None and quotes.pair_of)   # some coin is not priced in USDC
+    convert = bool(quotes.pair_of)   # some coin is not priced in USDC
+    by_coin = {c.coin: c for c in snap.coins} if convert else {}
+    name_w = max([len(quotes.label(c.coin)) for c in snap.coins] + [4])
+    rates = rates or {}
     head = (f"   {'coin':<{name_w}}  " + (f"{'stable':<6} " if convert else "")
             + f"{'bid':>12} {'ask':>12} {'spread':>9} {'mid':>13}"
             + (f" {'mid USDC':>13}" if convert else "")
@@ -240,8 +230,7 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
             health = YELLOW
         else:
             health = GREEN
-        b = c.bbo
-        bid, ask = (b.bid_px, b.ask_px) if b else (None, None)
+        bid, ask = c.bid_px, c.ask_px
         if bid is not None and ask is not None and bid + ask > 0:
             mid_fixed = (bid + ask) // 2
             spread = f"{(ask - bid) / ((bid + ask) / 2) * 1e4:.1f}bp"
@@ -249,11 +238,10 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
             usdc = _usdc_mid(c.coin, (bid + ask) / 2 / PX_SCALE, quotes, by_coin)
         else:
             spread, mid, usdc = "-", "-", "-"
-        stable = (quotes.stable_of.get(c.coin) if quotes is not None else None) or (
-            "USDC" if c.coin in labels else "-")
-        rate = extras.bbo_rates.get(c.coin, 0.0)
+        stable = quotes.stable(c.coin)
+        rate = rates.get(c.coin, 0.0)
         last = "-" if age is None else fmt_duration(age)
-        lines.append([(f" {dot} ", health), (f"{labels.get(c.coin, c.coin):<{name_w}}  ", ""),
+        lines.append([(f" {dot} ", health), (f"{quotes.label(c.coin):<{name_w}}  ", ""),
                       (f"{stable:<6} " if convert else "", "" if stable in ("USDC", "-") else CYAN),
                       (f"{fmt_price(bid):>12} {fmt_price(ask):>12} {spread:>9} {mid:>13}"
                        + (f" {usdc:>13}" if convert else ""), ""),
@@ -391,6 +379,10 @@ class EventBuffer(logging.Handler):
         self.events: collections.deque[tuple[str, int, str]] = collections.deque(maxlen=maxlen)
         self.errors = 0
 
+    def snapshot(self) -> tuple[tuple[tuple[str, int, str], ...], int]:
+        with self.lock:   # other threads append under the handler lock
+            return tuple(self.events), self.errors
+
     def emit(self, record: logging.LogRecord) -> None:
         try:
             msg = record.getMessage()
@@ -418,7 +410,7 @@ class TerminalDashboard:
                  key_source: Callable[[], str | None] = windows_key, color: bool = True,
                  visible: bool = True, size: Callable[[], tuple[int, int]] | None = None,
                  quick_edit_guard: bool = True, redraw_interval_s: float = 1.0,
-                 inventory: "InventoryView | None" = None, quotes: "QuoteInfo | None" = None) -> None:
+                 inventory: InventoryView | None = None, quotes: QuoteInfo = NO_QUOTES) -> None:
         self._console = console
         self._console_level = console.level if console is not None else logging.NOTSET
         self._stream = stream or sys.stdout
@@ -445,7 +437,8 @@ class TerminalDashboard:
         self._cpu_pct: float | None = None
 
     # ui protocol
-    def tick(self, source: "CollectorSnapshot | RemoteFrame | str | Callable[[], CollectorSnapshot | RemoteFrame | str]") -> None:
+    def tick(self, source: CollectorSnapshot | RemoteFrame | str
+             | Callable[[], CollectorSnapshot | RemoteFrame | str]) -> None:
         """Poll keys; redraw at once after a key, else at most every ``redraw_interval_s``.
         ``source`` may be a zero-argument callable, so the snapshot is only built when drawn. It may
         also give a ``RemoteFrame`` (``watch``: collector-side numbers) or a plain message string."""
@@ -500,23 +493,20 @@ class TerminalDashboard:
                                            glyphs=self._glyphs, color=self._color, status=lines[:4])
         self._write("\x1b[H" + "\x1b[K\n".join(lines) + "\x1b[K\x1b[J")
 
-    def _frame_lines(self, frame: "CollectorSnapshot | RemoteFrame", width: int, height: int,
+    def _frame_lines(self, frame: CollectorSnapshot | RemoteFrame, width: int, height: int,
                      page: int) -> list[str]:
         remote = isinstance(frame, RemoteFrame)
         snap = frame.snap if remote else frame
         self._offset = clamp_offset(self._offset, len(snap.coins), page)
         if remote:   # the collector's numbers; rates on the collector's clock (the file ticks slowly)
-            extras = Extras(self._rates(snap, snap.now_ms / 1000), frame.extras.cpu_pct,
-                            frame.extras.rss_mb, frame.extras.events, frame.extras.errors)
-            quotes, stale = frame.quotes, frame.stale_age_s
+            extras, quotes, age_s = frame.extras, frame.quotes, frame.age_s
+            rates = self._rates(snap, snap.now_ms / 1000)
         else:
-            with self._events.lock:   # other threads append under the handler lock
-                events = tuple(self._events.events)
-            extras = Extras(self._rates(snap), self._cpu(), rss_mb(), events, self._events.errors)
-            quotes, stale = self._quotes, None
+            extras, quotes, age_s = Extras(self._cpu(), rss_mb(), *self._events.snapshot()), self._quotes, None
+            rates = self._rates(snap)
         return render(snap, extras, width=max(40, width - 1), height=height, color=self._color,
-                      glyphs=self._glyphs, offset=self._offset, quotes=quotes, stale_age_s=stale,
-                      remote=remote)
+                      glyphs=self._glyphs, offset=self._offset, quotes=quotes, rates=rates,
+                      remote=remote, age_s=age_s)
 
     def close(self) -> None:
         if self._closed:
@@ -615,7 +605,3 @@ def dashboard_supported(stream: TextIO) -> bool:
         return stream.isatty() and enable_ansi(stream)
     except Exception:  # noqa: BLE001
         return False
-
-
-__all__ = ["Extras", "RemoteFrame", "TerminalDashboard", "render_message", "dashboard_supported", "render", "fmt_duration",
-           "fmt_price", "rss_mb"]

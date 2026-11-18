@@ -5,6 +5,7 @@ import json
 import socket
 import threading
 import time
+import types
 import urllib.error
 import urllib.request
 
@@ -14,20 +15,22 @@ from _fakes import PX, QUOTES, big_snap, make_snap
 from research.cli import build_arg_parser, main
 from research.marketdata import status_page
 from research.marketdata.collector import CoinSnapshot
-from research.marketdata.parsers import BboRecord
-from research.marketdata.status_page import (
-    RateTracker, allowed_bind, make_server, render_status_html, server_class_for,
-)
-from research.marketdata.status_file import snapshot_from_json, snapshot_to_json
+from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo
+from research.marketdata.status_file import parse_status, quotes_to_json, snapshot_to_json
+from research.marketdata.status_page import RateTracker, allowed_bind, make_server, render_status_html
 
 
 def make_doc(snap=None, quotes=QUOTES, *, written_at_ms=None, events=(), errors=0):
-    doc = snapshot_to_json(snap or make_snap(3), quotes)
+    doc = snapshot_to_json(snap or make_snap(3), quotes_to_json(quotes))
     doc["written_at"] = int(time.time() * 1000) if written_at_ms is None else written_at_ms
     doc["process"] = {"cpu_pct": 3.25, "rss_mb": 412.0}
     doc["events"] = [list(e) for e in events]
     doc["errors"] = errors
     return doc
+
+
+def page_html(doc, age_s=1.0, rates=None):
+    return render_status_html(*parse_status(doc), age_s, rates)
 
 
 # -- allowed_bind ----------------------------------------------------------------------------------
@@ -49,7 +52,7 @@ def test_allowed_bind_refuses_everything_else(host):
 # -- render_status_html ----------------------------------------------------------------------------
 
 def test_html_shows_state_numbers_and_coin_rows():
-    html = render_status_html(make_doc(), 2.0)
+    html = page_html(make_doc(), 2.0)
     assert '<meta http-equiv="refresh" content="10">' in html
     assert 'name="viewport"' in html
     assert "RUNNING" in html and "STALE" not in html
@@ -72,85 +75,72 @@ def test_html_shows_state_numbers_and_coin_rows():
 
 def test_html_uses_stablecoin_labels_and_converts_to_usdc():
     snap = make_snap(3)
-    nvda = CoinSnapshot("xyz:NVDA", BboRecord("xyz:NVDA", 1, 230 * PX, PX, 1, 232 * PX, PX, 1), 3, 0, 4_599_000)
-    pair = CoinSnapshot("@230", BboRecord("@230", 1, 99 * PX // 100, PX, 1, 101 * PX // 100, PX, 1), 9, 0, 4_599_000)
-    snap = dataclasses.replace(snap, coins=[nvda, pair], coins_requested=["xyz:NVDA", "@230"])
-    html = render_status_html(make_doc(snap), 1.0)
+    nvda = CoinSnapshot("xyz:NVDA", 230 * PX, 232 * PX, 3, 0, 4_599_000)
+    pair = CoinSnapshot("@230", 99 * PX // 100, 101 * PX // 100, 9, 0, 4_599_000)
+    snap = dataclasses.replace(snap, coins=[nvda, pair])
+    html = page_html(make_doc(snap), 1.0)
     assert "USDH/USDC" in html and ">@230<" not in html
     assert "mid USDC" in html
     assert html.count("<td>231</td>") == 2           # mid, and mid USDC (the pair trades at 1.0)
 
 
 def test_html_stablecoin_pairs_are_listed_last():
-    html = render_status_html(make_doc(), 1.0)
+    html = page_html(make_doc(), 1.0)
     assert html.index("BTC") < html.index("xyz:NVDA") < html.index("USDH/USDC", html.index("xyz:NVDA"))
 
 
 def test_html_without_quotes_has_no_stable_columns():
-    html = render_status_html(make_doc(quotes=None), 1.0)
+    html = page_html(make_doc(quotes=NO_QUOTES), 1.0)
     assert "mid USDC" not in html and ">stable<" not in html
 
 
 def test_state_colours():
-    ok = render_status_html(make_doc(), 1.0)
+    ok = page_html(make_doc(), 1.0)
     assert "st-green" in ok and "RUNNING" in ok
-    down = render_status_html(make_doc(make_snap(3, connected=False, down_since_ms=4_000_000,
+    down = page_html(make_doc(make_snap(3, connected=False, down_since_ms=4_000_000,
                                                 connected_since_ms=None)), 1.0)
     assert "st-red" in down and "RECONNECTING" in down
-    starting = render_status_html(make_doc(make_snap(3, connected=False, down_since_ms=None,
+    starting = page_html(make_doc(make_snap(3, connected=False, down_since_ms=None,
                                                     connected_since_ms=None)), 1.0)
     assert "st-yellow" in starting and "STARTING" in starting
 
 
 def test_stale_banner_when_older_than_ten_seconds():
-    html = render_status_html(make_doc(), 30.0)
+    html = page_html(make_doc(), 30.0)
     assert "STALE" in html and "st-red" in html and "30s" in html
-    assert "STALE" not in render_status_html(make_doc(), 9.9)
-    assert "STALE" in render_status_html(make_doc(), 10.5)
-
-
-def test_missing_file_says_no_status_file_yet():
-    html = render_status_html(None, None)
-    assert "no status file yet" in html
-    assert '<meta http-equiv="refresh" content="10">' in html
-
-
-def test_unrecognised_document_is_a_message_not_a_crash():
-    for doc in ({}, {"version": 99}, {"version": 1, "coins": "x"}):
-        html = render_status_html(doc, 1.0)
-        assert "not a collector status file" in html
+    assert "STALE" not in page_html(make_doc(), 9.9)
+    assert "STALE" in page_html(make_doc(), 10.5)
 
 
 def test_html_escapes_exchange_supplied_text():
     evil = '<script>alert(1)</script>&"\''
     snap = make_snap(1)
-    snap = dataclasses.replace(snap, coins=[CoinSnapshot(evil, None, 0, 0, None)],
-                               coins_requested=[evil])
-    doc = make_doc(snap, QUOTES.__class__({}, {}, {evil: '<b>x</b>'}),
+    snap = dataclasses.replace(snap, coins=[CoinSnapshot(evil, None, None, 0, 0, None)])
+    doc = make_doc(snap, QuoteInfo({}, {}, {evil: '<b>x</b>'}),
                    events=[("12:00:00", 40, "<img src=x onerror=alert(1)>")])
-    html = render_status_html(doc, 1.0)
+    html = page_html(doc, 1.0)
     assert "<script>" not in html and "<img" not in html and "<b>x</b>" not in html
     assert "&lt;b&gt;x&lt;/b&gt;" in html and "&lt;img" in html
     # and without a label the raw name is escaped too
-    doc = make_doc(snap, None)
-    assert "<script>" not in render_status_html(doc, 1.0)
+    doc = make_doc(snap, NO_QUOTES)
+    assert "<script>" not in page_html(doc, 1.0)
 
 
 def test_html_is_self_contained_no_scripts_no_external_resources():
-    html = render_status_html(make_doc(big_snap(5)), 1.0)
+    html = page_html(make_doc(big_snap(5)), 1.0)
     low = html.lower()
     assert "<script" not in low and "http://" not in low and "https://" not in low
     assert "<link" not in low and "src=" not in low and "@import" not in low
 
 
 def test_html_for_300_coins_is_small():
-    html = render_status_html(make_doc(big_snap(300)), 1.0)
+    html = page_html(make_doc(big_snap(300)), 1.0)
     assert "COIN299" in html
     assert len(html.encode()) < 200_000
 
 
 def test_events_and_errors_are_shown():
-    html = render_status_html(make_doc(events=[("12:00:00", 30, "slow write"),
+    html = page_html(make_doc(events=[("12:00:00", 30, "slow write"),
                                                ("12:00:01", 40, "boom")], errors=3), 1.0)
     assert "slow write" in html and "boom" in html and "3 errors" in html
 
@@ -158,14 +148,14 @@ def test_events_and_errors_are_shown():
 def test_rates_column_only_when_rates_are_known():
     snap = make_snap(3)
     doc = make_doc(snap)
-    assert "bbo/s" not in render_status_html(doc, 1.0)
-    assert "12.5" in render_status_html(doc, 1.0, rates={"BTC": 12.5})
-    assert "bbo/s" in render_status_html(doc, 1.0, rates={"BTC": 12.5})
+    assert "bbo/s" not in page_html(doc, 1.0)
+    assert "12.5" in page_html(doc, 1.0, rates={"BTC": 12.5})
+    assert "bbo/s" in page_html(doc, 1.0, rates={"BTC": 12.5})
 
 
 def test_rate_tracker_averages_over_its_window_and_is_bounded():
     t = RateTracker(window_s=10.0)
-    snap = lambda ms, n: make_snap(1, now_ms=ms, coins=[CoinSnapshot("BTC", None, n, 0, None)])
+    snap = lambda ms, n: make_snap(1, now_ms=ms, coins=[CoinSnapshot("BTC", None, None, n, 0, None)])
     assert t.update(snap(1_000, 0)) == {}                       # one point: no rate yet
     assert t.update(snap(3_000, 20))["BTC"] == pytest.approx(10.0)
     for i in range(1_000):                                      # a stale file re-read forever
@@ -183,7 +173,7 @@ def test_rate_tracker_averages_over_its_window_and_is_bounded():
 
 def test_rate_tracker_at_the_pages_real_refresh_cadence():
     t = RateTracker()                                            # default window = 10 s
-    snap = lambda ms, n: make_snap(1, now_ms=ms, coins=[CoinSnapshot("BTC", None, n, 0, None)])
+    snap = lambda ms, n: make_snap(1, now_ms=ms, coins=[CoinSnapshot("BTC", None, None, n, 0, None)])
     assert t.update(snap(1_000_000, 0)) == {}                    # first request: no rate yet
     now_ms, n = 1_000_000, 0
     for gap_s in (10.2, 11.0, 12.0, 10.0, 10.5, 10.1):           # refresh + load time, +/- jitter
@@ -194,7 +184,7 @@ def test_rate_tracker_at_the_pages_real_refresh_cadence():
 
 
 def test_first_request_shows_dashes_not_zero_rates():
-    html = render_status_html(make_doc(), 1.0, rates={})
+    html = page_html(make_doc(), 1.0, rates={})
     assert "bbo/s" in html and "<td>0.0</td>" not in html
     assert html.count("<td>-</td>") >= 3
 
@@ -203,7 +193,7 @@ def test_server_page_shows_real_rates_across_refreshes(tmp_path):
     srv = make_server("127.0.0.1", 0, tmp_path / "s.json")
     try:
         def doc(now_ms, n):
-            snap = make_snap(1, now_ms=now_ms, coins=[CoinSnapshot("BTC", None, n, 0, None)])
+            snap = make_snap(1, now_ms=now_ms, coins=[CoinSnapshot("BTC", None, None, n, 0, None)])
             return make_doc(snap)
         first = srv.page(doc(1_000_000, 100))
         assert "<td>0.0</td>" not in first and "bbo/s" in first
@@ -239,20 +229,14 @@ def fetch(url, method="GET", data=None):
         return e.code, dict(e.headers), e.read()
 
 
-def test_server_serves_html_and_json(served):
+def test_server_serves_the_html_page(served):
     path, base = served
-    doc = make_doc(big_snap(4))
-    path.write_text(json.dumps(doc))
+    path.write_text(json.dumps(make_doc(big_snap(4))))
     status, headers, body = fetch(base + "/")
     assert status == 200 and headers["Content-Type"].startswith("text/html")
     assert headers["Cache-Control"] == "no-store"
     assert "COIN3" in body.decode() and "RUNNING" in body.decode()
-    status, headers, body = fetch(base + "/status.json")
-    assert status == 200 and headers["Content-Type"].startswith("application/json")
-    assert headers["Cache-Control"] == "no-store"
-    assert json.loads(body) == doc
     assert fetch(base + "/?x=1")[0] == 200                       # a query string is ignored
-    assert fetch(base + "/status.json?t=5")[0] == 200
 
 
 def test_server_rereads_the_file_on_every_request(served):
@@ -273,42 +257,34 @@ def test_server_without_a_file(served):
     path, base = served
     status, headers, body = fetch(base + "/")
     assert status == 200 and "no status file yet" in body.decode()
-    status, headers, body = fetch(base + "/status.json")
-    assert status == 503 and headers["Cache-Control"] == "no-store"
+    assert '<meta http-equiv="refresh" content="10">' in body.decode()
     path.write_text("{ not json")                                # half-written / corrupt
     assert "no status file yet" in fetch(base + "/")[2].decode()
-    assert fetch(base + "/status.json")[0] == 503
 
 
-def test_server_head_matches_get_without_a_body(served):
+def test_server_says_so_for_a_file_that_is_not_a_collector_status_file(served):
     path, base = served
-    path.write_text(json.dumps(make_doc()))
-    for p in ("/", "/status.json"):
-        g_status, g_headers, g_body = fetch(base + p)
-        h_status, h_headers, h_body = fetch(base + p, "HEAD")
-        assert h_status == 200 and h_body == b""
-        assert h_headers["Content-Type"] == g_headers["Content-Type"]
-        assert int(h_headers["Content-Length"]) > 0
+    for doc in ({}, {"version": 99}, {**make_doc(), "coins": "x"}):
+        path.write_text(json.dumps(doc))
+        assert "not a collector status file" in fetch(base + "/")[2].decode()
 
 
 def test_server_404_for_everything_else_and_no_directory_listing(served):
     path, base = served
     path.write_text(json.dumps(make_doc()))
     for p in ("/x", "/index.html", "/status.json/", "/../status.json", "/%2e%2e/etc", "/logs/",
-              "/status.json.tmp", "/status"):
+              "/status.json.tmp", "/status", "/status.json"):
         status, headers, body = fetch(base + p)
         assert status == 404, p
         assert headers["Cache-Control"] == "no-store"
         assert b"Directory listing" not in body
 
 
-@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
-def test_server_other_methods_are_405(served, method):
+def test_server_is_get_only_and_other_methods_get_the_stdlibs_501(served):
     _, base = served
-    status, headers, _ = fetch(base + "/", method, data=b"x" if method in ("POST", "PUT", "PATCH") else None)
-    assert status == 405
-    assert headers["Allow"] == "GET, HEAD"
-    assert fetch(base + "/status.json", method)[0] == 405
+    for method in ("POST", "PUT", "DELETE", "HEAD"):
+        status, _, _ = fetch(base + "/", method, data=b"x" if method in ("POST", "PUT") else None)
+        assert status == 501, method
 
 
 def test_server_survives_garbage_and_keeps_answering(served):
@@ -353,8 +329,7 @@ def test_missing_or_invalid_write_time_is_stale_not_running(tmp_path):
         assert "RUNNING" in srv.page(make_doc())
     finally:
         srv.server_close()
-    assert "status time unknown" in render_status_html(make_doc(), None)
-    assert "STALE" in render_status_html(make_doc(), float("nan"))
+    assert "status time unknown" in page_html(make_doc(), None)
 
 
 @pytest.mark.parametrize("reuse", [True, False])
@@ -391,7 +366,7 @@ def test_ipv6_server_bind_sets_name_and_port_without_dns(monkeypatch):
 def test_rates_show_dashes_not_zero_after_a_collector_restart():
     t = RateTracker()
     snap = lambda ms, n, run=12: make_snap(1, now_ms=ms, run_id=run,
-                                           coins=[CoinSnapshot("BTC", None, n, 0, None)])
+                                           coins=[CoinSnapshot("BTC", None, None, n, 0, None)])
     t.update(snap(1_000_000, 100_000))
     assert t.update(snap(1_010_000, 100_400))["BTC"] == pytest.approx(40.0)
     assert t.update(snap(1_020_000, 30)) == {}                      # counters reset (same run id, clock ahead)
@@ -399,10 +374,10 @@ def test_rates_show_dashes_not_zero_after_a_collector_restart():
     assert t.update(snap(1_040_000, 830, run=13)) == {}            # new run id
     # a coin that appears later has no rate yet rather than a spike from zero
     two = lambda ms: make_snap(2, now_ms=ms, run_id=13, coins=[
-        CoinSnapshot("BTC", None, 1_230, 0, None), CoinSnapshot("ETH", None, 9_000, 0, None)])
+        CoinSnapshot("BTC", None, None, 1_230, 0, None), CoinSnapshot("ETH", None, None, 9_000, 0, None)])
     r = t.update(two(1_050_000))
     assert r["BTC"] == pytest.approx(40.0) and "ETH" not in r
-    html = render_status_html(make_doc(make_snap(2)), 1.0, rates=r)
+    html = page_html(make_doc(make_snap(2)), 1.0, rates=r)
     assert "<td>-</td>" in html
 
 
@@ -423,12 +398,14 @@ def test_make_server_refuses_a_forbidden_host_before_binding(tmp_path):
             make_server(host, 0, tmp_path / "s.json")
 
 
-def test_ipv6_loopback_uses_an_ipv6_server_class_and_ipv4_stays_ipv4():
+def test_an_ipv6_literal_gets_an_ipv6_server_and_everything_else_ipv4(tmp_path, monkeypatch):
     # pinned without binding anything: ::1 must not be handed to an AF_INET server
-    assert server_class_for("::1").address_family == socket.AF_INET6
-    assert server_class_for("127.0.0.1").address_family == socket.AF_INET
-    assert server_class_for("100.64.0.1").address_family == socket.AF_INET
-    assert allowed_bind("::1")
+    assert status_page._StatusServerV6.address_family == socket.AF_INET6
+    monkeypatch.setattr(status_page, "_StatusServerV6", lambda addr, handler: types.SimpleNamespace(kind="v6"))
+    monkeypatch.setattr(status_page, "_StatusServer", lambda addr, handler: types.SimpleNamespace(kind="v4"))
+    assert make_server("::1", 0, tmp_path / "s.json").kind == "v6"
+    assert make_server("127.0.0.1", 0, tmp_path / "s.json").kind == "v4"
+    assert make_server("100.64.0.1", 0, tmp_path / "s.json").kind == "v4"
 
 
 def test_localhost_binds_the_ipv4_loopback_explicitly(tmp_path):
@@ -576,33 +553,3 @@ def test_a_forbidden_host_is_refused_at_once_not_retried(capsys):
     args = build_arg_parser().parse_args(["status-page", "--host", "0.0.0.0"])
     assert run_status_page(args, sleep=sleep) == 2
     assert calls == []
-
-
-def _bare_handler(body: bytes, content_length: str | None):
-    import io
-    from email.message import Message
-
-    handler = status_page.StatusHandler.__new__(status_page.StatusHandler)
-    handler.headers = Message()
-    if content_length is not None:
-        handler.headers["Content-Length"] = content_length
-    handler.rfile = io.BytesIO(body)
-    handler.wfile = io.BytesIO()
-    handler.request_version = "HTTP/1.0"
-    handler.requestline = "POST / HTTP/1.0"
-    handler.command = "POST"
-    return handler
-
-
-@pytest.mark.parametrize("size, length, drained", [
-    (10, "10", 10),                              # a small body is read before the reply ...
-    (200_000, "200000", 64 * 1024),              # ... a big one only up to 64 KiB
-    (10, None, 0), (10, "garbage", 0), (10, "-5", 0),
-])
-def test_405_drains_at_most_64_kib_of_the_request_body_first(size, length, drained):
-    """Replying and closing with unread request bytes makes Windows send a reset, which the client
-    can see before the 405 (the flaky POST case): the body is read first, capped at 64 KiB."""
-    handler = _bare_handler(b"x" * size, length)
-    handler._not_allowed()
-    assert handler.rfile.tell() == drained
-    assert handler.wfile.getvalue().startswith(b"HTTP/1.0 405")

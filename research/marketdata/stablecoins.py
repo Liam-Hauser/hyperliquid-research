@@ -61,6 +61,17 @@ class QuoteInfo:
         stable = self.stable_of.get(coin)
         return None if stable in (None, USDC) else self.pair_of.get(stable)
 
+    def stable(self, coin: str) -> str:
+        """The stablecoin ``coin`` is priced in: "USDC" for a labelled spot pair, "-" if unknown."""
+        return self.stable_of.get(coin) or (USDC if coin in self.labels else "-")
+
+    def label(self, coin: str) -> str:
+        """"USDH/USDC" for a stablecoin pair's wire name; any other name unchanged."""
+        return self.labels.get(coin, coin)
+
+
+NO_QUOTES = QuoteInfo({}, {})
+
 
 def resolve_quotes(client, coins: list[str]) -> QuoteInfo:
     """``load_stablecoins`` narrowed to ``coins`` (spot pairs skipped). Raises ValueError if a requested

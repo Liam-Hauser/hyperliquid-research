@@ -31,6 +31,18 @@ def test_a_failing_call_logs_one_warning_and_the_body_still_runs(monkeypatch, ca
     assert state.call_count == 1                              # nothing was set, so nothing is cleared
 
 
+def test_a_zero_return_is_a_failure_too(monkeypatch, caplog):
+    state = MagicMock(return_value=0)                         # the API reports failure by returning 0
+    patch_windows(monkeypatch, state)
+    ran = []
+    with caplog.at_level(logging.WARNING, logger="research.marketdata.keepawake"):
+        with keepawake.keep_awake():
+            ran.append(True)
+    assert ran == [True]
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+    assert state.call_count == 1
+
+
 def test_it_does_nothing_off_windows(monkeypatch):
     state = MagicMock()
     patch_windows(monkeypatch, state)

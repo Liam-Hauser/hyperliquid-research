@@ -8,7 +8,6 @@ from research.marketdata.collector import CoinSnapshot
 from research.marketdata.dashboard import (
     EventBuffer, Extras, TerminalDashboard, fmt_duration, fmt_price, render,
 )
-from research.marketdata.parsers import BboRecord
 
 PX = 10**8
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -17,13 +16,11 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 def snap(**kw):
     """A healthy hour-old run: BTC live, para:CRWD quiet for 41 minutes."""
     coins = [
-        CoinSnapshot("BTC", BboRecord("BTC", 1, 73748 * PX, PX, 3, 73749 * PX, PX, 2), 5_000, 400,
-                     4_600_000 - 500),
-        CoinSnapshot("para:CRWD", BboRecord("para:CRWD", 1, 22420 * PX // 100, PX, 1, 23103 * PX // 100, PX, 1),
-                     3, 1, 4_600_000 - 2_460_000),
+        CoinSnapshot("BTC", 73748 * PX, 73749 * PX, 5_000, 400, 4_600_000 - 500),
+        CoinSnapshot("para:CRWD", 22420 * PX // 100, 23103 * PX // 100, 3, 1, 4_600_000 - 2_460_000),
     ]
     base = dict(
-        elapsed_s=3_600.0, coins_requested=["BTC", "para:CRWD"], reconnects=0, outages=0, outage_ms=0,
+        elapsed_s=3_600.0, reconnects=0, outages=0, outage_ms=0,
         writer={"written": {"bbo": 1_204_331, "trades": 98_412}, "queued": 12, "quarantined": 0,
                 "failed_attempts": 0, "alive": True},
         dropped_unattributed=0, coins=coins, malformed=0, disk_free_gb=None)
@@ -43,7 +40,7 @@ def test_formatting_helpers():
 
 
 def test_render_shows_state_progress_coins_and_summary():
-    lines = plain(render(snap(), Extras({"BTC": 11.2}), width=110, color=False))
+    lines = plain(render(snap(), Extras(), width=110, color=False, rates={"BTC": 11.2}))
     text = "\n".join(lines)
     assert "hl collector · run 12 · RUNNING" in lines[0] and lines[0].startswith("=")
     assert "elapsed 1h00m / 24h00m" in text and "4%" in text
@@ -58,35 +55,35 @@ def test_render_shows_state_progress_coins_and_summary():
 
 
 def test_colors_follow_health():
-    green = render(snap(), Extras({}), width=110)
+    green = render(snap(), Extras(), width=110)
     assert green[0].startswith("\x1b[32m") and green[-2].startswith("\x1b[32m")
     crwd = next(line for line in green if "para:CRWD" in line)
     assert crwd.startswith("\x1b[33m")                                  # quiet coin: yellow dot
     down = render(snap(connected=False, down_since_ms=4_590_000, outages=1, outage_ms=1_800),
-                  Extras({}), width=110)
+                  Extras(), width=110)
     assert "RECONNECTING" in ANSI.sub("", down[0]) and down[0].startswith("\x1b[31m")
     assert "2 outages" in ANSI.sub("", down[-2])                        # 1 done + 1 ongoing
     assert down[-2].startswith("\x1b[33m")                               # outages -> yellow bar
-    err = render(snap(), Extras({}, errors=2), width=110)
+    err = render(snap(), Extras(errors=2), width=110)
     assert err[-2].startswith("\x1b[31m") and "2 errors" in ANSI.sub("", err[-2])
     dead = render(snap(writer={"written": {}, "queued": 9, "quarantined": 0, "alive": False}),
-                  Extras({}), width=110)
+                  Extras(), width=110)
     assert any("WRITER DEAD" in ANSI.sub("", line) for line in dead)
     assert dead[-2].startswith("\x1b[31m")
 
 
 def test_narrow_and_short_terminals_are_cut_not_wrapped():
-    many = [CoinSnapshot(f"C{i}", None, 0, 0, None) for i in range(50)]
-    lines = plain(render(snap(coins=many), Extras({}), width=50, height=20, color=False))
+    many = [CoinSnapshot(f"C{i}", None, None, 0, 0, None) for i in range(50)]
+    lines = plain(render(snap(coins=many), Extras(), width=50, height=20, color=False))
     assert all(len(line) <= 50 for line in lines)
     assert len(lines) <= 20
     assert any("coins 1-" in line and "of 50" in line for line in lines)
 
 
 def test_events_box_and_frame_before_first_bbo():
-    s = snap(coins=[CoinSnapshot("BTC", None, 0, 0, None)], started_ms=None, run_id=None)
+    s = snap(coins=[CoinSnapshot("BTC", None, None, 0, 0, None)], started_ms=None, run_id=None)
     events = (("11:02:17", logging.WARNING, "websocket dropped"),)
-    lines = plain(render(s, Extras({}, events=events), width=110, color=False))
+    lines = plain(render(s, Extras(events=events), width=110, color=False))
     assert any("11:02:17 WARNI websocket dropped" in line for line in lines)
     assert "run -" in lines[0]
 
@@ -172,7 +169,7 @@ def test_driver_bbo_rate_from_consecutive_snapshots(monkeypatch):
     clock = iter([0.0, 2.0])
     monkeypatch.setattr(d.time, "monotonic", lambda: next(clock))
     assert dash._rates(snap()) == {}
-    later = snap(coins=[CoinSnapshot("BTC", None, 5_020, 0, None)])
+    later = snap(coins=[CoinSnapshot("BTC", None, None, 5_020, 0, None)])
     assert dash._rates(later)["BTC"] == 10.0
 
 
@@ -187,7 +184,7 @@ def test_ascii_fallback_when_the_terminal_encoding_lacks_the_glyphs():
 
     assert glyphs_for(Cp1252()) is ASCII_GLYPHS
     assert glyphs_for(Utf8()) is UNICODE_GLYPHS
-    lines = render(snap(), Extras({}), width=110, glyphs=ASCII_GLYPHS)
+    lines = render(snap(), Extras(), width=110, glyphs=ASCII_GLYPHS)
     "\n".join(lines).encode("cp1252")                          # every character is encodable
     out = Cp1252()
     dash = TerminalDashboard(None, stream=out, key_source=Keys(), size=lambda: (110, 40))
@@ -236,13 +233,13 @@ def test_event_messages_are_stripped_of_control_characters():
 
 
 def _coins(n):
-    return [CoinSnapshot(f"C{i:03d}", None, i, 0, None) for i in range(n)]
+    return [CoinSnapshot(f"C{i:03d}", None, None, i, 0, None) for i in range(n)]
 
 
 def test_table_scrolls_with_offset_and_shows_position():
     from research.marketdata.dashboard import table_rows
     page = table_rows(30)
-    lines = plain(render(snap(coins=_coins(100)), Extras({}), width=110, height=30, color=False,
+    lines = plain(render(snap(coins=_coins(100)), Extras(), width=110, height=30, color=False,
                          offset=10))
     names = [l.split()[1] for l in lines if l.startswith(" ● C")]
     assert names == [f"C{i:03d}" for i in range(10, 10 + page)]
@@ -251,11 +248,11 @@ def test_table_scrolls_with_offset_and_shows_position():
 
 
 def test_offset_is_clamped_and_no_indicator_when_everything_fits():
-    lines = plain(render(snap(coins=_coins(100)), Extras({}), width=110, height=30, color=False,
+    lines = plain(render(snap(coins=_coins(100)), Extras(), width=110, height=30, color=False,
                          offset=10_000))
     names = [l.split()[1] for l in lines if l.startswith(" ● C")]
     assert names[-1] == "C099"                                  # last page, not past the end
-    few = plain(render(snap(coins=_coins(3)), Extras({}), width=110, height=30, color=False, offset=2))
+    few = plain(render(snap(coins=_coins(3)), Extras(), width=110, height=30, color=False, offset=2))
     assert [l.split()[1] for l in few if l.startswith(" ● C")] == ["C000", "C001", "C002"]
     assert not any("coins " in l and " of " in l for l in few)
 
@@ -329,11 +326,11 @@ def test_non_usdc_coins_show_their_stablecoin_and_a_usdc_converted_mid():
     from research.marketdata.stablecoins import QuoteInfo
     quotes = QuoteInfo({"BTC": "USDC", "flx:GOLD": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
     coins = [
-        CoinSnapshot("BTC", BboRecord("BTC", 1, 100 * PX, PX, 1, 102 * PX, PX, 1), 1, 0, 4_600_000),
-        CoinSnapshot("flx:GOLD", BboRecord("flx:GOLD", 1, 2000 * PX, PX, 1, 2002 * PX, PX, 1), 1, 0, 4_600_000),
-        CoinSnapshot("@230", BboRecord("@230", 1, 99_000_000, PX, 1, 100_000_000, PX, 1), 1, 0, 4_600_000),
+        CoinSnapshot("BTC", 100 * PX, 102 * PX, 1, 0, 4_600_000),
+        CoinSnapshot("flx:GOLD", 2000 * PX, 2002 * PX, 1, 0, 4_600_000),
+        CoinSnapshot("@230", 99_000_000, 100_000_000, 1, 0, 4_600_000),
     ]
-    lines = plain(render(snap(coins=coins), Extras({}), width=160, color=False, quotes=quotes))
+    lines = plain(render(snap(coins=coins), Extras(), width=160, color=False, quotes=quotes))
     head = next(line for line in lines if "mid USDC" in line)
     assert "stable" in head
     gold = next(line for line in lines if "flx:GOLD" in line)
@@ -342,15 +339,15 @@ def test_non_usdc_coins_show_their_stablecoin_and_a_usdc_converted_mid():
     assert btc.count("101") == 2                                            # USDC: mid == mid USDC
     pair = next(line for line in lines if "USDH/USDC" in line)
     assert "@230" not in pair and " USDC " in pair
-    no_pair_yet = [c if c.coin != "@230" else CoinSnapshot("@230", None, 0, 0, None) for c in coins]
-    gold = next(line for line in plain(render(snap(coins=no_pair_yet), Extras({}), width=160, color=False,
+    no_pair_yet = [c if c.coin != "@230" else CoinSnapshot("@230", None, None, 0, 0, None) for c in coins]
+    gold = next(line for line in plain(render(snap(coins=no_pair_yet), Extras(), width=160, color=False,
                                               quotes=quotes)) if "flx:GOLD" in line)
     assert gold.split()[-5] == "-" and gold.split()[-6] == "2001"           # no pair book yet: "-"
 
 
 def test_all_usdc_runs_keep_the_narrow_table():
     from research.marketdata.stablecoins import QuoteInfo
-    lines = plain(render(snap(), Extras({}), width=110, color=False,
+    lines = plain(render(snap(), Extras(), width=110, color=False,
                          quotes=QuoteInfo({"BTC": "USDC", "para:CRWD": "USDC"}, {})))
     assert not any("mid USDC" in line for line in lines)
 
@@ -358,15 +355,15 @@ def test_all_usdc_runs_keep_the_narrow_table():
 def test_stablecoin_pairs_are_always_listed_last():
     from research.marketdata.stablecoins import QuoteInfo
     quotes = QuoteInfo({"A": "USDC", "flx:B": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
-    coins = [CoinSnapshot(n, None, 0, 0, None) for n in ("@230", "A", "flx:B")]
-    lines = plain(render(snap(coins=coins), Extras({}), width=160, color=False, quotes=quotes))
+    coins = [CoinSnapshot(n, None, None, 0, 0, None) for n in ("@230", "A", "flx:B")]
+    lines = plain(render(snap(coins=coins), Extras(), width=160, color=False, quotes=quotes))
     order = [name for line in lines for name in ("USDH/USDC", "flx:B", " A ") if name in line]
     assert order == [" A ", "flx:B", "USDH/USDC"]
 
 
 def test_disk_free_is_shown_yellow_below_20_red_below_5_and_absent_when_unknown():
     def disk_line(**kw):
-        lines = render(snap(**kw), Extras({}), width=110)
+        lines = render(snap(**kw), Extras(), width=110)
         return next((line for line in lines if "disk" in ANSI.sub("", line)), None)
 
     assert disk_line() is None
