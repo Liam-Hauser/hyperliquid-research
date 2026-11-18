@@ -5,11 +5,7 @@ import pyarrow as pa
 import pytest
 
 from research.marketdata.schema import Bbo, Trade
-from research.marketdata.units import PX_SCALE, SCALES, SZ_SCALE, from_fixed, to_fixed, to_float_array
-
-
-def test_scales():
-    assert PX_SCALE == SZ_SCALE == 10**8
+from research.marketdata.units import PX_SCALE, SCALES, SZ_SCALE, Grid, from_fixed, on_grid, to_fixed, to_float_array
 
 
 def test_to_fixed_exact():
@@ -17,6 +13,14 @@ def test_to_fixed_exact():
     assert to_fixed("0.000001") == 100
     assert to_fixed("11.85114") == 1_185_114_000
     assert to_fixed("1e-8") == 1
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("5.", 5 * 10**8), (".5", 5 * 10**7), ("00012.50", 1_250_000_000), ("0", 0), ("12345678901.12345678", 1_234_567_890_112_345_678),
+    ("1e-5", 1_000), ("+7", 7 * 10**8), (7, 7 * 10**8),
+])
+def test_to_fixed_plain_and_unusual_forms_agree(value, expected):
+    assert to_fixed(value) == expected
 
 
 def test_to_fixed_rejects_unrepresentable():
@@ -29,20 +33,62 @@ def test_from_fixed():
     assert from_fixed(None) is None
 
 
-def test_float_noise_from_the_exchange_snaps_to_the_grid_only_when_asked():
-    import pytest
+def test_to_fixed_rejects_non_finite_and_out_of_range():
+    for bad in ("nan", "sNaN", "Infinity", "1e400", "abc", "100000000000", "1.123456789", "²", "-1.5x"):
+        with pytest.raises((ValueError, ArithmeticError)):
+            to_fixed(bad)
 
-    from research.marketdata.units import SZ_SCALE, to_fixed
-    # Seen live 2026-11-12 on W (szDecimals 1): the true size is 1289066.9
-    assert to_fixed("1289066.8999999999", SZ_SCALE, float_noise_ok=True) == 128_906_690_000_000
-    assert to_fixed("1095081.6000000001", SZ_SCALE, float_noise_ok=True) == 109_508_160_000_000
+
+SZ1 = Grid(sz_decimals=1, spot=False)
+
+
+@pytest.mark.parametrize("value, grid, expected", [
+    # float noise printed by the exchange snaps to the coin's own size grid (W, szDecimals 1)
+    ("1300673.6000000001", SZ1, "1300673.6"),
+    ("2235985.8999999999", SZ1, "2235985.9"),
+    ("1289066.8999999999", SZ1, "1289066.9"),
+    ("1234567890.1000001", SZ1, "1234567890.1"),     # representable at 1e-8, still noise on this grid
+    ("0.30000000000000004", Grid(2, False), "0.3"),
+])
+def test_size_float_noise_snaps_to_the_grid(value, grid, expected):
+    assert on_grid(value, SZ_SCALE, grid, "sz") == (to_fixed(expected, SZ_SCALE), "snapped")
+
+
+def test_size_off_the_grid_is_kept_and_flagged_and_a_real_ninth_decimal_is_rejected():
+    assert on_grid("12.34", SZ_SCALE, SZ1, "sz") == (to_fixed("12.34", SZ_SCALE), "off_grid")
+    assert on_grid("12.3", SZ_SCALE, SZ1, "sz") == (to_fixed("12.3", SZ_SCALE), "exact")
+    assert on_grid("0", SZ_SCALE, SZ1, "sz") == (0, "exact")
+    for bad in ("0.123456789", "1.000000004"):
+        with pytest.raises(ValueError):
+            on_grid(bad, SZ_SCALE, SZ1, "sz")
+
+
+@pytest.mark.parametrize("value, grid, verdict", [
+    ("67123", Grid(0, False), "exact"),
+    ("67123.0", Grid(0, False), "exact"),
+    ("6712.3", Grid(0, False), "exact"),               # 5 significant figures
+    ("67123.5", Grid(0, False), "off_grid"),           # 6 significant figures and not an integer
+    ("0.0012345", Grid(0, False), "off_grid"),         # 7 decimals, perp maxdec is 6
+    ("0.001234", Grid(0, False), "exact"),
+    ("0.000123", Grid(2, True), "exact"),              # spot maxdec is 8 - 2
+    ("0.0001234", Grid(2, False), "off_grid"),         # perp maxdec is 6 - 2 = 4
+    ("0", Grid(0, False), "exact"),
+])
+def test_price_grid_verdicts(value, grid, verdict):
+    assert on_grid(value, PX_SCALE, grid, "px") == (to_fixed(value, PX_SCALE), verdict)
+
+
+def test_price_float_noise_snaps_across_a_power_of_ten():
+    assert on_grid("99999.999999999999", PX_SCALE, Grid(0, False), "px") == (100_000 * PX_SCALE, "snapped")
+    assert on_grid("10.000000000000002", PX_SCALE, Grid(0, False), "px") == (10 * PX_SCALE, "snapped")
+    assert on_grid("0.30000000000000004", PX_SCALE, Grid(0, False), "px") == (30_000_000, "snapped")
+
+
+def test_no_grid_is_the_storage_grid():
+    assert on_grid("12.34", SZ_SCALE, None, "sz") == (to_fixed("12.34", SZ_SCALE), "exact")
+    assert on_grid("1289066.8999999999", SZ_SCALE, None, "sz") == (to_fixed("1289066.9", SZ_SCALE), "snapped")
     with pytest.raises(ValueError):
-        to_fixed("1289066.8999999999", SZ_SCALE)                     # strict by default
-    with pytest.raises(ValueError):                                   # a real 9th decimal is not noise
-        to_fixed("0.123456789", SZ_SCALE, float_noise_ok=True)
-    with pytest.raises(ValueError):
-        to_fixed("1.000000004", SZ_SCALE, float_noise_ok=True)
-    assert to_fixed("73748.0", SZ_SCALE, float_noise_ok=True) == 7_374_800_000_000   # exact stays exact
+        on_grid("0.123456789", SZ_SCALE, None, "sz")
 
 
 def test_to_fixed_never_rounds_long_inputs():

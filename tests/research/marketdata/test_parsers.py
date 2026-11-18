@@ -15,14 +15,15 @@ from _fakes import (
     trade_msg,
 )
 from research.marketdata.parsers import (
-    DATA_CHANNELS,
     BboRecord,
     HyperliquidWsError,
     TradeRecord,
     parse_message,
 )
 from research.marketdata.schema import Bbo, Trade
-from research.marketdata.units import to_fixed
+from research.marketdata.units import PX_SCALE, SZ_SCALE, Grid, to_fixed
+
+NO_GRIDS: dict[str, Grid] = {}
 
 BBO_MSG = {
     "channel": "bbo",
@@ -58,7 +59,7 @@ TRADE_MSG = {
 
 
 def test_bbo():
-    (record,) = parse_message(BBO_MSG)
+    (record,) = parse_message(BBO_MSG, NO_GRIDS)
     assert record == BboRecord(
         coin="BTC",
         server_time=1794404762945,
@@ -80,7 +81,7 @@ def test_bbo_empty_side():
             "bbo": [None, {"px": "2000.5", "sz": "3.0", "n": 2}],
         },
     }
-    (record,) = parse_message(msg)
+    (record,) = parse_message(msg, NO_GRIDS)
     assert record.bid_px is None
     assert record.bid_sz is None
     assert record.bid_n is None
@@ -102,7 +103,7 @@ def test_trades_multiple():
     }
     msg = {"channel": "trades", "data": [TRADE_MSG["data"][0], second]}
 
-    first_rec, second_rec = parse_message(msg)
+    first_rec, second_rec = parse_message(msg, NO_GRIDS)
     assert first_rec == TradeRecord(
         coin="BTC",
         tid=1110184806898327,
@@ -123,17 +124,13 @@ def test_trades_multiple():
 
 
 def test_ignores_control():
-    assert parse_message({"channel": "subscriptionResponse", "data": {"method": "subscribe"}}) == []
-    assert parse_message({"channel": "pong"}) == []
+    assert parse_message({"channel": "subscriptionResponse", "data": {"method": "subscribe"}}, NO_GRIDS) == []
+    assert parse_message({"channel": "pong"}, NO_GRIDS) == []
 
 
 def test_error_channel_raises():
     with pytest.raises(HyperliquidWsError, match="Invalid subscription"):
-        parse_message({"channel": "error", "data": "Invalid subscription"})
-
-
-def test_data_channels():
-    assert DATA_CHANNELS == ("bbo", "trades")
+        parse_message({"channel": "error", "data": "Invalid subscription"}, NO_GRIDS)
 
 
 from research.marketdata.parsers import parse_book_top  # noqa: E402
@@ -146,35 +143,59 @@ def _l2(bids, asks, coin="para:CRWD", time=1_700):
 def test_book_top_takes_first_level_of_each_side():
     msg = _l2([{"px": "224.2", "sz": "1.5", "n": 2}, {"px": "224.0", "sz": "9", "n": 1}],
               [{"px": "231.03", "sz": "0.25", "n": 1}])
-    rec = parse_book_top(msg)
+    rec = parse_book_top(msg, NO_GRIDS)
     assert rec == BboRecord("para:CRWD", 1_700, 22_420_000_000, 150_000_000, 2,
                             23_103_000_000, 25_000_000, 1)
 
 
 def test_book_top_empty_side_is_none():
-    rec = parse_book_top(_l2([], [{"px": "1", "sz": "1", "n": 1}]))
+    rec = parse_book_top(_l2([], [{"px": "1", "sz": "1", "n": 1}]), NO_GRIDS)
     assert (rec.bid_px, rec.bid_sz, rec.bid_n) == (None, None, None)
     assert rec.ask_px == 100_000_000
 
 
-def test_book_top_ignores_other_channels_and_parse_message_ignores_l2book():
-    assert parse_book_top({"channel": "bbo", "data": {}}) is None
-    assert parse_message(_l2([], [])) == []
+def test_parse_message_ignores_l2book():
+    assert parse_message(_l2([], []), NO_GRIDS) == []
 
 
 def test_bbo_with_exchange_float_noise_in_a_size_is_recovered_and_warned_once(caplog):
     import logging
 
     from research.marketdata import parsers
-    parsers._noise_warned.clear()
+    parsers._warned.clear()
     msg = {"channel": "bbo", "data": {"coin": "W", "time": 5, "bbo": [
         {"px": "0.0207", "sz": "1289066.8999999999", "n": 12}, {"px": "0.0208", "sz": "50.0", "n": 1}]}}
     with caplog.at_level(logging.WARNING):
-        (rec,) = parse_message(msg)
-        parse_message(msg)
+        (rec,) = parse_message(msg, NO_GRIDS)
+        parse_message(msg, NO_GRIDS)
     assert rec.bid_sz == 128_906_690_000_000
     warnings = [r.getMessage() for r in caplog.records if "float noise" in r.getMessage()]
     assert len(warnings) == 1 and "W" in warnings[0] and "1289066.8999999999" in warnings[0]
+
+
+def test_off_grid_size_is_stored_unchanged_and_warned_once_per_coin_and_field(caplog):
+    from research.marketdata import parsers
+    parsers._warned.clear()
+    grids = {"W": Grid(1, False)}
+    msg = {"channel": "bbo", "data": {"coin": "W", "time": 5, "bbo": [
+        {"px": "0.0207", "sz": "12.34", "n": 1}, {"px": "0.0208", "sz": "5.55", "n": 1}]}}
+    with caplog.at_level(logging.WARNING):
+        (rec,) = parse_message(msg, grids)
+        parse_message(msg, grids)
+    assert (rec.bid_sz, rec.ask_sz) == (to_fixed("12.34", SZ_SCALE), to_fixed("5.55", SZ_SCALE))
+    warnings = [r.getMessage() for r in caplog.records if "off W's grid" in r.getMessage()]
+    assert len(warnings) == 1 and "12.34" in warnings[0]
+
+
+def test_trade_values_are_checked_against_the_coins_grid(caplog):
+    from research.marketdata import parsers
+    parsers._warned.clear()
+    grids = {"BTC": Grid(5, False)}
+    with caplog.at_level(logging.WARNING):
+        (rec,) = parse_message(trade_msg("BTC", 1, px="73748.5", sz="0.30000000000000004"), grids)
+    assert (rec.px, rec.sz) == (to_fixed("73748.5", PX_SCALE), to_fixed("0.3", SZ_SCALE))
+    assert any("off BTC's grid" in r.getMessage() for r in caplog.records)      # 6 significant figures
+    assert any("float noise" in r.getMessage() for r in caplog.records)
 
 
 # -- malformed / unusual wire messages (parsers, then collector + real ws client) -----------------
@@ -233,7 +254,7 @@ BAD_MESSAGES = {
 def test_bad_message_raises_instead_of_returning_garbage(name):
     """A malformed bbo/trades message raises in the parser (never a partial or garbage record)."""
     with pytest.raises(Exception):  # noqa: B017 - any exception: the ws client logs and drops it
-        parse_message(BAD_MESSAGES[name])
+        parse_message(BAD_MESSAGES[name], NO_GRIDS)
 
 
 @pytest.mark.parametrize(
@@ -248,23 +269,23 @@ def test_unusual_but_exact_numbers_are_accepted(value, expected):
 
 def test_missing_channel_and_unknown_channel_yield_nothing():
     """A message without 'channel' or with an unknown one is ignored (no records, no exception)."""
-    assert parse_message({"data": {"coin": "BTC"}}) == []
-    assert parse_message({"channel": "l2Book", "data": {}}) == []
-    assert parse_message({}) == []
+    assert parse_message({"data": {"coin": "BTC"}}, NO_GRIDS) == []
+    assert parse_message({"channel": "l2Book", "data": {}}, NO_GRIDS) == []
+    assert parse_message({}, NO_GRIDS) == []
 
 
 def test_empty_trades_list_yields_nothing():
     """An empty trades payload is valid and produces no records."""
-    assert parse_message({"channel": "trades", "data": []}) == []
+    assert parse_message({"channel": "trades", "data": []}, NO_GRIDS) == []
 
 
 def test_huge_tid_and_time_stay_exact_ints():
     """tid/time beyond 2^63 stay exact Python ints (the database then rejects them as poison, see
     test_writer_db); an integral float such as 5.0 is accepted as 5."""
     big = {"channel": "trades", "data": [trade("BTC", 2**64, 2**64)]}
-    (rec,) = parse_message(big)
+    (rec,) = parse_message(big, NO_GRIDS)
     assert (rec.tid, rec.server_time) == (2**64, 2**64)
-    (rec,) = parse_message({"channel": "trades", "data": [{**trade("BTC", 7.0, 1), "tid": 5.0}]})
+    (rec,) = parse_message({"channel": "trades", "data": [{**trade("BTC", 7.0, 1), "tid": 5.0}]}, NO_GRIDS)
     assert (rec.tid, rec.server_time) == (5, 7) and isinstance(rec.tid, int) and isinstance(rec.server_time, int)
 
 
@@ -274,7 +295,7 @@ def test_non_integer_tid_or_time_is_rejected(field, value):
     """A tid/time that is fractional, a bool, a string, null or non-finite raises (the collector
     drops and logs the message) instead of being truncated or coerced."""
     with pytest.raises((ValueError, TypeError)):
-        parse_message({"channel": "trades", "data": [{**trade("BTC", 1, 1), field: value}]})
+        parse_message({"channel": "trades", "data": [{**trade("BTC", 1, 1), field: value}]}, NO_GRIDS)
 
 
 @pytest.mark.parametrize("value", [1.5, True, "123"])
@@ -283,7 +304,7 @@ def test_non_integer_bbo_time_is_rejected(value):
     msg = bbo_msg("BTC", 1)
     msg["data"]["time"] = value
     with pytest.raises((ValueError, TypeError)):
-        parse_message(msg)
+        parse_message(msg, NO_GRIDS)
 
 
 @pytest.mark.parametrize("value", [3.7, "3", True, False, None, float("nan"), -1])
@@ -292,22 +313,22 @@ def test_non_integer_or_negative_bbo_n_is_rejected(value):
     msg = bbo_msg("BTC", 1)
     msg["data"]["bbo"][1]["n"] = value
     with pytest.raises((ValueError, TypeError)):
-        parse_message(msg)
+        parse_message(msg, NO_GRIDS)
 
 
 def test_integral_float_bbo_n_is_accepted():
     """n = 3.0 is exact and accepted as int 3."""
     msg = bbo_msg("BTC", 1)
     msg["data"]["bbo"][0]["n"] = 3.0
-    (rec,) = parse_message(msg)
+    (rec,) = parse_message(msg, NO_GRIDS)
     assert rec.bid_n == 3 and isinstance(rec.bid_n, int)
 
 
 @pytest.mark.parametrize("coin", ["xyz:BIRD", "kPEPE", "ÉTH"])
 def test_unusual_coin_names_pass_through_unchanged(coin):
     """HIP-3 style, lowercase-prefixed and unicode coin names are kept byte-for-byte."""
-    (b,) = parse_message(bbo_msg(coin, 1))
-    (t,) = parse_message(trade_msg(coin, 1))
+    (b,) = parse_message(bbo_msg(coin, 1), NO_GRIDS)
+    (t,) = parse_message(trade_msg(coin, 1), NO_GRIDS)
     assert b.coin == coin and t.coin == coin
 
 
@@ -375,5 +396,5 @@ def test_hip3_and_unicode_coins_stored_when_requested():
 def test_px_with_a_float_noise_tail_is_its_grid_value_not_a_rounding():
     """A tail far below float precision (1 part in 1e30) is float noise: it snaps to exactly 1.0.
     A ninth real decimal ("px with 9 decimals") is still rejected (see BAD_MESSAGES)."""
-    (rec,) = parse_message(_bbo_px("1.000000000000000000000000000001"))
+    (rec,) = parse_message(_bbo_px("1.000000000000000000000000000001"), NO_GRIDS)
     assert rec.bid_px == 100_000_000

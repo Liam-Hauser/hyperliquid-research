@@ -31,6 +31,6 @@ def test_btc_bbo_and_trades_parse_from_the_public_websocket():
     thread.join(timeout=10)
     assert not thread.is_alive()
 
-    records = [r for msg in list(messages) for r in parse_message(msg)]
+    records = [r for msg in list(messages) for r in parse_message(msg, {})]
     assert any(isinstance(r, BboRecord) for r in records)
     assert any(isinstance(r, TradeRecord) for r in records)

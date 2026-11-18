@@ -7,10 +7,11 @@ converted to fixed-point integers. No I/O, no database access.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
-from research.marketdata.units import PX_SCALE, SZ_SCALE, from_fixed, to_fixed
+from research.marketdata.units import SCALES, Grid, from_fixed, on_grid
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +22,7 @@ class HyperliquidWsError(Exception):
     """Raised when the websocket reports an error channel message."""
 
 
-@dataclass(frozen=True)
+@dataclass(slots=True)
 class BboRecord:
     coin: str
     server_time: int
@@ -33,7 +34,7 @@ class BboRecord:
     ask_n: int | None
 
 
-@dataclass(frozen=True)
+@dataclass(slots=True)
 class TradeRecord:
     coin: str
     tid: int
@@ -58,96 +59,80 @@ def _integer(value: Any, what: str) -> int:
     raise ValueError(f"{what} must be an integer, got {value!r}")
 
 
-def _non_negative(value: int, what: str) -> int:
-    """Prices, sizes and order counts are never negative on the wire; reject garbage."""
-    if value < 0:
-        raise ValueError(f"negative {what}: {value}")
-    return value
+_warned: set[tuple[str, str, str]] = set()   # (coin, field, verdict) already reported
 
 
-_noise_warned: set[tuple[str, str]] = set()   # (coin, field) already reported
-
-
-def _wire_fixed(value: Any, scale: int, coin: str, field: str) -> int:
-    """Exact fixed point; float noise printed by the exchange (seen live: W level size
-    "1289066.8999999999" = 1289066.9) is snapped to its true value and reported once per coin+field."""
-    try:
-        return to_fixed(value, scale)
-    except ValueError:
-        fixed = to_fixed(value, scale, float_noise_ok=True)   # still raises if it is not just noise
-        if (coin, field) not in _noise_warned:
-            _noise_warned.add((coin, field))
+def _fixed(value: str, coin: str, grid: Grid | None, kind: Literal["px", "sz"], field: str) -> int:
+    """A wire price/size as fixed point, checked against the coin's grid; anything but an exact
+    match is reported once per coin+field (and stored, see ``on_grid``)."""
+    fixed, verdict = on_grid(value, SCALES[kind], grid, kind)
+    if verdict != "exact" and (key := (coin, field, verdict)) not in _warned:
+        _warned.add(key)
+        if verdict == "snapped":
             logger.warning("%s %s %r had exchange float noise; stored as %s (reported once per coin)",
-                           coin, field, value, from_fixed(fixed, scale))
-        return fixed
+                           coin, field, value, from_fixed(fixed, SCALES[kind]))
+        else:
+            logger.warning("%s %s %r is off %s's grid; stored unchanged (reported once per coin)",
+                           coin, field, value, coin)
+    return fixed
 
 
-def _parse_level(level: dict[str, Any] | None, coin: str = "?") -> tuple[int | None, int | None, int | None]:
+_NO_LEVEL = (None, None, None)
+
+
+def _parse_level(level: dict[str, Any] | None, coin: str, grid: Grid | None) -> tuple[int | None, int | None, int | None]:
     """Return (px, sz, n) for one bbo side; a null side yields all None."""
     if level is None:
-        return None, None, None
-    return (
-        _non_negative(_wire_fixed(level["px"], PX_SCALE, coin, "px"), "px"),
-        _non_negative(_wire_fixed(level["sz"], SZ_SCALE, coin, "sz"), "sz"),
-        _non_negative(_integer(level["n"], "n"), "n"),
-    )
+        return _NO_LEVEL
+    px = _fixed(level["px"], coin, grid, "px", "px")
+    sz = _fixed(level["sz"], coin, grid, "sz", "sz")
+    n = _integer(level["n"], "n")
+    if px < 0 or sz < 0 or n < 0:   # never negative on the wire; reject garbage
+        raise ValueError(f"negative px, sz or n in {level!r}")
+    return px, sz, n
 
 
-def _parse_bbo(data: dict[str, Any]) -> BboRecord:
-    bid, ask = data["bbo"]
-    bid_px, bid_sz, bid_n = _parse_level(bid, data.get("coin", "?"))
-    ask_px, ask_sz, ask_n = _parse_level(ask, data.get("coin", "?"))
-    return BboRecord(
-        coin=data["coin"],
-        server_time=_integer(data["time"], "time"),
-        bid_px=bid_px,
-        bid_sz=bid_sz,
-        bid_n=bid_n,
-        ask_px=ask_px,
-        ask_sz=ask_sz,
-        ask_n=ask_n,
-    )
+def _bbo_record(data: dict[str, Any], bid: dict[str, Any] | None, ask: dict[str, Any] | None,
+                grids: Mapping[str, Grid]) -> BboRecord:
+    coin = data["coin"]
+    grid = grids.get(coin)
+    return BboRecord(coin, _integer(data["time"], "time"), *_parse_level(bid, coin, grid),
+                     *_parse_level(ask, coin, grid))
 
 
-def _parse_trade(trade: dict[str, Any]) -> TradeRecord:
+def _parse_trade(trade: dict[str, Any], grids: Mapping[str, Grid]) -> TradeRecord:
+    coin = trade["coin"]
+    grid = grids.get(coin)
+    px = _fixed(trade["px"], coin, grid, "px", "trade px")
+    sz = _fixed(trade["sz"], coin, grid, "sz", "trade sz")
+    if px < 0 or sz < 0:
+        raise ValueError(f"negative px or sz in {trade!r}")
     users = trade.get("users") or []
     return TradeRecord(
-        coin=trade["coin"],
+        coin=coin,
         tid=_integer(trade["tid"], "tid"),
         server_time=_integer(trade["time"], "time"),
         side=trade["side"],
-        px=_non_negative(_wire_fixed(trade["px"], PX_SCALE, trade.get("coin", "?"), "trade px"), "px"),
-        sz=_non_negative(_wire_fixed(trade["sz"], SZ_SCALE, trade.get("coin", "?"), "trade sz"), "sz"),
+        px=px,
+        sz=sz,
         hash=trade.get("hash"),
         buyer=users[0] if len(users) > 0 else None,
         seller=users[1] if len(users) > 1 else None,
     )
 
 
-def parse_book_top(msg: dict[str, Any]) -> BboRecord | None:
-    """Top of book of an ``l2Book`` message as a BboRecord (an empty side -> all None);
-    None for any other channel. Used to seed the BBO on (re)subscribe, because the
-    ``bbo`` channel only sends on a change and sends nothing on subscribe."""
-    if msg.get("channel") != "l2Book":
-        return None
+def parse_book_top(msg: dict[str, Any], grids: Mapping[str, Grid]) -> BboRecord:
+    """Top of book of an ``l2Book`` message as a BboRecord (an empty side -> all None). Used to
+    seed the BBO on (re)subscribe, because the ``bbo`` channel only sends on a change and sends
+    nothing on subscribe."""
     data = msg["data"]
     bids, asks = data["levels"]
-    bid_px, bid_sz, bid_n = _parse_level(bids[0] if bids else None, data.get("coin", "?"))
-    ask_px, ask_sz, ask_n = _parse_level(asks[0] if asks else None, data.get("coin", "?"))
-    return BboRecord(
-        coin=data["coin"],
-        server_time=_integer(data["time"], "time"),
-        bid_px=bid_px,
-        bid_sz=bid_sz,
-        bid_n=bid_n,
-        ask_px=ask_px,
-        ask_sz=ask_sz,
-        ask_n=ask_n,
-    )
+    return _bbo_record(data, bids[0] if bids else None, asks[0] if asks else None, grids)
 
 
-def parse_message(msg: dict[str, Any]) -> list[BboRecord | TradeRecord]:
-    """Parse one decoded websocket message into records.
+def parse_message(msg: dict[str, Any], grids: Mapping[str, Grid]) -> list[BboRecord | TradeRecord]:
+    """Parse one decoded websocket message into records; ``grids`` maps coin -> its price/size grid
+    (a coin missing from it is checked against the 1e-8 storage grid only).
 
     bbo -> one BboRecord; trades -> one TradeRecord per element; error ->
     raises HyperliquidWsError; any other channel (subscriptionResponse, pong,
@@ -155,9 +140,11 @@ def parse_message(msg: dict[str, Any]) -> list[BboRecord | TradeRecord]:
     """
     channel = msg.get("channel")
     if channel == "bbo":
-        return [_parse_bbo(msg["data"])]
+        data = msg["data"]
+        bid, ask = data["bbo"]
+        return [_bbo_record(data, bid, ask, grids)]
     if channel == "trades":
-        return [_parse_trade(t) for t in msg["data"]]
+        return [_parse_trade(t, grids) for t in msg["data"]]
     if channel == "error":
         raise HyperliquidWsError(str(msg.get("data")))
     return []

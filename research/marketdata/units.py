@@ -12,7 +12,9 @@ most 6 decimals, sizes at most szDecimals <= 5 decimals) and fits BigInteger.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from decimal import Decimal, Inexact, localcontext
+from dataclasses import dataclass
+from decimal import Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow
+from typing import Literal
 
 import numpy as np
 
@@ -42,33 +44,74 @@ SCALES: dict[str, int] = {
 FLOAT_NOISE_REL = Decimal("1e-14")
 
 
-def to_fixed(value: str | int, scale: int = PX_SCALE, *, float_noise_ok: bool = False) -> int:
-    """Convert a wire value (decimal string or int) to an exact integer at
-    ``scale``. Raises ValueError if it is not exactly representable.
+# One shared context (a per-call localcontext() costs ~1 us). Inexact is trapped so a long input is
+# never silently rounded; Emax 18 makes anything beyond int64 at 1e-8 (e.g. "1e400") overflow.
+_CTX = Context(prec=28, Emax=18, traps=[Inexact, InvalidOperation, DivisionByZero, Overflow])
 
-    With ``float_noise_ok`` a value off the grid by only float noise (at most FLOAT_NOISE_REL
-    relative, e.g. "1289066.8999999999") snaps to the nearest grid point, which is its true value;
-    anything further off still raises."""
-    if float_noise_ok:
-        try:
-            return to_fixed(value, scale)
-        except ValueError:
-            exact = Decimal(value) * scale
-            snapped = exact.to_integral_value()
-            if abs(snapped - exact) <= abs(exact) * FLOAT_NOISE_REL:
-                return int(snapped)
-            raise
-    with localcontext() as ctx:
-        # Trap Inexact: with the default 28-digit precision a long input would
-        # otherwise be silently rounded by the multiplication below.
-        ctx.traps[Inexact] = True
-        try:
-            scaled = Decimal(value) * scale
-        except Inexact:
-            raise ValueError(f"{value!r} is not exactly representable at scale {scale}") from None
-    if scaled != scaled.to_integral_value():
-        raise ValueError(f"{value!r} is not exactly representable at scale {scale}")
-    return int(scaled)
+
+def to_fixed(value: str | int, scale: int = PX_SCALE) -> int:
+    """Convert a wire value (decimal string or int) to an exact integer at ``scale``.
+    Raises ValueError if it is not exactly representable (NaN, infinity and overflow included)."""
+    if scale == 10**8 and type(value) is str:   # plain "123.45" (the wire form): no Decimal needed
+        whole, _, frac = value.partition(".")
+        if whole.isdecimal() and len(whole) < 12 and len(frac) <= 8 and (frac.isdecimal() or not frac):
+            return int(whole + frac.ljust(8, "0"))
+    try:
+        scaled = _CTX.multiply(Decimal(value), scale)
+        if not scaled % 1:          # (NaN is truthy; infinity raises)
+            return int(scaled)
+    except ArithmeticError:
+        pass
+    raise ValueError(f"{value!r} is not exactly representable at scale {scale}")
+
+
+@dataclass(frozen=True)
+class Grid:
+    """One coin's price/size grid, from its assets row: ``sz_decimals`` and whether it is a spot pair."""
+    sz_decimals: int
+    spot: bool
+
+
+def _step(fixed: int, scale: int, grid: Grid, kind: str) -> int:
+    """The grid spacing, in units of 1/scale, that ``fixed`` (a value at that scale) must be a multiple of."""
+    if kind == "sz":
+        decimals = grid.sz_decimals
+    elif fixed % scale == 0:
+        return scale
+    else:
+        # 5 significant figures and at most (6 perp / 8 spot) - szDecimals decimals; an integer is always valid.
+        magnitude = len(str(fixed)) - len(str(scale))          # floor(log10(value))
+        decimals = max(0, min(4 - magnitude, (8 if grid.spot else 6) - grid.sz_decimals))
+    return scale // 10**decimals or 1
+
+
+def _snap(exact: Decimal, step: int) -> int | None:
+    """The multiple of ``step`` nearest ``exact`` if it is within float noise of it, else None."""
+    point = int((exact / step).to_integral_value()) * step
+    return point if abs(exact - point) <= abs(exact) * FLOAT_NOISE_REL else None
+
+
+def on_grid(value: str, scale: int, grid: Grid | None, kind: Literal["px", "sz"]) -> tuple[int, str]:
+    """``(fixed, verdict)`` for a wire price (``kind`` "px") or size ("sz") against the coin's grid.
+
+    "exact": on the grid. "snapped": within float noise of a grid point (the exchange prints sums such as
+    "1289066.8999999999" for 1289066.9), stored as that point. "off_grid": not on the grid but exact at
+    the storage scale, stored unchanged (a wrong grid assumption must never lose data). Raises ValueError
+    for anything else. ``grid=None`` (coin unknown) checks only the storage grid."""
+    try:
+        fixed = to_fixed(value, scale)
+    except ValueError:
+        fixed = None
+    if fixed is not None and (grid is None or fixed % _step(fixed, scale, grid, kind) == 0):
+        return fixed, "exact"
+    exact = Decimal(value) * scale      # off the grid or finer than the storage scale: the slow path
+    if not exact.is_finite():
+        raise ValueError(f"{value!r} is not a finite number")
+    steps = (1,) if grid is None else (_step(int(exact.to_integral_value()), scale, grid, kind), 1)
+    for verdict, step in zip(("snapped", "off_grid"), steps):
+        if (snapped := _snap(exact, step)) is not None:
+            return snapped, verdict
+    raise ValueError(f"{value!r} is neither on the grid nor within float noise of it at scale {scale}")
 
 
 def from_fixed(value: int | None, scale: int = PX_SCALE) -> float | None:

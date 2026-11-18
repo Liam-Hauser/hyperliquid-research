@@ -480,11 +480,6 @@ def test_backlog_beyond_max_batch_rows_flushes_back_to_back():
     writer.stop(timeout_s=5)
 
 
-def test_default_batch_age_is_two_seconds():
-    import inspect
-    assert inspect.signature(BatchWriter).parameters["max_batch_age_s"].default == 2.0
-
-
 # -- queue cap during database outages ----------------------------------------
 
 

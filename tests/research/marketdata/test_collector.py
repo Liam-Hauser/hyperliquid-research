@@ -240,6 +240,25 @@ def test_ws_thread_crash_ends_run_with_error():
     assert tracker.named("end_run")[0][3] == "error"
 
 
+def test_parsers_receive_the_synced_grids(caplog):
+    from research.marketdata import parsers
+    parsers._warned.clear()
+    off_grid = bbo_msg("BTC", 1_100)
+    off_grid["data"]["bbo"][0]["sz"] = "5.55"      # BTC syncs with sz_decimals=1 below
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(off_grid, 1_110),
+        lambda ws: ws.message(off_grid, 1_120),
+    ]
+    session = FakeSession([("BTC", 1, "perpetual")])
+    with caplog.at_level(logging.WARNING):
+        collector, _, _, writer, _ = make_collector(script, session_factory=lambda: session)
+        collector.run()
+
+    assert [row["bid_sz"] for row in writer.of(Bbo.__table__)] == [555_000_000, 555_000_000]   # never dropped
+    assert len([r for r in caplog.records if "off BTC's grid" in r.getMessage()]) == 1
+
+
 def test_asset_sync_failure_creates_no_run():
     def bad_sync(session, client, coins, now_ms):
         raise ValueError("unknown coins: NOPE")

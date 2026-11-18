@@ -21,6 +21,8 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from sqlalchemy import select
+
 from research.marketdata.assets import NoAvailableCoins, sync_perp_assets
 from research.marketdata.parsers import (
     DATA_CHANNELS,
@@ -30,8 +32,9 @@ from research.marketdata.parsers import (
     parse_book_top,
     parse_message,
 )
-from research.marketdata.schema import Bbo, Trade
+from research.marketdata.schema import Asset, Bbo, Trade
 from research.marketdata.tracker import CollectionTracker, git_hash
+from research.marketdata.units import Grid
 from research.marketdata.writer import BatchWriter
 from research.marketdata.ws_client import DisconnectInfo, HyperliquidWsClient
 
@@ -240,6 +243,7 @@ class MarketDataCollector:
 
         self._run_id: int | None = None
         self._coin_ids: dict[str, int] = {}
+        self._grids: dict[str, Grid] = {}   # coin -> price/size grid, from the synced assets rows
         # Per-connection state; touched only on the ws thread except where noted.
         self._conn_lock = threading.Lock()
         self._connection_id: int | None = None  # read by the status log / shutdown
@@ -281,6 +285,9 @@ class MarketDataCollector:
         # Fails (naming the coin) before any run row or websocket exists.
         with self._session_factory() as session:
             self._coin_ids = self._asset_sync(session, self._market_client, self._coins, now)
+            rows = session.execute(select(Asset.name, Asset.sz_decimals, Asset.asset_type)
+                                   .where(Asset.id.in_(list(self._coin_ids.values())))).all()
+            self._grids = {name: Grid(sz_decimals, asset_type == "spot") for name, sz_decimals, asset_type in rows}
             session.commit()
         missing = [c for c in self._coins if c not in self._coin_ids]
         if missing:   # an asset_sync that skips unavailable coins (e.g. delisted since the last start)
@@ -709,7 +716,7 @@ class MarketDataCollector:
             self._on_book_snapshot(msg, recv_ms)
             return
         try:
-            records = parse_message(msg)
+            records = parse_message(msg, self._grids)
         except HyperliquidWsError as exc:
             logger.error("exchange error message: %s", exc)
             return
@@ -777,7 +784,7 @@ class MarketDataCollector:
         self._book_seeded.add(coin)
         self._ws.unsubscribe_current("l2Book", coin)
         try:
-            record = parse_book_top(msg)
+            record = parse_book_top(msg, self._grids)
         except Exception:  # noqa: BLE001 - one bad snapshot: no seed row, carry on
             if not self._bad_book_logged:
                 self._bad_book_logged = True

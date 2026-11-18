@@ -137,8 +137,15 @@ class FakeWriter:
 
 
 class FakeSession:
-    def __init__(self) -> None:
+    def __init__(self, asset_rows=()) -> None:
         self.committed = False
+        self.asset_rows = list(asset_rows)   # what the grid query returns: (name, sz_decimals, asset_type)
+
+    def execute(self, statement):
+        return self
+
+    def all(self):
+        return self.asset_rows
 
     def __enter__(self):
         return self
