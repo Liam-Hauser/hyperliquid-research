@@ -53,6 +53,7 @@ def add_screen_parser(subparsers) -> None:
     p.add_argument("--no-lag", action="store_true", help="diagnostic only: shows the look-ahead bias; never rank on it")
     p.add_argument("--fills-csv", default=None, help="owner's hl_data/fills.csv, for the calibration report")
     p.add_argument("--out-dir", default="screen_output")
+    p.set_defaults(func=run_screen)
 
 
 def _config(args, start_ms: int, end_ms: int) -> ScreenConfig:

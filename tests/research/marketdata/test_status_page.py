@@ -433,7 +433,7 @@ def _sleeps_then_stop(n):
 
 
 def test_cli_reports_a_port_in_use_and_keeps_retrying(tmp_path, capsys):
-    from research.marketdata.collect_cli import run_status_page
+    from research.marketdata.viewer_cli import run_status_page
 
     blocker = socket.socket()
     blocker.bind(("127.0.0.1", 0))
@@ -455,7 +455,7 @@ def test_cli_reports_a_port_in_use_and_keeps_retrying(tmp_path, capsys):
 def test_status_page_waits_for_tailscale_at_boot(tmp_path, capsys, monkeypatch):
     """Binding a 100.x address before Tailscale is up fails; the page retries until it binds instead
     of exiting (Task Scheduler may not restart a task that exits non-zero)."""
-    from research.marketdata.collect_cli import run_status_page
+    from research.marketdata.viewer_cli import run_status_page
 
     real = status_page.make_server
     attempts = []
@@ -482,7 +482,7 @@ def test_status_page_waits_for_tailscale_at_boot(tmp_path, capsys, monkeypatch):
 
 
 def test_a_different_bind_error_is_reported_again(tmp_path, capsys, monkeypatch):
-    from research.marketdata.collect_cli import run_status_page
+    from research.marketdata.viewer_cli import run_status_page
 
     errors = [OSError(10049, "address not available"), OSError(10049, "address not available"),
               OSError(10048, "address in use"), OSError(10049, "address not available")]
@@ -500,7 +500,7 @@ def test_a_different_bind_error_is_reported_again(tmp_path, capsys, monkeypatch)
 
 
 def test_a_forbidden_host_is_refused_at_once_not_retried(capsys):
-    from research.marketdata.collect_cli import run_status_page
+    from research.marketdata.viewer_cli import run_status_page
 
     sleep, calls = _sleeps_then_stop(1)
     args = build_arg_parser().parse_args(["status-page", "--host", "0.0.0.0"])

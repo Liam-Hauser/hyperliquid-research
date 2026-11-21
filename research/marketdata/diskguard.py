@@ -1,15 +1,14 @@
 """Free-disk-space guard for unattended runs: warn early, ask for a clean stop before the disk fills.
 
 A full disk can corrupt Postgres, so the collector checks this on its status tick. Checking is one
-`shutil.disk_usage` per guarded path; any failure to measure a path just ignores that path (a broken
-guard must never stop collection by itself)."""
+`shutil.disk_usage` per guarded path; a path that cannot be measured is ignored (the collector also
+wraps the whole check, so a broken guard never stops collection by itself)."""
 
 from __future__ import annotations
 
 import logging
 import shutil
 from pathlib import Path
-from typing import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -27,40 +26,29 @@ def default_free_gb(path: Path) -> float | None:
 
 
 class DiskGuard:
-    """``check()`` returns "ok", "warn" (below ``warn_gb``) or "stop" (below ``stop_gb``)."""
+    """``check()`` returns "ok", "warn" (below ``WARN_GB``) or "stop" (below ``STOP_GB``)."""
 
-    def __init__(self, paths: list[Path], warn_gb: float = WARN_GB, stop_gb: float = STOP_GB,
-                 free_gb: Callable[[Path], float | None] = default_free_gb) -> None:
+    def __init__(self, paths: list[Path]) -> None:
         self._paths = list(paths)
-        self._warn_gb = warn_gb
-        self._stop_gb = stop_gb
-        self._free_gb = free_gb
         self._warned = False
         self.lowest_gb: float | None = None   # minimum over the readable paths at the last check
 
     def check(self) -> str:
-        lowest: tuple[float, Path] | None = None
-        for path in self._paths:
-            try:
-                free = self._free_gb(path)
-            except Exception:  # noqa: BLE001 - an unreadable path is ignored, never fatal
-                free = None
-            if free is not None and (lowest is None or free < lowest[0]):
-                lowest = (free, path)
-        if lowest is None:
+        readings = [(free, path) for path in self._paths if (free := default_free_gb(path)) is not None]
+        if not readings:
             self.lowest_gb = None
             return "ok"
-        free, path = lowest
+        free, path = min(readings)
         self.lowest_gb = free
-        if free < self._stop_gb:
+        if free < STOP_GB:
             logger.error("low disk space: %.1f GB free on %s (stop threshold %g GB); stopping the run "
-                         "cleanly before the disk fills", free, path, self._stop_gb)
+                         "cleanly before the disk fills", free, path, STOP_GB)
             self._warned = True
             return "stop"
-        if free < self._warn_gb:
+        if free < WARN_GB:
             if not self._warned:
                 logger.warning("low disk space: %.1f GB free on %s (warn threshold %g GB, the run stops "
-                               "below %g GB)", free, path, self._warn_gb, self._stop_gb)
+                               "below %g GB)", free, path, WARN_GB, STOP_GB)
                 self._warned = True
             return "warn"
         if self._warned:

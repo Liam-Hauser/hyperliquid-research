@@ -1,4 +1,5 @@
 from research import cli
+from research.basis import screen_cli
 
 
 def test_screen_is_dispatched_before_any_session_factory_is_created(monkeypatch):
@@ -8,7 +9,7 @@ def test_screen_is_dispatched_before_any_session_factory_is_created(monkeypatch)
         raise AssertionError("`screen` must not create a session factory")
 
     monkeypatch.setattr(cli, "make_session_factory", boom)
-    monkeypatch.setattr(cli, "run_screen", lambda args: called.setdefault("args", args))
+    monkeypatch.setattr(screen_cli, "run_screen", lambda args: called.setdefault("args", args))
     cli.main(["screen", "--start", "2026-01-01", "--end", "2026-02-01"])
     assert called["args"].source == "api" and called["args"].command == "screen"
 

@@ -34,9 +34,9 @@ import pyarrow.parquet as pq
 from sqlalchemy import select
 
 from research import db
+from research.cli_types import csv_list, utc_time
 from research.data.hl_market_client import default_client
 from research.marketdata.coins import dex_of, is_spot
-from research.marketdata.collect_cli import _coin_list, _until
 from research.marketdata.coverage import RangeScope, gaps, merge_intervals, scope_range, scope_run, subscription_spans
 from research.marketdata.data import ARROW_TYPES, CHUNK_ROWS, column_chunks, database_replay, first_bbo_ids
 from research.marketdata.schema import Asset, Bbo, Trade
@@ -285,17 +285,18 @@ def add_export_parser(subparsers) -> None:
         "export", help="write one finished run, or a time range across runs, to Parquet/CSV files with a "
                        "README (to share the data)")
     p.add_argument("--run", type=int, default=None, help="run id (see the data overview or the run's log)")
-    p.add_argument("--start", type=_until, default=None, metavar="YYYY-MM-DDTHH:MM",
+    p.add_argument("--start", type=utc_time, default=None, metavar="YYYY-MM-DDTHH:MM",
                    help="with --end instead of --run: first moment to export (UTC unless it has an offset)")
-    p.add_argument("--end", type=_until, default=None, metavar="YYYY-MM-DDTHH:MM",
+    p.add_argument("--end", type=utc_time, default=None, metavar="YYYY-MM-DDTHH:MM",
                    help="end of the range, excluded; rows come from every run overlapping [start, end)")
     p.add_argument("--selection-file", type=Path, default=None, metavar="PATH",
                    help="the campaign's selection file: its volumes fill day_volume_usd_at_selection "
                         "(default: the earliest run's log)")
     p.add_argument("--out", default=None, help="output folder (default: export/run_<id>, or "
                                                "export/<start>_<end> for a range)")
-    p.add_argument("--coins", type=_coin_list, default=None, help="only these coins (default: all in the run)")
+    p.add_argument("--coins", type=csv_list(what="coins"), default=None, help="only these coins (default: all in the run)")
     p.add_argument("--zip", action="store_true", help="also pack the folder into one .zip next to it")
+    p.set_defaults(func=run_export)
 
 
 def run_export(args) -> None:

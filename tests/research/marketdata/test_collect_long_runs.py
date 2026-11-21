@@ -1,10 +1,8 @@
 """Long unattended runs: --until, the one-collector-per-machine lock and daily log files.
 No database, network or websocket: the collector and market client are patched."""
-import argparse
 import logging
 import subprocess
 import sys
-import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -12,7 +10,7 @@ import pytest
 
 from research.cli import build_arg_parser, main
 from research.marketdata.collect_cli import (
-    LOCK_ENV, DailyFileHandler, _InstanceLock, _until, default_lock_path, run_collect,
+    LOCK_ENV, DailyFileHandler, InstanceLock, default_lock_path, run_collect,
 )
 
 NOW = datetime(2026, 11, 26, 10, 0, 0, tzinfo=timezone.utc)
@@ -33,14 +31,6 @@ def frozen_now(monkeypatch):
 
 def _stamp(moment: datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M")
-
-
-def test_until_parses_utc_z_and_offsets():
-    assert _until("2026-11-26T12:00") == datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)
-    assert _until("2026-11-26 12:00Z") == datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)
-    assert _until("2026-11-26T13:00+01:00") == datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)
-    with pytest.raises(argparse.ArgumentTypeError):
-        _until("next friday")
 
 
 def test_until_sets_duration_and_logs_the_utc_end(frozen_now, patched, caplog):
@@ -80,10 +70,7 @@ def test_hours_and_until_are_mutually_exclusive_and_one_is_required(patched, ext
 def test_default_lock_path_is_machine_wide_not_per_folder(monkeypatch, tmp_path):
     monkeypatch.delenv(LOCK_ENV, raising=False)
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "pd"))
-    if sys.platform == "win32":
-        assert default_lock_path() == tmp_path / "pd" / "hl-collector" / "collect.lock"
-    else:
-        assert default_lock_path() == Path(tempfile.gettempdir()) / "hl-collector" / "collect.lock"
+    assert default_lock_path() == tmp_path / "pd" / "hl-collector" / "collect.lock"
     monkeypatch.chdir(tmp_path / "..")
     assert default_lock_path().is_absolute()   # the same file whichever folder a collector starts in
 
@@ -99,7 +86,7 @@ def test_suite_never_uses_the_real_machine_lock(tmp_path_factory):
 
 
 def test_collectors_in_different_folders_share_one_lock(tmp_path, patched, monkeypatch):
-    lock = _InstanceLock(default_lock_path())
+    lock = InstanceLock(default_lock_path())
     assert lock.acquire()
     try:
         other = tmp_path / "other_checkout"
@@ -114,7 +101,7 @@ def test_collectors_in_different_folders_share_one_lock(tmp_path, patched, monke
 
 
 def test_second_collector_on_the_same_machine_refuses(tmp_path, patched):
-    lock = _InstanceLock(default_lock_path())
+    lock = InstanceLock(default_lock_path())
     assert lock.acquire()
     try:
         with pytest.raises(SystemExit) as exc:
@@ -127,15 +114,16 @@ def test_second_collector_on_the_same_machine_refuses(tmp_path, patched):
     patched.assert_called_once()
 
 
-def test_run_collect_takes_an_explicit_lock_path(tmp_path, patched):
+def test_run_collect_takes_an_explicit_lock_path(tmp_path, patched, capsys):
     args = build_arg_parser().parse_args(["collect", "--coins", "BTC", "--hours", "1"])
-    lock = _InstanceLock(tmp_path / "explicit.lock")
+    lock = InstanceLock(tmp_path / "explicit.lock")
     assert lock.acquire()
     try:
         with pytest.raises(SystemExit) as exc:
             run_collect(args, lock_path=tmp_path / "explicit.lock")
         assert "already running" in str(exc.value.code)
-        assert run_collect(args, lock_path=tmp_path / "another.lock") == 5   # default lock untouched
+        run_collect(args, lock_path=tmp_path / "another.lock")   # default lock untouched
+        assert "run_id=5" in capsys.readouterr().out
     finally:
         lock.release()
 
@@ -172,7 +160,7 @@ def test_lock_falls_back_to_read_only_when_append_open_is_denied(tmp_path, monke
     path.parent.mkdir()
     path.write_text("")
     _deny_append_open(monkeypatch, path)
-    first, second = _InstanceLock(path), _InstanceLock(path)
+    first, second = InstanceLock(path), InstanceLock(path)
     assert first.acquire() is True
     try:
         assert second.acquire() is False
@@ -187,7 +175,7 @@ def test_lock_falls_back_to_read_only_when_append_open_is_denied(tmp_path, monke
 def test_permission_error_on_a_missing_file_is_still_a_refusal(tmp_path, monkeypatch):
     path = tmp_path / "missing.lock"
     _deny_append_open(monkeypatch, path)
-    assert _InstanceLock(path).acquire() is False
+    assert InstanceLock(path).acquire() is False
 
 
 def test_lock_works_on_a_real_read_only_file(tmp_path):
@@ -197,7 +185,7 @@ def test_lock_works_on_a_real_read_only_file(tmp_path):
     path.write_text("")
     os.chmod(path, stat.S_IREAD)
     try:
-        first, second = _InstanceLock(path), _InstanceLock(path)
+        first, second = InstanceLock(path), InstanceLock(path)
         assert first.acquire() is True
         try:
             assert second.acquire() is False
@@ -213,12 +201,12 @@ def test_lock_is_released_when_the_holding_process_dies(tmp_path):
     path = tmp_path / "locks" / "collect.lock"
     code = ("import os, sys\n"
             "from pathlib import Path\n"
-            "from research.marketdata.collect_cli import _InstanceLock\n"
-            "assert _InstanceLock(Path(sys.argv[1])).acquire()\n"
+            "from research.marketdata.collect_cli import InstanceLock\n"
+            "assert InstanceLock(Path(sys.argv[1])).acquire()\n"
             "os._exit(0)\n")
     repo_root = Path(__file__).resolve().parents[3]
     subprocess.run([sys.executable, "-c", code, str(path)], check=True, cwd=repo_root, timeout=60)
-    again = _InstanceLock(path)
+    again = InstanceLock(path)
     assert again.acquire() is True
     again.release()
 

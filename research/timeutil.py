@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numbers
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
@@ -17,15 +18,16 @@ def parse_date_ms(date_str: str) -> int:
 
 def parse_time(value: str | int | datetime | pd.Timestamp) -> int:
     """Epoch milliseconds (UTC) of an epoch-ms int, a datetime or an ISO string such as
-    "2026-11-26", "2026-11-26T12:00" or "2026-11-26 12:00Z". Naive times are UTC. Raises ValueError."""
+    "2026-11-26", "2026-11-26T12:00" or "2026-11-26 12:00Z" (also lowercase z). Naive times are UTC.
+    Raises ValueError."""
     if isinstance(value, bool):
         raise ValueError(f"not a date/time: {value!r}")
-    if isinstance(value, int):
-        return value
+    if isinstance(value, numbers.Integral):    # incl. numpy integers
+        return int(value)
     moment = value
     if isinstance(value, str):
         try:
-            moment = datetime.fromisoformat(value.strip().replace(" ", "T"))
+            moment = datetime.fromisoformat(value.strip().upper().replace(" ", "T"))
         except ValueError:
             raise ValueError(f"not a date/time: {value!r} (use e.g. 2026-11-26T12:00, UTC)") from None
     if moment.tzinfo is None:

@@ -1,21 +1,16 @@
-"""`python -m research.cli collect ...` : argument parsing, safety guards and wiring for one collection run.
+"""`python -m research.cli collect ...`: argument parsing, safety guards and wiring for one collection run.
 
 Single responsibility: turn CLI arguments plus MARKET_DATA_DATABASE_URL into a configured
 `MarketDataCollector` (session factory, market client, logging, batch writer with quarantine and spill
 files) and run it, asking Windows not to sleep meanwhile.
-All collection logic lives in `research.marketdata.collector`."""
+All collection logic lives in `research.marketdata.collector`; the viewing commands in `viewer_cli`."""
 
 from __future__ import annotations
 
-import argparse
 import functools
-import json
-import shutil
 import logging
-import math
 import os
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,97 +21,40 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
 from research import db
+from research.cli_types import csv_list, number, utc_time
 from research.data.hl_market_client import default_client
 from research.marketdata.coins import dex_of
 from research.marketdata.collector import MarketDataCollector
+from research.marketdata.dashboard import EventBuffer, TerminalDashboard, dashboard_supported
 from research.marketdata.diskguard import DiskGuard
-from research.marketdata.dashboard import (
-    EventBuffer, FOOTER_ROWS, HEADER_ROWS, RemoteFrame, TerminalDashboard, dashboard_supported,
-    glyphs_for, render, windows_key,
-)
-from research.marketdata.inventory import InventoryView, make_loader, print_plain, run_viewer
+from research.marketdata.inventory import InventoryView, make_loader
 from research.marketdata.keepawake import keep_awake
-from research.marketdata import status_page
 from research.marketdata.stablecoins import NO_QUOTES, resolve_quotes
-from research.marketdata.status_file import (
-    DEFAULT_PATH as DEFAULT_STATUS_FILE, StatusFileWriter, parse_status, status_age_s,
-)
+from research.marketdata.status_file import DEFAULT_PATH as DEFAULT_STATUS_FILE, StatusFileWriter
 from research.marketdata.parsers import DATA_CHANNELS
 from research.marketdata.assets import NoAvailableCoins, describe_unavailable, find_unavailable, sync_perp_assets
 from research.marketdata.selection import SelectionRow, read_selection, write_selection
 from research.marketdata.universe import UNIVERSES, CoinVolume, list_perp_volumes, select_volume_ladder
 from research.marketdata.writer import BatchWriter
-from research.timeutil import parse_time
 
 # Databases that belong to other systems or are test databases: never collect into these.
 DENIED_DATABASES = frozenset({
     "mm_test", "mm_test_pytest", "research_test", "perp_pairs", "perp_pairs_test", "hl_general_test",
 })
-# Sanity cap on a run's length (--hours or --until): 31 days.
-MAX_HOURS = 744.0
-# Exit code for configuration errors that need a person (the supervisor waits 15 min, then retries).
-EXIT_CONFIG_ERROR = 3
-# The disk guard stopped the run cleanly: the supervisor (scripts/collect_supervisor.ps1) waits
-# 15 min before retrying.
-EXIT_DISK_LOW = 4
+MAX_HOURS = 744.0        # sanity cap on a run's length (--hours or --until): 31 days
+EXIT_CONFIG_ERROR = 3    # needs a person: the supervisor waits 15 min, then retries
+EXIT_DISK_LOW = 4        # the disk guard stopped the run cleanly: the supervisor waits 15 min, then retries
 LOG_KEEP_DAYS = 30
 LOCK_NAME = "collect.lock"
-# Overrides the machine-wide instance lock path (tests point it at a temp file).
-LOCK_ENV = "HL_COLLECTOR_LOCK"
-# Postgres connection settings for the collector's engine: fail a connect within 10 s and notice a
-# dead server through TCP keepalives (~60 s) instead of hanging on a half-open socket. No
-# statement_timeout: a large batch insert must never be cut off.
-DB_CONNECT_ARGS = {"connect_timeout": 10, "keepalives": 1, "keepalives_idle": 30,
-                   "keepalives_interval": 10, "keepalives_count": 3}
-# The status page retries a failed bind this often (Tailscale's address appears only once it is up).
-STATUS_PAGE_RETRY_S = 30.0
+LOCK_ENV = "HL_COLLECTOR_LOCK"   # overrides the machine-wide lock path (tests point it at a temp file)
 LOG_FORMAT = "%(asctime)sZ %(levelname)s %(name)s [%(threadName)s] %(message)s"
+LOCAL_DB_HOSTS = {None, "", "localhost", "127.0.0.1", "::1"}
 
 logger = logging.getLogger(__name__)
 
 
 class _ConfigError(Exception):
     """A problem only a person can fix; becomes exit code EXIT_CONFIG_ERROR after an ERROR log."""
-
-
-def _coin_list(value: str) -> list[str]:
-    coins = list(dict.fromkeys(c.strip() for c in value.split(",") if c.strip()))  # dedupe, keep order
-    if not coins:
-        raise argparse.ArgumentTypeError("expected a comma-separated list of coins, e.g. BTC,ETH")
-    return coins
-
-
-def _channel_list(value: str) -> list[str]:
-    channels = list(dict.fromkeys(c.strip() for c in value.split(",") if c.strip()))  # dedupe, keep order
-    if not channels:
-        raise argparse.ArgumentTypeError("expected a comma-separated list of channels")
-    bad = [c for c in channels if c not in DATA_CHANNELS]
-    if bad:
-        raise argparse.ArgumentTypeError(
-            f"unsupported channel(s): {', '.join(bad)} (supported: {', '.join(DATA_CHANNELS)})")
-    return channels
-
-
-def _hours(value: str) -> float:
-    try:
-        number = float(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
-    if not math.isfinite(number) or not number > 0:
-        raise argparse.ArgumentTypeError(f"must be a finite number > 0, got {value}")
-    if number > MAX_HOURS:
-        raise argparse.ArgumentTypeError(
-            f"must be at most {MAX_HOURS:g} (31 days), got {value}; start a new run instead")
-    return number
-
-
-def _until(value: str) -> datetime:
-    """An end time like 2026-11-26T12:00 or "2026-11-26 12:00" (UTC unless it carries an offset/Z)."""
-    try:
-        ms = parse_time(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from None
-    return datetime.fromtimestamp(ms / 1000, timezone.utc)
 
 
 def _duration_s(args, now: datetime) -> float:
@@ -132,37 +70,28 @@ def _duration_s(args, now: datetime) -> float:
     return left
 
 
-class _InstanceLock:
+class InstanceLock:
     """Exclusive lock file: one collector per machine (two would double the websocket subscriptions
-    and break Hyperliquid's per-IP limit). Released when the process ends, even on a crash."""
+    and break Hyperliquid's per-IP limit). Windows only (``msvcrt``); closing the handle, or the
+    process ending even on a crash, releases it."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self._fh = None
 
     def acquire(self) -> bool:
-        """True if this process now holds the lock. False if another process holds it -- or if the
-        file cannot even be opened: either way, do not start. A lock file this user may not write
-        (created by an elevated process) is locked through a read-only handle."""
+        """True if this process now holds the lock. False if another process holds it, or if the
+        file cannot even be opened: either way, do not start."""
+        import msvcrt
         fh = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 fh = open(self.path, "a+")
             except PermissionError:
-                # The file exists but this user may not write it (e.g. an elevated admin process
-                # created it first: ProgramData gives Users read/execute only). A lock needs no
-                # write access: lock a read-only handle (still excludes a second locker).
-                if not self.path.is_file():
-                    raise
-                fh = open(self.path, "r")
-            if os.name == "nt":
-                import msvcrt
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fh = open(self.path)   # created by an elevated process: a read-only handle locks just as well
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
             if fh is not None:
                 fh.close()
@@ -171,31 +100,18 @@ class _InstanceLock:
         return True
 
     def release(self) -> None:
-        if self._fh is None:
-            return
-        try:
-            if os.name == "nt":
-                import msvcrt
-                self._fh.seek(0)
-                msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
-        except OSError:
-            pass
-        self._fh.close()
-        self._fh = None
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
 
 
 def default_lock_path() -> Path:
     """The one-collector-per-machine lock file: ``$HL_COLLECTOR_LOCK`` if set, else
-    ``%PROGRAMDATA%\\hl-collector\\collect.lock`` on Windows (``<tempdir>/hl-collector/collect.lock``
-    elsewhere) -- the same file whichever folder a collector is started from."""
+    ``%PROGRAMDATA%/hl-collector/collect.lock`` -- the same file whichever folder a collector starts in."""
     override = os.environ.get(LOCK_ENV)
     if override:
         return Path(override)
-    if os.name == "nt":
-        base = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
-    else:
-        base = tempfile.gettempdir()
-    return Path(base) / "hl-collector" / LOCK_NAME
+    return Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "hl-collector" / LOCK_NAME
 
 
 class DailyFileHandler(logging.FileHandler):
@@ -237,97 +153,40 @@ class DailyFileHandler(logging.FileHandler):
                 pass
 
 
-def _ladder_size(value: str) -> int:
-    try:
-        number = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"not an integer: {value!r}") from None
-    if number < 2:
-        raise argparse.ArgumentTypeError(f"must be at least 2 to span a volume range, got {number}")
-    return number
-
-
-def _universe_list(value: str) -> list[str]:
-    universes = list(dict.fromkeys(u.strip() for u in value.split(",") if u.strip()))
-    bad = [u for u in universes if u not in UNIVERSES]
-    if not universes or bad:
-        raise argparse.ArgumentTypeError(
-            f"expected a comma-separated subset of {','.join(UNIVERSES)}, got {value!r}")
-    return universes
-
-
-def _usd(value: str) -> float:
-    try:
-        number = float(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
-    if not math.isfinite(number) or number < 0:
-        raise argparse.ArgumentTypeError(f"must be a finite number >= 0, got {value}")
-    return number
-
-
 SELECTION_FLAGS = ("universe", "min_volume", "max_volume", "exclude")
 
 
 def add_collect_parser(subparsers) -> None:
-    p = subparsers.add_parser(
-        "collect", help="collect block-level BBO + trades into MARKET_DATA_DATABASE_URL (hl_general)")
+    p = subparsers.add_parser("collect", help="collect block-level BBO + trades into MARKET_DATA_DATABASE_URL")
     which = p.add_mutually_exclusive_group(required=True)
-    which.add_argument("--coins", type=_coin_list,
-                       help="comma-separated perp names, exact and case-sensitive; HIP-3 names carry "
-                            "their dex prefix (e.g. BTC,kPEPE,xyz:NVDA)")
-    which.add_argument("--by-volume", type=_ladder_size, metavar="N",
-                       help="pick N live perps spread evenly in log 24 h volume, from the most to the "
-                            "least traded (both always included)")
-    p.add_argument("--universe", type=_universe_list, default=None,
-                   help=f"with --by-volume: which perps to pick from, subset of {','.join(UNIVERSES)} "
-                        "(default: both)")
-    p.add_argument("--min-volume", type=_usd, default=None, metavar="USD",
-                   help="with --by-volume: ignore perps with less 24 h notional volume than this")
-    p.add_argument("--max-volume", type=_usd, default=None, metavar="USD",
-                   help="with --by-volume: ignore perps with more 24 h notional volume than this "
-                        "(use it to target small coins)")
+    which.add_argument("--coins", type=csv_list(what="coins"),
+                       help="comma-separated perp names, case-sensitive; HIP-3 as dex:COIN (BTC,kPEPE,xyz:NVDA)")
+    which.add_argument("--by-volume", type=number(int, lo=2), metavar="N",
+                       help="pick N live perps spread evenly in log 24 h volume, most to least traded")
+    p.add_argument("--universe", type=csv_list(UNIVERSES, "universes"),
+                   help=f"with --by-volume: perps to pick from, subset of {','.join(UNIVERSES)} (default both)")
+    p.add_argument("--min-volume", type=number(float, lo=0), metavar="USD",
+                   help="with --by-volume: ignore perps with less 24 h notional volume")
+    p.add_argument("--max-volume", type=number(float, lo=0), metavar="USD",
+                   help="with --by-volume: ignore perps with more 24 h notional volume")
+    p.add_argument("--exclude", type=csv_list(what="coins"), help="with --by-volume: perps never to pick")
     p.add_argument("--no-dashboard", action="store_true",
-                   help="start with the live terminal dashboard hidden (press d to show it); "
-                        "it is never drawn when output is not an interactive terminal")
-    p.add_argument("--exclude", type=_coin_list, default=None,
-                   help="with --by-volume: comma-separated perp names never to pick")
+                   help="start with the terminal dashboard hidden (key d shows it)")
     p.add_argument("--status-file", default=DEFAULT_STATUS_FILE, metavar="PATH",
-                   help="write the live state here every 2 s for `research.cli watch` (also when no "
-                        f"dashboard is shown, e.g. a headless server); default {DEFAULT_STATUS_FILE}, "
-                        "'' disables")
+                   help=f"state file for `research.cli watch`, written every 2 s (default {DEFAULT_STATUS_FILE}; "
+                        "'' disables)")
     when = p.add_mutually_exclusive_group(required=True)
-    when.add_argument("--hours", type=_hours,
-                      help=f"how long to collect (hours, > 0, at most {MAX_HOURS:g} = 31 days)")
-    when.add_argument("--until", type=_until, metavar="YYYY-MM-DDTHH:MM",
-                      help="collect until this time (UTC unless it has an offset); a restarted "
-                           "collector with the same --until continues to the same end")
-    p.add_argument("--channels", default=list(DATA_CHANNELS), type=_channel_list,
-                   help=f"comma-separated subset of {','.join(DATA_CHANNELS)} (default: all)")
-    p.add_argument("--selection-file", type=Path, default=None, metavar="PATH",
-                   help="keep a campaign's coins across restarts: if PATH exists, its coins are collected "
-                        "(--coins/--by-volume are ignored); otherwise the selection is written there. "
-                        "Coins delisted since are skipped instead of aborting the start")
-
-
-def add_inventory_parser(subparsers) -> None:
-    subparsers.add_parser(
-        "inventory", help="show what market data is in MARKET_DATA_DATABASE_URL (per coin: how much, when)")
-
-
-def run_inventory(args) -> None:
-    """Read-only overview of the market-data database; safe to run while a collector runs."""
-    loader = make_loader(db.database_url(), dict(DB_CONNECT_ARGS))
-    if not dashboard_supported(sys.stdout):
-        print_plain(loader, sys.stdout)
-        return
-    view = InventoryView(loader)
-    try:
-        run_viewer(view, stream=sys.stdout, key_source=windows_key,
-                   size=lambda: tuple(shutil.get_terminal_size((120, 40))),
-                   glyphs=glyphs_for(sys.stdout), color=True)
-    except KeyboardInterrupt:
-        pass
+    when.add_argument("--hours", type=number(float, lo=0, hi=MAX_HOURS, lo_open=True),
+                      help=f"how long to collect (> 0, at most {MAX_HOURS:g} = 31 days)")
+    when.add_argument("--until", type=utc_time, metavar="YYYY-MM-DDTHH:MM",
+                      help="collect until this time (UTC unless it has an offset); a restart with the same "
+                           "--until continues to the same end")
+    p.add_argument("--channels", type=csv_list(DATA_CHANNELS, "channels"), default=list(DATA_CHANNELS),
+                   help=f"subset of {','.join(DATA_CHANNELS)} (default all)")
+    p.add_argument("--selection-file", type=Path, metavar="PATH",
+                   help="keep a campaign's coins across restarts: an existing file's coins are collected "
+                        "(--coins/--by-volume ignored), otherwise the selection is written there")
+    p.set_defaults(func=run_collect)
 
 
 def _database_url() -> str:
@@ -369,7 +228,7 @@ def _setup_logging(log_path: Path) -> tuple[logging.Handler | None, list[logging
 
 def _check_selection_flags(args) -> None:
     if args.by_volume is None:
-        used = [f"--{f.replace('_', '-')}" for f in SELECTION_FLAGS if getattr(args, f, None) is not None]
+        used = [f"--{f.replace('_', '-')}" for f in SELECTION_FLAGS if getattr(args, f) is not None]
         if used:
             raise SystemExit(f"{', '.join(used)} only apply with --by-volume")
     elif args.min_volume is not None and args.max_volume is not None and args.min_volume > args.max_volume:
@@ -434,7 +293,7 @@ def _resolve_coins(args, client) -> tuple[list[str], str, bool]:
     return [n for n, _, _ in selected], notes_prefix, False
 
 
-def run_collect(args, log_dir: str | Path = "logs", lock_path: str | Path | None = None) -> int:
+def run_collect(args, log_dir: str | Path = "logs", lock_path: str | Path | None = None) -> None:
     _check_selection_flags(args)
     url = _database_url()   # fail before creating any file, engine or connection
     now = datetime.now(timezone.utc)
@@ -443,17 +302,14 @@ def run_collect(args, log_dir: str | Path = "logs", lock_path: str | Path | None
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
     lock_path = Path(lock_path) if lock_path is not None else default_lock_path()
-    lock = _InstanceLock(lock_path)
+    lock = InstanceLock(lock_path)
     if not lock.acquire():
         raise SystemExit(f"another collector is already running on this machine ({lock_path} is locked "
                          "or cannot be opened); stop it first")
     try:
-        return _run_locked(args, url, duration_s, stamp, log_dir)
+        _run_locked(args, url, duration_s, stamp, log_dir)
     finally:
         lock.release()
-
-
-LOCAL_DB_HOSTS = {None, "", "localhost", "127.0.0.1", "::1"}
 
 
 def _postgres_data_dir(engine) -> Path | None:
@@ -476,7 +332,7 @@ def _postgres_data_dir(engine) -> Path | None:
     return None
 
 
-def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) -> int:
+def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) -> None:
     console, handlers = _setup_logging(log_dir / f"collect_{stamp}.log")
     ui = None
     low_disk = False
@@ -503,7 +359,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
                 coins = [*coins, *extra]
                 notes_prefix = " ".join(filter(None, [notes_prefix, "stables=" + ",".join(
                     f"{quotes.labels[p].split('/')[0]}:{p}" for p in extra)]))
-        session_factory = db.session_factory(url, connect_args=dict(DB_CONNECT_ARGS))
+        session_factory = db.session_factory(url, connect_args=db.DB_CONNECT_ARGS)
         guarded = [log_dir]
         if make_url(url).host in LOCAL_DB_HOSTS:   # a remote server's disk is not ours to guard
             data_dir = _postgres_data_dir(session_factory.kw["bind"])
@@ -513,16 +369,13 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
         if dashboard_supported(sys.stdout):
             # "i" opens the data overview: its own engine and API client, built when first opened.
             ui = TerminalDashboard(console, visible=not args.no_dashboard, quotes=quotes,
-                                   inventory=InventoryView(make_loader(url, dict(DB_CONNECT_ARGS))))
-        collector_extra = {}
-        status_path = getattr(args, "status_file", DEFAULT_STATUS_FILE)
-        if status_path:   # written headless too: `watch` draws the same dashboard from this file
+                                   inventory=InventoryView(make_loader(url, db.DB_CONNECT_ARGS)))
+        if args.status_file:   # written headless too: `watch` draws the same dashboard from this file
             events = EventBuffer()   # recent WARNING+ lines for the file (the log file has them all)
             logging.getLogger().addHandler(events)
-            status_writer = StatusFileWriter(status_path, events=events, quotes=quotes)
-            collector_extra["status_writer"] = status_writer
-        if from_file:   # a restart skips coins delisted since the selection; a first start is strict
-            collector_extra["asset_sync"] = functools.partial(sync_perp_assets, skip_unavailable=True)
+            status_writer = StatusFileWriter(args.status_file, events=events, quotes=quotes)
+        # a restart skips coins delisted since the selection; a first start is strict
+        asset_sync = functools.partial(sync_perp_assets, skip_unavailable=True) if from_file else sync_perp_assets
         collector = MarketDataCollector(
             coins, args.channels, session_factory, client,
             duration_s=duration_s,
@@ -533,7 +386,8 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             ui_interval_s=0.2,   # key polling; the dashboard still redraws once a second
             bbo_only=extra,      # stablecoin pairs: the conversion needs their book only
             disk_guard=disk_guard,
-            **collector_extra,
+            status_writer=status_writer,
+            asset_sync=asset_sync,
         )
         try:
             with keep_awake():
@@ -565,153 +419,3 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
         logger.error("run %d stopped for low disk space; exiting with code %d so it is not restarted "
                      "until space is freed", run_id, EXIT_DISK_LOW)
         raise SystemExit(EXIT_DISK_LOW)
-    return run_id
-
-
-# -- watch: the dashboard of a headless collector, drawn from its status file ---------------------
-
-def add_watch_parser(subparsers) -> None:
-    p = subparsers.add_parser(
-        "watch", help="live dashboard of a running collector, read from its status file "
-                      "(works over SSH; the collector need not show a dashboard)")
-    p.add_argument("--status-file", default=DEFAULT_STATUS_FILE, metavar="PATH",
-                   help=f"the collector's --status-file (default {DEFAULT_STATUS_FILE})")
-
-
-class StatusWatcher:
-    """Callable for ``TerminalDashboard.tick``: the latest ``RemoteFrame`` from the status file, or a
-    message string. The file is parsed again only when its bytes changed; a missing or half-written
-    file keeps the previous good frame (or a message) and is simply read again later."""
-
-    def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time) -> None:
-        self.path = Path(path)
-        self._clock = clock
-        self._raw: bytes | None = None
-        self._doc: dict | None = None
-        self._parsed: tuple | None = None     # (snapshot, quotes, extras) of the last good file
-        self._message = "no status file yet"
-
-    def __call__(self) -> RemoteFrame | str:
-        try:
-            raw = self.path.read_bytes()
-        except OSError:
-            raw = None
-        if raw is None:
-            if self._parsed is None:
-                self._message = (f"status file {self.path} unreadable, retrying" if self.path.exists()
-                                 else f"no status file yet ({self.path}): is the collector running?")
-        elif raw != self._raw:
-            self._raw = raw
-            try:
-                doc = json.loads(raw)
-                self._parsed, self._doc = parse_status(doc), doc
-            except ValueError as exc:    # half-written, or not a status file: keep the last good frame
-                if self._parsed is None:
-                    self._message = f"{self.path}: {exc}; waiting"
-        if self._parsed is None:
-            return self._message
-        return RemoteFrame(*self._parsed, status_age_s(self._doc, self._clock()))
-
-
-# -- status-page: the same status file as a read-only web page for a phone (Tailscale) -------------
-
-def _port(text: str) -> int:
-    try:
-        port = int(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"not a port number: {text!r}") from None
-    if not 1 <= port <= 65535:
-        raise argparse.ArgumentTypeError(f"port must be 1-65535, got {port}")
-    return port
-
-
-def add_status_page_parser(subparsers) -> None:
-    p = subparsers.add_parser(
-        "status-page", help="read-only web page of the collector's status file for a phone browser "
-                            "(loopback or Tailscale address only)")
-    p.add_argument("--host", default=status_page.DEFAULT_HOST,
-                   help="address to listen on: 127.0.0.1/::1/localhost or a Tailscale 100.64.0.0/10 "
-                        f"address; anything else is refused (default {status_page.DEFAULT_HOST})")
-    p.add_argument("--port", type=_port, default=status_page.DEFAULT_PORT,
-                   help=f"TCP port (default {status_page.DEFAULT_PORT})")
-    p.add_argument("--status-file", default=DEFAULT_STATUS_FILE, metavar="PATH",
-                   help=f"the collector's --status-file (default {DEFAULT_STATUS_FILE})")
-
-
-def run_status_page(args, *, sleep: Callable[[float], None] = time.sleep,
-                    retry_s: float = STATUS_PAGE_RETRY_S) -> int:
-    """Serve the page until Ctrl+C. A host that is not loopback/Tailscale is refused at once (exit
-    code 2, message on stderr). A failed bind (at boot the Tailscale address does not exist until
-    Tailscale is up; or the port is taken) is retried every ``retry_s`` seconds forever, each
-    distinct error reported once on stderr -- a scheduled task that exits might not be restarted."""
-    if not status_page.allowed_bind(args.host):
-        print(f"refusing to listen on {args.host!r}: the status page is only for this machine or "
-              f"your Tailscale network. Use 127.0.0.1 (default) or this machine's Tailscale "
-              f"address (100.x.y.z, see `tailscale ip -4`).", file=sys.stderr)
-        return 2
-    reported: tuple | None = None
-    try:
-        while True:
-            try:
-                srv = status_page.make_server(args.host, args.port, args.status_file)
-                break
-            except OSError as exc:
-                key = (exc.errno, str(exc))
-                if key != reported:
-                    reported = key
-                    print(f"cannot listen on {args.host}:{args.port}: {exc}; retrying every "
-                          f"{retry_s:g} s (is Tailscale up? is the port free?)", file=sys.stderr, flush=True)
-                sleep(retry_s)
-    except KeyboardInterrupt:
-        return 0
-    if reported is not None:
-        print(f"listening on {args.host}:{args.port} now", file=sys.stderr, flush=True)
-    status_page.serve_server(srv)
-    return 0
-
-
-WATCH_POLL_S = 0.2
-_QUIT_KEYS = ("q", "Q", "\x1b", "\x03")
-
-
-def run_watch(args, *, stream=None, key_source: Callable[[], str | None] = windows_key,
-              size: Callable[[], tuple[int, int]] | None = None,
-              source: Callable[[], "RemoteFrame | str"] | None = None,
-              sleep: Callable[[float], None] = time.sleep) -> int:
-    """Draw the collector's dashboard from its status file until q/Esc/Ctrl+C. Keys are polled every
-    ``WATCH_POLL_S``; the file is read and the screen redrawn about once a second. Not a terminal:
-    print one plain frame and return (exit code 1 if there is no readable status file)."""
-    stream = stream or sys.stdout
-    source = source or StatusWatcher(args.status_file or DEFAULT_STATUS_FILE)
-    if not dashboard_supported(stream):
-        frame = source()
-        if isinstance(frame, str):
-            print(frame, file=stream)
-            return 1
-        lines = render(frame.snap, frame.extras, width=shutil.get_terminal_size((120, 40)).columns,
-                       height=len(frame.snap.coins) + HEADER_ROWS + FOOTER_ROWS, color=False,
-                       glyphs=glyphs_for(stream), quotes=frame.quotes, age_s=frame.age_s, remote=True)
-        print("\n".join(line.rstrip() for line in lines), file=stream)
-        return 0
-    quit_requested = False
-
-    def keys() -> str | None:
-        nonlocal quit_requested
-        key = key_source()
-        if key in _QUIT_KEYS:
-            quit_requested = True
-            return None
-        return key
-
-    dash = TerminalDashboard(None, stream=stream, key_source=keys, size=size,
-                             inventory=InventoryView(make_loader(os.environ.get(db.MARKET_DB_ENV), dict(DB_CONNECT_ARGS))))
-    try:
-        while not quit_requested:
-            dash.tick(source)
-            if not quit_requested:
-                sleep(WATCH_POLL_S)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        dash.close()
-    return 0

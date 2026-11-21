@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Collection, Iterable
 
 from research.data.universe import discover_markets
 
@@ -25,32 +25,19 @@ class CoinVolume:
     day_ntl_vlm: float
 
 
-def _volume(value) -> float:
-    return float(value) if value not in (None, "") else 0.0
-
-
-def list_perp_volumes(client, universes: Iterable[str] = UNIVERSES) -> list[CoinVolume]:
+def list_perp_volumes(client, universes: Collection[str] = UNIVERSES) -> list[CoinVolume]:
     """Live perps (not delisted, 24 h volume > 0) of the requested universes, in API order.
     One `metaAndAssetCtxs` call for native; `perpDexs` + one call per builder dex for HIP-3."""
-    universes = tuple(dict.fromkeys(universes))
-    unknown = [u for u in universes if u not in UNIVERSES]
-    if unknown:
-        raise ValueError(f"unknown universe(s): {', '.join(unknown)} (supported: {', '.join(UNIVERSES)})")
     coins: list[CoinVolume] = []
     if "native" in universes:
         meta, ctxs = client.meta_and_asset_ctxs()
         for asset, ctx in zip(meta["universe"], ctxs):
-            volume = _volume(ctx.get("dayNtlVlm"))
+            volume = float(ctx.get("dayNtlVlm") or 0)
             if not asset.get("isDelisted", False) and volume > 0:
                 coins.append(CoinVolume(asset["name"], "native", volume))
     if "hip3" in universes:
         coins.extend(CoinVolume(m.name, "hip3", m.day_ntl_vlm) for m in discover_markets(client) if m.live)
     return coins
-
-
-def _check_bound(name: str, value: float | None) -> None:
-    if value is not None and not (math.isfinite(value) and value >= 0):
-        raise ValueError(f"{name} must be a finite number >= 0, got {value}")
 
 
 def select_volume_ladder(
@@ -71,10 +58,6 @@ def select_volume_ladder(
     If the filtered pool has ``n`` or fewer coins, all of them are returned."""
     if n < 2:
         raise ValueError(f"n must be at least 2 to span a volume range, got {n}")
-    _check_bound("min_volume_usd", min_volume_usd)
-    _check_bound("max_volume_usd", max_volume_usd)
-    if min_volume_usd is not None and max_volume_usd is not None and min_volume_usd > max_volume_usd:
-        raise ValueError(f"min_volume_usd {min_volume_usd} is above max_volume_usd {max_volume_usd}")
 
     excluded = set(exclude)
     pool = sorted(

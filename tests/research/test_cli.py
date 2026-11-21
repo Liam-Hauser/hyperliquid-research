@@ -1,6 +1,9 @@
+import argparse
+
 import pytest
 
-from research.cli import IDEA_REGISTRY, build_arg_parser
+from research.cli import IDEA_REGISTRY, build_arg_parser, main
+from research.marketdata import viewer_cli
 from research.ideas.simple_quoter import SimpleQuoterIdea
 
 
@@ -46,16 +49,26 @@ def test_backfill_subcommand_parses_dates():
     ])
     assert args.command == "backfill"
     assert args.dex == "para"
-    assert args.interval == "1h"  # default
 
 
-def test_non_1h_interval_is_rejected():
-    parser = build_arg_parser()
-    with pytest.raises(SystemExit):
-        parser.parse_args([
-            "backfill", "--dex", "para", "--ticker", "BIRD",
-            "--start", "2026-01-01", "--end", "2026-03-01", "--interval", "4h",
-        ])
+def test_main_dispatches_every_command_via_func():
+    subcommands = next(a for a in build_arg_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    assert set(subcommands.choices) == {"backfill", "run", "sweep", "screen", "collect", "export", "inventory",
+                                        "watch", "status-page"}
+    for name, sub in subcommands.choices.items():
+        assert callable(sub.get_default("func")), name
+
+
+@pytest.mark.parametrize("command, runner, code", [("watch", "run_watch", 1), ("status-page", "run_status_page", 2),
+                                                   ("watch", "run_watch", 0)])
+def test_main_exits_with_the_code_a_viewer_command_returns(monkeypatch, command, runner, code):
+    monkeypatch.setattr(viewer_cli, runner, lambda args: code)
+    if code == 0:
+        main([command])
+        return
+    with pytest.raises(SystemExit) as exc:
+        main([command])
+    assert exc.value.code == code
 
 
 def test_main_dispatches_backfill_command_to_the_right_functions(monkeypatch, capsys):

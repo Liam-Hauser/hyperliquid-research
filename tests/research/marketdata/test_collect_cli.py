@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from research.cli import main
-from research.marketdata.collect_cli import DB_CONNECT_ARGS
+from research.db import DB_CONNECT_ARGS
 from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo
 from research.marketdata.universe import CoinVolume
 

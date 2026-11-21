@@ -5,7 +5,7 @@ import csv
 import os
 from datetime import datetime, timezone
 
-from research.basis.screen_cli import add_screen_parser, run_screen
+from research.basis.screen_cli import add_screen_parser
 from research.config import SimpleQuoterConfig
 from research.data.backfill import backfill_candles, backfill_funding
 from research.data.hl_market_client import HyperliquidMarketClient
@@ -16,86 +16,76 @@ from research.engine.ledger import PortfolioLedger
 from research.engine.simulation import SimulationEngine
 from research.ideas.base import Idea
 from research.ideas.simple_quoter import SimpleQuoterIdea
-from research.marketdata.collect_cli import (
-    add_collect_parser, add_inventory_parser, add_status_page_parser, add_watch_parser, run_collect, run_inventory,
-    run_status_page, run_watch,
-)
-from research.marketdata.export import add_export_parser, run_export
+from research.marketdata.collect_cli import add_collect_parser
+from research.marketdata.export import add_export_parser
+from research.marketdata.viewer_cli import add_inventory_parser, add_status_page_parser, add_watch_parser
 from research.reporting.report import write_report
-from research.timeutil import parse_date_ms as _parse_date_ms
+from research.timeutil import parse_date_ms
 
 IDEA_REGISTRY: dict[str, type[Idea]] = {
     "simple_quoter": SimpleQuoterIdea,
 }
+INTERVAL = "1h"   # the only bar interval backfilled and simulated so far
 
 
-def _add_quoter_config_flags(parser: argparse.ArgumentParser, sweep: bool) -> None:
+def _add_window_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--dex", required=True)
+    parser.add_argument("--ticker", required=True)
+    parser.add_argument("--start", required=True, help="inclusive start date, UTC (YYYY-MM-DD)")
+    parser.add_argument("--end", required=True, help="exclusive end date, UTC (YYYY-MM-DD)")
+
+
+def _add_quoter_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--idea", required=True, choices=list(IDEA_REGISTRY))
+    _add_window_flags(parser)
+    parser.add_argument("--out-dir", default="run_output")
     parser.add_argument("--half-spread-bps", type=float, required=True)
     parser.add_argument("--quote-size", type=float, required=True)
     parser.add_argument("--inventory-skew-bps-per-unit", type=float, required=True)
-    if sweep:
-        parser.add_argument("--funding-skew-weights", type=lambda s: [float(x) for x in s.split(",")],
-                             required=True)
-    else:
-        parser.add_argument("--funding-skew-weight", type=float, default=0.0)
     parser.add_argument("--funding-skew-bps-per-ann-pct", type=float, required=True)
     parser.add_argument("--max-inventory", type=float, required=True)
     parser.add_argument("--fee-bps", type=float, required=True)
 
 
+def add_backfill_parser(subparsers) -> None:
+    p = subparsers.add_parser("backfill", help="download funding and candles of one market into the reference DB")
+    _add_window_flags(p)
+    p.set_defaults(func=run_backfill)
+
+
+def add_run_parser(subparsers) -> None:
+    p = subparsers.add_parser("run", help="simulate one idea over a window and write its report")
+    _add_quoter_flags(p)
+    p.add_argument("--funding-skew-weight", type=float, default=0.0)
+    p.set_defaults(func=run_run)
+
+
+def add_sweep_parser(subparsers) -> None:
+    p = subparsers.add_parser("sweep", help="simulate one idea once per funding skew weight")
+    _add_quoter_flags(p)
+    p.add_argument("--funding-skew-weights", type=lambda s: [float(x) for x in s.split(",")], required=True,
+                   help="comma-separated funding skew weights, e.g. 0,0.5,1")
+    p.set_defaults(func=run_sweep)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="research.cli")
     subparsers = parser.add_subparsers(dest="command", required=True)
-
-    backfill_parser = subparsers.add_parser("backfill")
-    backfill_parser.add_argument("--dex", required=True)
-    backfill_parser.add_argument("--ticker", required=True)
-    backfill_parser.add_argument("--start", required=True, help="inclusive start date, UTC (YYYY-MM-DD)")
-    backfill_parser.add_argument("--end", required=True, help="exclusive end date, UTC (YYYY-MM-DD)")
-    backfill_parser.add_argument("--interval", default="1h", choices=["1h"])  # Phase 1: hard error for anything else, per spec §10.7/§11.1
-
-    run_parser = subparsers.add_parser("run")
-    run_parser.add_argument("--idea", required=True, choices=list(IDEA_REGISTRY))
-    run_parser.add_argument("--dex", required=True)
-    run_parser.add_argument("--ticker", required=True)
-    run_parser.add_argument("--start", required=True, help="inclusive start date, UTC (YYYY-MM-DD)")
-    run_parser.add_argument("--end", required=True, help="exclusive end date, UTC (YYYY-MM-DD)")
-    run_parser.add_argument("--interval", default="1h", choices=["1h"])  # Phase 1: hard error for anything else, per spec §10.7/§11.1
-    run_parser.add_argument("--out-dir", default="run_output")
-    _add_quoter_config_flags(run_parser, sweep=False)
-
-    sweep_parser = subparsers.add_parser("sweep")
-    sweep_parser.add_argument("--idea", required=True, choices=list(IDEA_REGISTRY))
-    sweep_parser.add_argument("--dex", required=True)
-    sweep_parser.add_argument("--ticker", required=True)
-    sweep_parser.add_argument("--start", required=True, help="inclusive start date, UTC (YYYY-MM-DD)")
-    sweep_parser.add_argument("--end", required=True, help="exclusive end date, UTC (YYYY-MM-DD)")
-    sweep_parser.add_argument("--interval", default="1h", choices=["1h"])  # Phase 1: hard error for anything else, per spec §10.7/§11.1
-    sweep_parser.add_argument("--out-dir", default="run_output")
-    _add_quoter_config_flags(sweep_parser, sweep=True)
-
-    add_screen_parser(subparsers)
-    add_collect_parser(subparsers)
-    add_inventory_parser(subparsers)
-    add_export_parser(subparsers)
-    add_watch_parser(subparsers)
-    add_status_page_parser(subparsers)
-
+    for add_parser in (add_backfill_parser, add_run_parser, add_sweep_parser, add_screen_parser, add_collect_parser,
+                       add_export_parser, add_inventory_parser, add_watch_parser, add_status_page_parser):
+        add_parser(subparsers)
     return parser
 
 
 def _run_one(args, funding_skew_weight: float, out_dir: str, session_factory) -> dict:
     session = session_factory()
     try:
-        # No HyperliquidMarketClient needed here -- bar_series reads from
-        # the reference DB only; an earlier draft instantiated one anyway
-        # (opening an unused HTTP session) with nothing ever calling it.
         coin_id = resolve_asset_id(session, args.dex, args.ticker)
         if coin_id is None:
             raise SystemExit(f"{args.dex}:{args.ticker} not found -- run `backfill` first")
 
-        start_ms, end_ms = _parse_date_ms(args.start), _parse_date_ms(args.end)
-        bars = bar_series(session, args.dex, args.ticker, coin_id, start_ms, end_ms, args.interval)
+        bars = bar_series(session, args.dex, args.ticker, coin_id, parse_date_ms(args.start),
+                          parse_date_ms(args.end), INTERVAL)
         asset = f"{args.dex}:{args.ticker}"
 
         config = SimpleQuoterConfig(
@@ -113,77 +103,53 @@ def _run_one(args, funding_skew_weight: float, out_dir: str, session_factory) ->
 
         return write_report(ledger.snapshot(asset), out_dir)
     finally:
-        # `sweep` calls _run_one once per weight -- close this call's
-        # session, but the session_factory (and its underlying engine/pool)
-        # is created once by main() and reused across every call, not
-        # rebuilt per weight.
         session.close()
 
 
+def _timestamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def run_backfill(args) -> None:
+    session = make_session_factory()()
+    try:
+        client = HyperliquidMarketClient()
+        start_ms, end_ms = parse_date_ms(args.start), parse_date_ms(args.end)
+        funding_rows = backfill_funding(session, client, args.dex, args.ticker, start_ms, end_ms)
+        candle_rows = backfill_candles(session, client, args.dex, args.ticker, start_ms, end_ms, INTERVAL)
+        session.commit()
+        print(f"backfilled {funding_rows} funding rows, {candle_rows} candle rows")
+    finally:
+        session.close()
+
+
+def run_run(args) -> None:
+    out_dir = f"{args.out_dir}/{_timestamp()}"
+    summary = _run_one(args, args.funding_skew_weight, out_dir, make_session_factory())
+    print(f"wrote {out_dir}/  net_pnl_usd={summary['net_pnl_usd']}")
+
+
+def run_sweep(args) -> None:
+    session_factory = make_session_factory()   # one engine and pool shared by every weight
+    base_out_dir = f"{args.out_dir}/{_timestamp()}_sweep"
+    rows = []
+    for weight in args.funding_skew_weights:
+        summary = _run_one(args, weight, f"{base_out_dir}/{weight}", session_factory)
+        rows.append({"funding_skew_weight": weight, **summary})
+
+    os.makedirs(base_out_dir, exist_ok=True)
+    with open(f"{base_out_dir}/sweep_comparison.csv", "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"wrote {base_out_dir}/sweep_comparison.csv")
+
+
 def main(argv: list[str] | None = None) -> None:
-    parser = build_arg_parser()
-    args = parser.parse_args(argv)
-    if args.command == "screen":
-        # Dispatched BEFORE any session factory exists: `--source api` must never touch a database.
-        run_screen(args)
-        return
-    if args.command == "collect":
-        # Also before the reference session factory: collect uses MARKET_DATA_DATABASE_URL, not REFERENCE_DATABASE_URL.
-        run_collect(args)
-        return
-    if args.command == "inventory":
-        run_inventory(args)
-        return
-    if args.command == "export":
-        run_export(args)
-        return
-    if args.command in ("watch", "status-page"):   # file readers: no database, no session factory
-        code = run_watch(args) if args.command == "watch" else run_status_page(args)
-        if code:
-            raise SystemExit(code)
-        return
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    # Created once and reused across every session this invocation opens --
-    # `sweep` in particular calls _run_one once per swept weight, and
-    # without a shared session_factory that would open N engines/pools
-    # instead of reusing one.
-    session_factory = make_session_factory()
-
-    if args.command == "backfill":
-        session = session_factory()
-        try:
-            client = HyperliquidMarketClient()
-            start_ms, end_ms = _parse_date_ms(args.start), _parse_date_ms(args.end)
-            funding_rows = backfill_funding(session, client, args.dex, args.ticker, start_ms, end_ms)
-            candle_rows = backfill_candles(session, client, args.dex, args.ticker, start_ms, end_ms, args.interval)
-            session.commit()
-            print(f"backfilled {funding_rows} funding rows, {candle_rows} candle rows")
-        finally:
-            # Symmetric with _run_one's cleanup (run/sweep) -- harmless for
-            # a single one-shot backfill call, but consistent is simpler
-            # than explaining why one CLI path closes its session and
-            # another doesn't.
-            session.close()
-
-    elif args.command == "run":
-        out_dir = f"{args.out_dir}/{timestamp}"
-        summary = _run_one(args, args.funding_skew_weight, out_dir, session_factory)
-        print(f"wrote {out_dir}/  net_pnl_usd={summary['net_pnl_usd']}")
-
-    elif args.command == "sweep":
-        base_out_dir = f"{args.out_dir}/{timestamp}_sweep"
-        comparison_rows = []
-        for weight in args.funding_skew_weights:
-            out_dir = f"{base_out_dir}/{weight}"
-            summary = _run_one(args, weight, out_dir, session_factory)
-            comparison_rows.append({"funding_skew_weight": weight, **summary})
-
-        os.makedirs(base_out_dir, exist_ok=True)
-        with open(f"{base_out_dir}/sweep_comparison.csv", "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(comparison_rows[0].keys()))
-            writer.writeheader()
-            writer.writerows(comparison_rows)
-        print(f"wrote {base_out_dir}/sweep_comparison.csv")
+    args = build_arg_parser().parse_args(argv)
+    code = args.func(args)
+    if isinstance(code, int) and code:   # a command may return its exit code (the viewers do)
+        raise SystemExit(code)
 
 
 if __name__ == "__main__":

@@ -14,8 +14,8 @@ import pytest
 
 from _fakes import PX, QUOTES, big_snap, make_collector, make_snap
 from research.cli import main
-from research.marketdata import collect_cli
-from research.marketdata.collect_cli import StatusWatcher, run_watch
+from research.marketdata import viewer_cli
+from research.marketdata.viewer_cli import StatusWatcher, run_watch
 from research.marketdata import status_file
 from research.marketdata.collector import CoinSnapshot, CollectorSnapshot
 from research.marketdata.dashboard import EventBuffer, RemoteFrame, TerminalDashboard, render
@@ -346,7 +346,7 @@ def test_collect_passes_a_status_writer_headless_or_not_and_empty_disables_it(pa
     assert kwargs["ui"] is None                                      # headless: no dashboard, still a file
     assert not any(isinstance(h, EventBuffer) for h in logging.getLogger().handlers)   # cleaned up
     kwargs = _collect_kwargs(patched, ["collect", "--coins", "BTC", "--hours", "1", "--status-file", ""])
-    assert "status_writer" not in kwargs
+    assert kwargs["status_writer"] is None
     kwargs = _collect_kwargs(patched, ["collect", "--coins", "BTC", "--hours", "1", "--status-file", "x.json"])
     assert str(kwargs["status_writer"].path) == "x.json"
 
@@ -380,7 +380,7 @@ def run_tty(source, keys, *, ticks_before_keys=2):
             return pending.pop(0)
         return None
     out = Tty()
-    with patch.object(collect_cli, "dashboard_supported", return_value=True):
+    with patch.object(viewer_cli, "dashboard_supported", return_value=True):
         code = run_watch(type("A", (), {"status_file": "unused"})(), stream=out, key_source=key_source,
                          size=lambda: (120, 40), source=source, sleep=lambda s: None)
     return code, out.getvalue()
@@ -426,7 +426,7 @@ def test_watch_without_a_status_file_says_so_and_keeps_polling(tmp_path):
             return pending.pop(0) if pending else None
         return "j" if polls["n"] % 2 else None               # a scroll key per tick redraws at once
     out = Tty()
-    with patch.object(collect_cli, "dashboard_supported", return_value=True):
+    with patch.object(viewer_cli, "dashboard_supported", return_value=True):
         run_watch(type("A", (), {"status_file": str(path)})(), stream=out, key_source=key_source,
                   size=lambda: (120, 40), source=source, sleep=lambda s: None)
     text = plain(out.getvalue())
@@ -465,8 +465,8 @@ def test_watch_parses_again_only_after_the_file_changed(tmp_path):
     path = tmp_path / "status.json"
     write_fixture(path, written_at_ms=1_000_000)
     source = StatusWatcher(path, clock=lambda: 1_000.0)
-    parses, real = [], collect_cli.parse_status
-    with patch.object(collect_cli, "parse_status", lambda doc: parses.append(1) or real(doc)):
+    parses, real = [], viewer_cli.parse_status
+    with patch.object(viewer_cli, "parse_status", lambda doc: parses.append(1) or real(doc)):
         first = source()
         for _ in range(10):                                   # keys are polled every 0.2 s
             frame = source()
@@ -494,7 +494,7 @@ def test_q_escape_and_ctrl_c_quit_and_restore_the_terminal(tmp_path):
     def interrupt():
         raise KeyboardInterrupt
     out = Tty()
-    with patch.object(collect_cli, "dashboard_supported", return_value=True):
+    with patch.object(viewer_cli, "dashboard_supported", return_value=True):
         code = run_watch(type("A", (), {"status_file": "x"})(), stream=out, key_source=lambda: None,
                          size=lambda: (120, 40), source=StatusWatcher(path, clock=lambda: 1_000.0),
                          sleep=lambda s: interrupt())
@@ -513,7 +513,7 @@ def test_the_i_key_opens_the_overview_in_watch_and_q_still_quits(tmp_path, monke
         def load(**_kw):
             raise RuntimeError("stop here")
         return load
-    with patch.object(collect_cli, "make_loader", fake_make_loader):
+    with patch.object(viewer_cli, "make_loader", fake_make_loader):
         code, out = run_tty(StatusWatcher(path, clock=lambda: 1_000.0), ["i", None, "q"], ticks_before_keys=1)
     assert code == 0 and out.rstrip().endswith("[?1049l")
     assert urls == ["postgresql://u:p@localhost/hl_general"]

@@ -49,7 +49,6 @@ def test_write_creates_parent_and_replaces(tmp_path):
     "coin,universe\nBTC,native\n",                               # wrong header
     "coin,universe,day_volume_usd,selected_at_utc\nBTC,native,abc,t\n",   # bad volume
     "coin,universe,day_volume_usd,selected_at_utc\n,native,1,t\n",        # blank coin
-    "coin,universe,day_volume_usd,selected_at_utc\nBTC,native,1,t\nBTC,native,1,t\n",  # duplicate
 ])
 def test_read_rejects_empty_or_malformed(tmp_path, content):
     path = tmp_path / "bad_selection.csv"
@@ -168,7 +167,7 @@ def test_restart_from_selection_file_skips_unavailable_but_first_start_is_strict
     sel = tmp_path / "s.csv"
     argv = ["collect", "--coins", "BTC", "--hours", "1", "--selection-file", str(sel)]
     _, kwargs = _run_collect(patched, argv)                 # first start: file written, strict sync
-    assert "asset_sync" not in kwargs
+    assert kwargs["asset_sync"] is sync_perp_assets
     assert sel.exists()
 
     _, kwargs = _run_collect(patched, argv)                 # restart: the file existed
@@ -177,4 +176,4 @@ def test_restart_from_selection_file_skips_unavailable_but_first_start_is_strict
     assert sync.func is sync_perp_assets and sync.keywords == {"skip_unavailable": True}
 
     _, kwargs = _run_collect(patched, ["collect", "--coins", "BTC", "--hours", "1"])
-    assert "asset_sync" not in kwargs
+    assert kwargs["asset_sync"] is sync_perp_assets

@@ -6,7 +6,6 @@ Single responsibility: read and write that file. Choosing coins lives in `collec
 from __future__ import annotations
 
 import csv
-import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,37 +47,14 @@ def read_selection(path: str | Path) -> list[SelectionRow]:
     path = Path(path)
     try:
         with open(path, newline="", encoding="utf-8") as fh:
-            table = list(csv.reader(fh))
-    except OSError as exc:
-        raise ValueError(f"cannot read selection file {path}: {exc}") from None
-    except UnicodeDecodeError:
-        raise ValueError(f"selection file {path} is not valid UTF-8 text") from None
-    if not table or table[0] != HEADER:
-        raise ValueError(f"selection file {path} is malformed: expected the header {','.join(HEADER)}")
-    rows: list[SelectionRow] = []
-    seen: set[str] = set()
-    for number, cells in enumerate(table[1:], start=2):
-        if not cells:
-            continue
-        if len(cells) != len(HEADER):
-            raise ValueError(f"selection file {path} is malformed: line {number} has {len(cells)} "
-                             f"columns, expected {len(HEADER)}")
-        coin, universe, volume, selected_at = (c.strip() for c in cells)
-        if not coin or not universe:
-            raise ValueError(f"selection file {path} is malformed: line {number} has no coin or universe")
-        if coin in seen:
-            raise ValueError(f"selection file {path} is malformed: {coin} appears twice")
-        seen.add(coin)
-        vlm: float | None = None
-        if volume:
-            try:
-                vlm = float(volume)
-            except ValueError:
-                raise ValueError(f"selection file {path} is malformed: line {number} has volume "
-                                 f"{volume!r}, not a number") from None
-            if not math.isfinite(vlm):
-                raise ValueError(f"selection file {path} is malformed: line {number} has a non-finite volume")
-        rows.append(SelectionRow(coin, universe, vlm, selected_at))
-    if not rows:
-        raise ValueError(f"selection file {path} is empty: it lists no coins")
+            reader = csv.DictReader(fh, restval="")
+            if reader.fieldnames != HEADER:
+                raise ValueError(f"expected the header {','.join(HEADER)}")
+            rows = [SelectionRow(r["coin"].strip(), r["universe"].strip(),
+                                 float(r["day_volume_usd"]) if r["day_volume_usd"].strip() else None,
+                                 r["selected_at_utc"].strip()) for r in reader]
+    except (OSError, ValueError) as exc:    # incl. a non-UTF-8 file or a volume that is not a number
+        raise ValueError(f"selection file {path} is unreadable or malformed: {exc}") from None
+    if not rows or not all(row.coin for row in rows):
+        raise ValueError(f"selection file {path} is malformed: it lists no coins, or a line has none")
     return rows

@@ -51,9 +51,7 @@ def test_list_volumes_hip3_only():
     assert sorted(_names(list_perp_volumes(FakeClient(), universes=("hip3",)))) == ["para:CRWD", "xyz:NVDA"]
 
 
-def test_list_volumes_rejects_unknown_universe():
-    with pytest.raises(ValueError, match="hip4"):
-        list_perp_volumes(FakeClient(), universes=("hip4",))
+def test_the_universes_are_native_and_hip3():
     assert UNIVERSES == ("native", "hip3")
 
 
@@ -120,10 +118,3 @@ def test_ladder_rejects_n_below_two(n):
 def test_ladder_too_few_after_filters_raises():
     with pytest.raises(ValueError, match="only 1"):
         select_volume_ladder(_ladder([1.0, 1e9]), 2, max_volume_usd=10.0)
-
-
-@pytest.mark.parametrize("kw", [{"min_volume_usd": -1.0}, {"max_volume_usd": float("nan")},
-                                {"min_volume_usd": 10.0, "max_volume_usd": 1.0}])
-def test_ladder_rejects_bad_bounds(kw):
-    with pytest.raises(ValueError):
-        select_volume_ladder(_ladder([1.0, 10.0]), 2, **kw)

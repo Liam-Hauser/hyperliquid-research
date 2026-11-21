@@ -12,6 +12,11 @@ from sqlalchemy.orm import Session, sessionmaker
 load_dotenv()  # at import, so a test that unsets a variable it needs stays unset
 
 MARKET_DB_ENV = "MARKET_DATA_DATABASE_URL"
+# Engine settings for every long-lived market-data connection: fail a connect within 10 s and notice a
+# dead server through TCP keepalives (~60 s) instead of hanging on a half-open socket. No
+# statement_timeout: a large batch insert must never be cut off.
+DB_CONNECT_ARGS = {"connect_timeout": 10, "keepalives": 1, "keepalives_idle": 30,
+                   "keepalives_interval": 10, "keepalives_count": 3}
 
 
 def database_url(env: str = MARKET_DB_ENV) -> str:
