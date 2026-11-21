@@ -14,6 +14,8 @@ from typing import Callable
 logger = logging.getLogger(__name__)
 
 _GB = 1024 ** 3
+WARN_GB = 20.0   # warn below this much free space ...
+STOP_GB = 5.0    # ... stop the run cleanly below this
 
 
 def default_free_gb(path: Path) -> float | None:
@@ -27,7 +29,7 @@ def default_free_gb(path: Path) -> float | None:
 class DiskGuard:
     """``check()`` returns "ok", "warn" (below ``warn_gb``) or "stop" (below ``stop_gb``)."""
 
-    def __init__(self, paths: list[Path], warn_gb: float = 20.0, stop_gb: float = 5.0,
+    def __init__(self, paths: list[Path], warn_gb: float = WARN_GB, stop_gb: float = STOP_GB,
                  free_gb: Callable[[Path], float | None] = default_free_gb) -> None:
         self._paths = list(paths)
         self._warn_gb = warn_gb

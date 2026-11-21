@@ -11,32 +11,27 @@ network), never on the LAN or the internet: ``allowed_bind`` is the allow-list (
 
 from __future__ import annotations
 
-import collections
 import html as _html
 import ipaddress
-import logging
 import os
 import socket
 import socketserver
-import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from research.marketdata.coins import is_spot
 from research.marketdata.collector import CollectorSnapshot
-from research.marketdata.dashboard import RATE_WINDOW_S, STALE_S, _usdc_mid, fmt_duration, fmt_price
 from research.marketdata.stablecoins import QuoteInfo
-from research.marketdata.status_file import (
-    DEFAULT_PATH, STALE_AFTER_S, Extras, parse_status, read_status_file, status_age_s,
+from research.marketdata.status_file import DEFAULT_PATH, Extras, parse_status, read_status_file, status_age_s
+from research.marketdata.view import (
+    RateTracker, coin_rows, collector_state, db_state, disk_level, fmt_duration, outage_count, queue_level,
+    recent_events,
 )
-from research.marketdata.units import PX_SCALE
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 REFRESH_S = 10
-EVENT_LINES = 5
 REQUEST_TIMEOUT_S = 10.0         # a stalled client must not hold a thread forever
 _TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")   # CGNAT range Tailscale assigns from
 
@@ -56,46 +51,6 @@ def allowed_bind(host: str) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
         return ip == ipaddress.IPv6Address("::1")
     return ip.is_loopback or ip in _TAILSCALE_V4
-
-
-# -- bbo/s (the file holds counters, not rates) -------------------------------------------------------
-
-class RateTracker:
-    """bbo/s per coin over at least the last ``window_s`` seconds of the COLLECTOR's clock
-    (``snap.now_ms``), built from the snapshots the page has seen (the baseline is the newest point
-    at or beyond the window, so a page that refreshes every ``window_s`` still has one; the first
-    request has none and gets ``{}``). Bounded: a stale file that is read again and again
-    replaces its own newest point instead of adding one."""
-
-    def __init__(self, window_s: float = RATE_WINDOW_S) -> None:
-        self.window_s = window_s
-        self._history: collections.deque[tuple[float, dict[str, int]]] = collections.deque()
-        self._run_id: int | None = None
-        self._lock = threading.Lock()
-
-    def update(self, snap: CollectorSnapshot) -> dict[str, float]:
-        now = snap.now_ms / 1000
-        counts = {c.coin: c.bbo_count for c in snap.coins}
-        with self._lock:
-            h = self._history
-            if h and (now < h[-1][0] or snap.run_id != self._run_id
-                      or any(n < h[-1][1].get(coin, 0) for coin, n in counts.items())):
-                h.clear()          # the collector restarted: its counters start again, so show "-" not 0
-            self._run_id = snap.run_id
-            if h and now <= h[-1][0]:
-                h[-1] = (h[-1][0], counts)
-            else:
-                h.append((now, counts))
-            # Keep the newest point that is at least window_s old (the baseline), drop older ones:
-            # a page refreshed every ~10 s must still find its previous point, never evict it.
-            while len(h) > 1 and now - h[1][0] >= self.window_s:
-                h.popleft()
-            then, old = h[0]
-        span = now - then
-        if span <= 0:
-            return {}
-        # a coin that was not in the baseline has no rate yet ("-"), not a spike from zero
-        return {coin: max(0.0, (n - old[coin]) / span) for coin, n in counts.items() if coin in old}
 
 
 # -- HTML --------------------------------------------------------------------------------------------
@@ -142,44 +97,40 @@ def _page(body: str, title: str = "hl collector") -> str:
             f'<title>{_e(title)}</title><style>{_CSS}</style></head><body>{body}</body></html>')
 
 
-def _message_page(message: str, style: str = "st-yellow") -> str:
-    return _page(f'<h1>hl collector</h1><div class="state {style}">{_e(message)}</div>'
+_STATE_CLASS = {"g": "st-green", "y": "st-yellow", "r": "st-red"}   # view.py level -> CSS class
+
+
+def _message_page(message: str, level: str = "y") -> str:
+    return _page(f'<h1>hl collector</h1><div class="state {_STATE_CLASS[level]}">{_e(message)}</div>'
                  f'<footer>read-only; refreshes every {REFRESH_S} s</footer>')
 
 
-def _card(label: str, value: str, cls: str = "") -> str:
-    attr = f' class="{cls}"' if cls else ""
+def _card(label: str, value: str, level: str = "") -> str:
+    attr = f' class="{level}"' if level else ""
     return f'<div class="card"><b>{_e(label)}</b><span{attr}>{value}</span></div>'
 
 
-def _state(snap: CollectorSnapshot, age_s: float | None) -> tuple[str, str, str]:
-    """(label, css class, detail) of the collector."""
-    if age_s is None:
-        return "STALE", "st-red", "status time unknown: the status file has no valid write time"
-    if age_s > STALE_AFTER_S:
-        return (f"STALE {fmt_duration(age_s)}", "st-red",
-                f"status file last written {fmt_duration(age_s)} ago: the collector is not running "
+def _state_detail(snap: CollectorSnapshot, label: str, age_s: float | None) -> str:
+    if label == "STALE":
+        return "status time unknown: the status file has no valid write time"
+    if label.startswith("STALE"):
+        return (f"status file last written {fmt_duration(age_s)} ago: the collector is not running "
                 f"(or its status file is not being updated)")
-    if snap.connected:
-        return "RUNNING", "st-green", ""
-    if snap.down_since_ms is not None:
-        return "RECONNECTING", "st-red", f"websocket down for {fmt_duration((snap.now_ms - snap.down_since_ms) / 1000)}"
-    return "STARTING", "st-yellow", "waiting for the websocket"
-
-
-def _fmt_rate(rate: float | None) -> str:
-    return "-" if rate is None else f"{rate:.1f}"
+    if label == "RECONNECTING":
+        return f"websocket down for {fmt_duration((snap.now_ms - snap.down_since_ms) / 1000)}"
+    return "waiting for the websocket" if label == "STARTING" else ""
 
 
 def render_status_html(snap: CollectorSnapshot, quotes: QuoteInfo, extras: Extras, age_s: float | None,
-                       rates: dict[str, float] | None = None) -> str:
+                       rates: dict[str, float]) -> str:
     """The whole page for one parsed status document whose age is ``age_s`` (None: the write time is
-    unknown, shown as STALE). ``rates`` (coin -> bbo/s) adds a bbo/s column when given ("-" for a coin
-    without a rate yet). Pure: no clock, no I/O. Every piece of text from the document is HTML-escaped."""
-    label, style, detail = _state(snap, age_s)
+    unknown, shown as STALE). ``rates``: bbo/s per coin ("-" for a coin without one yet). Pure: no
+    clock, no I/O. Every piece of text from the document is HTML-escaped."""
+    label, level = collector_state(snap, age_s)
+    detail = _state_detail(snap, label, age_s)
     run = f"run {snap.run_id}" if snap.run_id is not None else "run -"
     out = [f'<h1>hl collector &middot; {_e(run)}</h1>',
-           f'<div class="state {style}">{_e(label)}'
+           f'<div class="state {_STATE_CLASS[level]}">{_e(label)}'
            + (f'<small>{_e(detail)}</small>' if detail else "") + "</div>"]
 
     frac = min(1.0, snap.elapsed_s / snap.duration_s) if snap.duration_s > 0 else 0.0
@@ -197,33 +148,25 @@ def render_status_html(snap: CollectorSnapshot, quotes: QuoteInfo, extras: Extra
         conn = _card("websocket", "connecting", "y")
     w = snap.writer
     written = w.get("written", {})
-    if not w.get("alive", True):
-        db = _card("database", "WRITER DEAD", "r")
-    elif w.get("quarantined", 0):
-        db = _card("database", f"{int(w['quarantined']):,} rows quarantined", "r")
-    elif w.get("failed_attempts", 0):
-        db = _card("database", f"{int(w['failed_attempts']):,} failed writes (retried)", "y")
-    else:
-        db = _card("database", "ok", "g")
+    db_text, db_level = db_state(w)
     queued = int(w.get("queued", 0))
     n_err = extras.errors
-    outages = snap.outages + (1 if snap.down_since_ms is not None else 0)
     cards = [
         conn,
         _card("reconnects / outages",
               f"{snap.reconnects} / {snap.outages} (total {_e(fmt_duration(snap.outage_ms / 1000))})",
               "y" if snap.outages else ""),
-        db,
+        _card("database", _e(db_text), db_level),
         _card("rows written", f"{int(written.get('bbo', 0)):,} bbo<br>{int(written.get('trades', 0)):,} trades"),
-        _card("queue", f"{queued:,}", "y" if queued > 10_000 else ""),
-        _card("errors", f"{n_err} errors &middot; {outages} outages", "r" if n_err else ""),
+        _card("queue", f"{queued:,}", queue_level(queued)),
+        _card("errors", f"{n_err} errors &middot; {outage_count(snap)} outages", "r" if n_err else ""),
         _card("collector cpu / mem",
               (f"{extras.cpu_pct:.1f}%" if extras.cpu_pct is not None else "-") + " / "
               + (f"{extras.rss_mb:.0f} MB" if extras.rss_mb is not None else "-")),
     ]
     if snap.disk_free_gb is not None:
         cards.append(_card("disk free", f"{snap.disk_free_gb:.0f} GB",
-                           "r" if snap.disk_free_gb < 5 else "y" if snap.disk_free_gb < 20 else ""))
+                           "" if (disk := disk_level(snap.disk_free_gb)) == "g" else disk))
     if snap.dropped_unattributed:
         cards.append(_card("dropped", f"{snap.dropped_unattributed:,}", "y"))
     if snap.malformed:
@@ -235,9 +178,8 @@ def render_status_html(snap: CollectorSnapshot, quotes: QuoteInfo, extras: Extra
     out.append("<h1>recent warnings and errors</h1>")
     if extras.events:
         out.append("<ul>" + "".join(
-            f'<li><span class="d">{_e(stamp)}</span> '
-            f'<span class="{"r" if level >= logging.ERROR else "y"}">{_e(logging.getLevelName(level)[:5])}</span> '
-            f'{_e(msg)}</li>' for stamp, level, msg in extras.events[-EVENT_LINES:]) + "</ul>")
+            f'<li><span class="d">{_e(stamp)}</span> <span class="{event_level}">{_e(name)}</span> {_e(msg)}</li>'
+            for stamp, name, event_level, msg in recent_events(extras)) + "</ul>")
     else:
         out.append('<div class="d">none</div>')
     age = "" if age_s is None else f" &middot; file age {_e(fmt_duration(age_s))}"
@@ -245,37 +187,21 @@ def render_status_html(snap: CollectorSnapshot, quotes: QuoteInfo, extras: Extra
     return _page("".join(out), f"hl collector {label}")
 
 
-def _coin_table(snap: CollectorSnapshot, quotes: QuoteInfo, rates: dict[str, float] | None) -> str:
+def _coin_table(snap: CollectorSnapshot, quotes: QuoteInfo, rates: dict[str, float]) -> str:
     convert = bool(quotes.pair_of)
-    by_coin = {c.coin: c for c in snap.coins} if convert else {}
     head = ["coin"] + (["stable"] if convert else []) + ["bid", "ask", "spread bp", "mid"]
     head += ["mid USDC"] if convert else []
-    head += (["bbo/s"] if rates is not None else []) + ["bbo", "trades", "last"]
+    head += ["bbo/s", "bbo", "trades", "last"]
     rows = ["<tr>" + "".join(f"<th>{_e(h)}</th>" for h in head) + "</tr>"]
-    ordered = ([c for c in snap.coins if not is_spot(c.coin)]      # stablecoin pairs last, as the dashboard
-               + [c for c in snap.coins if is_spot(c.coin)])
-    for c in ordered:
-        age = None if c.last_msg_ms is None else (snap.now_ms - c.last_msg_ms) / 1000
-        health = "r" if not snap.connected else "y" if age is None or age > STALE_S else "g"
-        bid, ask = c.bid_px, c.ask_px
-        if bid is not None and ask is not None and bid + ask > 0:
-            spread = f"{(ask - bid) / ((bid + ask) / 2) * 1e4:.1f}"
-            mid = fmt_price((bid + ask) // 2)
-            usdc = _usdc_mid(c.coin, (bid + ask) / 2 / PX_SCALE, quotes, by_coin)
-        else:
-            spread = mid = usdc = "-"
-        stable = quotes.stable(c.coin)
-        cells = [f'<td><span class="{health}">&#9679;</span> {_e(quotes.label(c.coin))}</td>']
+    for r in coin_rows(snap, quotes, rates):
+        cells = [f'<td><span class="{r.level}">&#9679;</span> {_e(r.label)}</td>']
         if convert:
-            cells.append(f'<td class="{"d" if stable in ("USDC", "-") else "c"}">{_e(stable)}</td>')
-        cells += [f"<td>{_e(fmt_price(bid))}</td>", f"<td>{_e(fmt_price(ask))}</td>",
-                  f"<td>{_e(spread)}</td>", f"<td>{_e(mid)}</td>"]
+            cells.append(f'<td class="{r.stable_level or "d"}">{_e(r.stable)}</td>')
+        cells += [f"<td>{_e(cell)}</td>" for cell in (r.bid, r.ask, r.spread_bp, r.mid)]
         if convert:
-            cells.append(f"<td>{_e(usdc)}</td>")
-        if rates is not None:
-            cells.append(f"<td>{_fmt_rate(rates.get(c.coin))}</td>")
-        cells += [f"<td>{c.bbo_count:,}</td>", f"<td>{c.trade_count:,}</td>",
-                  f'<td class="{"y" if health == "y" else ""}">{"-" if age is None else _e(fmt_duration(age))}</td>']
+            cells.append(f"<td>{_e(r.usdc)}</td>")
+        cells += [f"<td>{_e(cell)}</td>" for cell in (r.rate, r.bbo, r.trades)]
+        cells.append(f'<td class="{"y" if r.level == "y" else ""}">{_e(r.last)}</td>')
         rows.append("<tr>" + "".join(cells) + "</tr>")
     return f'<div class="wrap"><table>{"".join(rows)}</table></div>'
 
@@ -336,8 +262,8 @@ class _StatusServer(ThreadingHTTPServer):
             return _message_page("no status file yet: is the collector running?")
         try:
             snap, quotes, extras = parse_status(doc)
-        except ValueError:
-            return _message_page("not a collector status file; waiting", "st-red")
+        except ValueError as exc:
+            return _message_page(f"{exc}; waiting", "r")
         return render_status_html(snap, quotes, extras, status_age_s(doc, time.time()), self.rates.update(snap))
 
 

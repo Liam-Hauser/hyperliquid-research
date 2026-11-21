@@ -2,14 +2,15 @@
 import io
 import re
 import threading
+from unittest.mock import patch
 
 import pytest
 
 from _fakes import Keys, make_snap
 from research.marketdata.dashboard import ASCII_GLYPHS, UNICODE_GLYPHS, TerminalDashboard
 from research.marketdata.inventory import (
-    HOUR_MS, CoinInventory, Inventory, InventoryView, build_inventory, hour_cells, load_counts,
-    load_coverage, load_inventory, render_inventory,
+    HOUR_MS, CoinInventory, Inventory, InventoryView, bucket_cells, build_inventory, load_counts,
+    load_coverage, load_inventory, make_loader, print_plain, render_inventory,
 )
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run, Trade
 from research.marketdata.stablecoins import StableMap
@@ -24,9 +25,56 @@ def plain(lines):
     return [ANSI.sub("", line) for line in lines]
 
 
-def test_hour_cells_fractions():
-    cells = hour_cells([(T0 + H // 2, T0 + 2 * H)], T0 // H, 3)
+def test_bucket_cells_fractions():
+    cells = bucket_cells([(T0 + H // 2, T0 + 2 * H)], T0 // H, 3, H)
     assert cells == [0.5, 1.0, 0.0]
+
+
+def test_make_loader_without_a_url_says_so_when_called_not_when_made():
+    loader = make_loader(None)
+    with pytest.raises(RuntimeError, match="MARKET_DATA_DATABASE_URL is not set: no database overview here"):
+        loader()
+    view = InventoryView(loader)                       # the view shows it as its error line
+    view.open()
+    view._thread.join(5)
+    assert "MARKET_DATA_DATABASE_URL is not set" in view.inventory.error
+
+
+def test_make_loader_builds_the_engine_and_the_api_client_on_first_use_only():
+    url = "postgresql://u:p@localhost/hl_general"
+    with patch("research.marketdata.inventory.db") as db,             patch("research.marketdata.inventory.default_client") as client,             patch("research.marketdata.inventory.load_inventory", return_value=("inv", None)) as load:
+        loader = make_loader(url)
+        db.session_factory.assert_not_called()
+        client.assert_not_called()
+        assert loader(stablecoins=None) == ("inv", None)
+        loader()
+    db.session_factory.assert_called_once_with(url)
+    client.assert_called_once_with()
+    assert load.call_count == 2
+    assert load.call_args_list[0].args == (db.session_factory.return_value, client.return_value)
+
+
+def test_ascii_glyphs_leave_no_unicode_even_while_counting():
+    inv = Inventory((CoinInventory("BTC", "perpetual", "USDC", ((T0, T0 + H),), None, None, T0, T0 + H),),
+                    T0 + 2 * H, counted=False)
+    lines, *_ = render_inventory(inv, width=140, height=20, x_offset=None, y_offset=0, glyphs=ASCII_GLYPHS,
+                                 color=False, loading=True)
+    text = "\n".join(lines)
+    text.encode("ascii")
+    assert "counting rows..." in text
+    waiting = render_inventory(None, width=80, height=10, x_offset=None, y_offset=0, glyphs=ASCII_GLYPHS,
+                               color=False, loading=True)[0]
+    assert waiting[-1].strip() == "loading coverage..."
+    uni, *_ = render_inventory(inv, width=140, height=20, x_offset=None, y_offset=0, glyphs=UNICODE_GLYPHS,
+                               color=False, loading=True)
+    assert "counting rows…" in "\n".join(uni)
+
+
+def test_print_plain_loads_once_and_prints_the_table_without_colour():
+    out = io.StringIO()
+    print_plain(lambda: (_inv(), None), out)
+    text = out.getvalue()
+    assert "\x1b" not in text and " C0 " in text and "3 coins" in text
 
 
 def test_build_inventory_counts_coverage_and_stablecoins():
@@ -136,20 +184,20 @@ def test_dashboard_i_opens_and_closes_the_overview():
     out, keys = io.StringIO(), Keys()
     dash = TerminalDashboard(None, stream=out, key_source=keys, size=lambda: (130, 40),
                              redraw_interval_s=0, inventory=view)
-    dash.tick(make_snap())
+    dash.tick(make_snap)
     assert loads == []                                   # closed: nothing loaded
     keys.keys.append("i")
-    dash.tick(make_snap())
+    dash.tick(make_snap)
     view._thread.join(5)
     out.truncate(0)
     out.seek(0)
-    dash.tick(make_snap())
+    dash.tick(make_snap)
     frame = ANSI.sub("", out.getvalue().split("\x1b[H")[-1])
     assert "data in the database" in frame and "RUNNING" in frame and " C0 " in frame
     keys.keys.append("i")
     out.truncate(0)
     out.seek(0)
-    dash.tick(make_snap())
+    dash.tick(make_snap)
     assert view.inventory is None and "coin" in ANSI.sub("", out.getvalue())
     dash.close()
 

@@ -277,6 +277,19 @@ def test_dashboard_on_by_default_in_a_terminal_and_closed_at_the_end(patched, mo
     dash_cls.return_value.close.assert_called_once_with()
 
 
+def test_the_dashboard_creates_no_overview_client_until_i_is_pressed(patched):
+    from research.marketdata.inventory import Inventory
+    with patch("research.marketdata.collect_cli.dashboard_supported", return_value=True),             patch("research.marketdata.collect_cli.TerminalDashboard") as dash_cls,             patch("research.marketdata.inventory.db") as overview_db,             patch("research.marketdata.inventory.default_client") as overview_client,             patch("research.marketdata.inventory.load_inventory", return_value=(Inventory((), 0), None)):
+        main(["collect", "--coins", "BTC", "--hours", "1"])
+        overview_client.assert_not_called()                       # collection started without one
+        overview_db.session_factory.assert_not_called()
+        view = dash_cls.call_args[1]["inventory"]
+        view.open()                                               # "i"
+        view._thread.join(5)
+    overview_client.assert_called_once_with()
+    overview_db.session_factory.assert_called_once()
+
+
 def test_no_dashboard_starts_hidden(patched):
     dash_cls = _run_with_dashboard(["--no-dashboard"], supported=True)
     assert dash_cls.call_args[1]["visible"] is False

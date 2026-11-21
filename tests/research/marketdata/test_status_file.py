@@ -61,7 +61,7 @@ def test_round_trip_without_quotes_and_with_defaults():
 @pytest.mark.parametrize("doc", [
     {}, {"version": 1}, {"version": 2}, None, [], "x",
     good_doc(version=1), good_doc(coins="x"), good_doc(coins=[[1]]), good_doc(quotes=None),
-    good_doc(events=[[1]]),
+    good_doc(events=[[1]]), good_doc(errors=float("inf")), good_doc(events=[["t", float("inf"), "m"]]),
 ])
 def test_parse_status_raises_only_value_error(doc):
     with pytest.raises(ValueError):
@@ -72,8 +72,15 @@ def test_status_age_is_none_unless_the_write_time_is_a_finite_number():
     assert status_age_s({"written_at": 1_000_000}, 1_030.0) == pytest.approx(30.0)
     assert status_age_s({"written_at": 1_000_000}, 990.0) == 0.0               # a clock a little behind
     for bad in ({}, {"written_at": None}, {"written_at": "soon"}, {"written_at": float("nan")},
-                {"written_at": float("inf")}, None):
+                {"written_at": float("inf")}, {"written_at": 10**400}, None):
         assert status_age_s(bad, 1_000.0) is None, bad
+
+
+def test_an_older_collectors_file_is_called_a_version_mismatch_not_garbage():
+    with pytest.raises(ValueError, match="version 1 is from a different collector version"):
+        parse_status(good_doc(version=1))
+    with pytest.raises(ValueError, match="not a collector status file"):
+        parse_status(good_doc(coins="x"))
 
 
 # -- writer ----------------------------------------------------------------------------------------
@@ -362,7 +369,7 @@ class Tty(io.StringIO):
         return True
 
 
-def run_tty(source, keys, *, view=None, ticks_before_keys=2):
+def run_tty(source, keys, *, ticks_before_keys=2):
     """Drive run_watch on a fake terminal: ``keys`` are fed one per key poll after some ticks."""
     pending = list(keys)
     polls = {"n": 0}
@@ -375,7 +382,7 @@ def run_tty(source, keys, *, view=None, ticks_before_keys=2):
     out = Tty()
     with patch.object(collect_cli, "dashboard_supported", return_value=True):
         code = run_watch(type("A", (), {"status_file": "unused"})(), stream=out, key_source=key_source,
-                         size=lambda: (120, 40), source=source, view=view, poll_s=0, sleep=lambda s: None)
+                         size=lambda: (120, 40), source=source, sleep=lambda s: None)
     return code, out.getvalue()
 
 
@@ -413,14 +420,15 @@ def test_watch_without_a_status_file_says_so_and_keeps_polling(tmp_path):
 
     def key_source():
         polls["n"] += 1
-        if polls["n"] == 3:
+        if polls["n"] == 5:
             write_fixture(path, written_at_ms=1_000_000)     # the collector starts mid-watch
-        return pending.pop(0) if polls["n"] > 4 else None
+        if polls["n"] > 8:
+            return pending.pop(0) if pending else None
+        return "j" if polls["n"] % 2 else None               # a scroll key per tick redraws at once
     out = Tty()
     with patch.object(collect_cli, "dashboard_supported", return_value=True):
         run_watch(type("A", (), {"status_file": str(path)})(), stream=out, key_source=key_source,
-                  size=lambda: (120, 40), source=source, poll_s=0, sleep=lambda s: None,
-                  redraw_interval_s=0)
+                  size=lambda: (120, 40), source=source, sleep=lambda s: None)
     text = plain(out.getvalue())
     assert "no status file yet" in text                      # shown first, without crashing
     assert " BTC " in text                                   # then picked up the file
@@ -440,6 +448,17 @@ def test_watch_keeps_the_last_frame_when_a_read_hits_a_partial_file(tmp_path):
     assert source().age_s == pytest.approx(21.0)             # age keeps growing: visibly STALE
     path.write_text("not json at all")
     assert isinstance(StatusWatcher(path)(), str)            # never a good read: a message, no crash
+
+
+def test_watch_names_a_status_file_from_another_collector_version(tmp_path):
+    path = tmp_path / "status.json"
+    doc = snapshot_to_json(make_snap(3), quotes_to_json(QUOTES))
+    path.write_text(json.dumps({**doc, "version": 1, "written_at": 1_000_000}))
+    message = StatusWatcher(path, clock=lambda: 1_000.0)()
+    assert isinstance(message, str)
+    assert "status file version 1 is from a different collector version; waiting" in message
+    path.write_text('{"hello": 1}')
+    assert "not a collector status file; waiting" in StatusWatcher(path)()
 
 
 def test_watch_parses_again_only_after_the_file_changed(tmp_path):
@@ -478,38 +497,26 @@ def test_q_escape_and_ctrl_c_quit_and_restore_the_terminal(tmp_path):
     with patch.object(collect_cli, "dashboard_supported", return_value=True):
         code = run_watch(type("A", (), {"status_file": "x"})(), stream=out, key_source=lambda: None,
                          size=lambda: (120, 40), source=StatusWatcher(path, clock=lambda: 1_000.0),
-                         poll_s=0, sleep=lambda s: interrupt())
+                         sleep=lambda s: interrupt())
     assert code == 0 and out.getvalue().rstrip().endswith("\x1b[?1049l")
 
 
-def test_i_without_a_database_url_shows_a_message_instead_of_loading():
-    view = collect_cli._overview_view({})
-    view.open()
-    view._thread.join(5)
-    assert view.inventory is not None and "MARKET_DATA_DATABASE_URL is not set" in view.inventory.error
-
-
-def test_the_i_key_opens_the_overview_in_watch_and_q_still_quits(tmp_path):
+def test_the_i_key_opens_the_overview_in_watch_and_q_still_quits(tmp_path, monkeypatch):
     path = tmp_path / "status.json"
     write_fixture(path, written_at_ms=1_000_000)
-    view = collect_cli._overview_view({})
-    code, out = run_tty(StatusWatcher(path, clock=lambda: 1_000.0), ["i", None, "q"], view=view,
-                        ticks_before_keys=1)
-    assert code == 0 and out.rstrip().endswith("[?1049l")
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", "postgresql://u:p@localhost/hl_general")
+    urls = []
 
+    def fake_make_loader(url):
+        urls.append(url)
 
-def test_i_with_a_database_url_loads_through_load_inventory(tmp_path):
-    seen = {}
-
-    def fake_load(factory, client, **kw):
-        seen["called"] = True
-        raise RuntimeError("stop here")
-    with patch.object(collect_cli, "load_inventory", fake_load), \
-            patch.object(collect_cli, "default_client"), patch("research.db.create_engine"):
-        view = collect_cli._overview_view({"MARKET_DATA_DATABASE_URL": "postgresql://u:p@localhost/hl_general"})
-        view.open()
-        view._thread.join(5)
-    assert seen == {"called": True}
+        def load(**_kw):
+            raise RuntimeError("stop here")
+        return load
+    with patch.object(collect_cli, "make_loader", fake_make_loader):
+        code, out = run_tty(StatusWatcher(path, clock=lambda: 1_000.0), ["i", None, "q"], ticks_before_keys=1)
+    assert code == 0 and out.rstrip().endswith("[?1049l")
+    assert urls == ["postgresql://u:p@localhost/hl_general"]
 
 
 def test_watch_not_on_a_terminal_prints_one_plain_frame_and_exits(tmp_path, capsys):
@@ -569,11 +576,10 @@ def test_render_stale_title_and_remote_hints():
 
 def test_remote_frame_uses_the_collectors_numbers_not_the_local_process():
     out = Tty()
-    dash = TerminalDashboard(None, stream=out, key_source=lambda: None, size=lambda: (120, 40),
-                             quick_edit_guard=False)
+    dash = TerminalDashboard(None, stream=out, key_source=lambda: None, size=lambda: (120, 40))
     frame = RemoteFrame(make_snap(3), QUOTES, Extras(55.5, 999.0, (("01:02:03", logging.ERROR, "boom"),), 3), 1.0)
     with patch("research.marketdata.dashboard.rss_mb", return_value=1.0):
-        dash.tick(frame)
+        dash.tick(lambda: frame)
     dash.close()
     text = plain(out.getvalue())
     assert "cpu 55.5%" in text and "mem 999 MB" in text and "boom" in text and "3 errors" in text
@@ -583,11 +589,11 @@ def test_remote_frame_uses_the_collectors_numbers_not_the_local_process():
 def test_remote_rates_use_the_collectors_clock():
     out = Tty()
     dash = TerminalDashboard(None, stream=out, key_source=lambda: None, size=lambda: (120, 40),
-                             quick_edit_guard=False, redraw_interval_s=0)
+                             redraw_interval_s=0)
     first = make_snap(1)
     later = make_snap(1, now_ms=first.now_ms + 2_000, coins=[replace(first.coins[0], bbo_count=5_040)])
-    dash.tick(RemoteFrame(first, NO_QUOTES, Extras(), 1.0))
-    dash.tick(RemoteFrame(later, NO_QUOTES, Extras(), 1.0))       # 40 bbo in 2 s of collector time
+    dash.tick(lambda: RemoteFrame(first, NO_QUOTES, Extras(), 1.0))
+    dash.tick(lambda: RemoteFrame(later, NO_QUOTES, Extras(), 1.0))       # 40 bbo in 2 s of collector time
     last = plain(out.getvalue()).split("hl collector")[-1]
     btc = next(line for line in last.splitlines() if " BTC " in line)
     assert " 20.0 " in btc
@@ -596,29 +602,7 @@ def test_remote_rates_use_the_collectors_clock():
 
 def test_dashboard_draws_a_message_source():
     out = Tty()
-    dash = TerminalDashboard(None, stream=out, key_source=lambda: None, size=lambda: (80, 24),
-                             quick_edit_guard=False)
+    dash = TerminalDashboard(None, stream=out, key_source=lambda: None, size=lambda: (80, 24))
     dash.tick(lambda: "no status file yet (logs/status.json)")
     dash.close()
     assert "no status file yet" in plain(out.getvalue())
-
-
-def test_a_stale_file_does_not_grow_the_rate_history_and_rates_recover():
-    out = Tty()
-    dash = TerminalDashboard(None, stream=out, key_source=lambda: None, size=lambda: (120, 40),
-                             quick_edit_guard=False, redraw_interval_s=0)
-    first = make_snap(1)
-    for _ in range(1500):                                     # the collector died: now_ms never advances
-        dash.tick(RemoteFrame(first, NO_QUOTES, Extras(), 1.0))
-    assert len(dash._history) <= 2
-    later = make_snap(1, now_ms=first.now_ms + 60_000, coins=[replace(first.coins[0], bbo_count=5_600)])
-    dash.tick(RemoteFrame(later, NO_QUOTES, Extras(), 1.0))   # it comes back
-    even_later = make_snap(1, now_ms=first.now_ms + 62_000, coins=[replace(first.coins[0], bbo_count=5_640)])
-    dash.tick(RemoteFrame(even_later, NO_QUOTES, Extras(), 1.0))
-    assert len(dash._history) <= 3
-    btc = next(line for line in plain(out.getvalue()).split("hl collector")[-1].splitlines() if " BTC " in line)
-    assert " 20.0 " in btc                                    # 40 bbo in 2 s, not skewed by the stale spell
-    restarted = make_snap(1, now_ms=first.now_ms - 5_000)     # clock went back (collector restarted)
-    dash.tick(RemoteFrame(restarted, NO_QUOTES, Extras(), 1.0))
-    assert len(dash._history) == 1
-    dash.close()

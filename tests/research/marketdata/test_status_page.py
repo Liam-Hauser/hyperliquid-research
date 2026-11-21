@@ -17,7 +17,7 @@ from research.marketdata import status_page
 from research.marketdata.collector import CoinSnapshot
 from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo
 from research.marketdata.status_file import parse_status, quotes_to_json, snapshot_to_json
-from research.marketdata.status_page import RateTracker, allowed_bind, make_server, render_status_html
+from research.marketdata.status_page import allowed_bind, make_server, render_status_html
 
 
 def make_doc(snap=None, quotes=QUOTES, *, written_at_ms=None, events=(), errors=0):
@@ -30,7 +30,7 @@ def make_doc(snap=None, quotes=QUOTES, *, written_at_ms=None, events=(), errors=
 
 
 def page_html(doc, age_s=1.0, rates=None):
-    return render_status_html(*parse_status(doc), age_s, rates)
+    return render_status_html(*parse_status(doc), age_s, {} if rates is None else rates)
 
 
 # -- allowed_bind ----------------------------------------------------------------------------------
@@ -145,42 +145,11 @@ def test_events_and_errors_are_shown():
     assert "slow write" in html and "boom" in html and "3 errors" in html
 
 
-def test_rates_column_only_when_rates_are_known():
-    snap = make_snap(3)
-    doc = make_doc(snap)
-    assert "bbo/s" not in page_html(doc, 1.0)
-    assert "12.5" in page_html(doc, 1.0, rates={"BTC": 12.5})
-    assert "bbo/s" in page_html(doc, 1.0, rates={"BTC": 12.5})
-
-
-def test_rate_tracker_averages_over_its_window_and_is_bounded():
-    t = RateTracker(window_s=10.0)
-    snap = lambda ms, n: make_snap(1, now_ms=ms, coins=[CoinSnapshot("BTC", None, None, n, 0, None)])
-    assert t.update(snap(1_000, 0)) == {}                       # one point: no rate yet
-    assert t.update(snap(3_000, 20))["BTC"] == pytest.approx(10.0)
-    for i in range(1_000):                                      # a stale file re-read forever
-        t.update(snap(3_000, 20))
-    assert len(t._history) <= 3
-    t.update(snap(15_000, 300))
-    r = t.update(snap(20_000, 400))                  # baseline: the newest point at/beyond the window
-    assert r["BTC"] == pytest.approx((400 - 20) / 17)
-    t.update(snap(30_000, 500))                      # 20 000 is now the baseline
-    assert t.update(snap(31_000, 520))["BTC"] == pytest.approx((520 - 400) / 11)
-    assert len(t._history) <= 4
-    t.update(snap(5_000, 1))                                    # collector restarted: clock went back
-    assert len(t._history) == 1
-
-
-def test_rate_tracker_at_the_pages_real_refresh_cadence():
-    t = RateTracker()                                            # default window = 10 s
-    snap = lambda ms, n: make_snap(1, now_ms=ms, coins=[CoinSnapshot("BTC", None, None, n, 0, None)])
-    assert t.update(snap(1_000_000, 0)) == {}                    # first request: no rate yet
-    now_ms, n = 1_000_000, 0
-    for gap_s in (10.2, 11.0, 12.0, 10.0, 10.5, 10.1):           # refresh + load time, +/- jitter
-        now_ms += int(gap_s * 1000)
-        n += int(gap_s * 40)                                     # 40 bbo/s
-        assert t.update(snap(now_ms, n))["BTC"] == pytest.approx(40.0, rel=0.01)
-    assert len(t._history) <= 3
+def test_rates_column_shows_rates_and_a_dash_for_a_coin_without_one():
+    doc = make_doc(make_snap(2))
+    html = page_html(doc, 1.0, rates={"BTC": 12.5})
+    assert "bbo/s" in html and "<td>12.5</td>" in html
+    assert html.count("<td>-</td>") >= 1                     # xyz:NVDA has no rate yet
 
 
 def test_first_request_shows_dashes_not_zero_rates():
@@ -264,9 +233,11 @@ def test_server_without_a_file(served):
 
 def test_server_says_so_for_a_file_that_is_not_a_collector_status_file(served):
     path, base = served
-    for doc in ({}, {"version": 99}, {**make_doc(), "coins": "x"}):
+    for doc in ({}, {**make_doc(), "coins": "x"}):
         path.write_text(json.dumps(doc))
-        assert "not a collector status file" in fetch(base + "/")[2].decode()
+        assert "not a collector status file; waiting" in fetch(base + "/")[2].decode()
+    path.write_text(json.dumps({**make_doc(), "version": 1}))
+    assert "version 1 is from a different collector version; waiting" in fetch(base + "/")[2].decode()
 
 
 def test_server_404_for_everything_else_and_no_directory_listing(served):
@@ -361,24 +332,6 @@ def test_ipv6_server_bind_sets_name_and_port_without_dns(monkeypatch):
     srv.socket, srv.server_address = FakeSocket(), ("::1", 0)
     srv.server_bind()
     assert (srv.server_name, srv.server_port) == ("::1", 54321)
-
-
-def test_rates_show_dashes_not_zero_after_a_collector_restart():
-    t = RateTracker()
-    snap = lambda ms, n, run=12: make_snap(1, now_ms=ms, run_id=run,
-                                           coins=[CoinSnapshot("BTC", None, None, n, 0, None)])
-    t.update(snap(1_000_000, 100_000))
-    assert t.update(snap(1_010_000, 100_400))["BTC"] == pytest.approx(40.0)
-    assert t.update(snap(1_020_000, 30)) == {}                      # counters reset (same run id, clock ahead)
-    assert t.update(snap(1_030_000, 430))["BTC"] == pytest.approx(40.0)
-    assert t.update(snap(1_040_000, 830, run=13)) == {}            # new run id
-    # a coin that appears later has no rate yet rather than a spike from zero
-    two = lambda ms: make_snap(2, now_ms=ms, run_id=13, coins=[
-        CoinSnapshot("BTC", None, None, 1_230, 0, None), CoinSnapshot("ETH", None, None, 9_000, 0, None)])
-    r = t.update(two(1_050_000))
-    assert r["BTC"] == pytest.approx(40.0) and "ETH" not in r
-    html = page_html(make_doc(make_snap(2)), 1.0, rates=r)
-    assert "<td>-</td>" in html
 
 
 def test_server_threads_are_daemons_and_reuse_is_safe(tmp_path):

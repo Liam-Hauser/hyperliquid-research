@@ -1,16 +1,16 @@
 """Live terminal dashboard for a running collector: plain ANSI, no extra dependencies.
 
-``render`` is a pure function from a ``CollectorSnapshot`` to screen lines (tested without a
-terminal). ``TerminalDashboard`` draws it on the terminal's alternate screen about once a second
-from the collector's main loop: it only reads counters the collector already keeps in memory
-(no database queries). Press ``d`` (Windows console) to hide or show it; while hidden nothing is
-drawn and the normal console log comes back. While shown, console log lines are muted (the log
-file keeps everything) and the latest warnings/errors appear in the events box instead.
+``render`` is a pure function from a ``CollectorSnapshot`` to screen lines; the numbers and colour
+levels come from ``view.py`` (shared with the status page). ``TerminalDashboard`` draws it on the
+terminal's alternate screen about once a second from the collector's main loop, from counters the
+collector already keeps in memory. ``d`` hides or shows it (the console log comes back while hidden;
+while shown, warnings and errors appear in the events box instead).
 """
 
 from __future__ import annotations
 
 import collections
+import functools
 import logging
 import os
 import shutil
@@ -20,19 +20,19 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable, Iterable, TextIO
 
-from research.marketdata.coins import is_spot
 from research.marketdata.collector import CollectorSnapshot
 from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo
-from research.marketdata.status_file import STALE_AFTER_S, Extras
-from research.marketdata.units import PX_SCALE, from_fixed
+from research.marketdata.status_file import Extras
+from research.marketdata.view import (
+    EVENT_LINES, RateTracker, coin_rows, collector_state, db_state, disk_level, fmt_duration,
+    outage_count, queue_level, recent_events,
+)
 
 if TYPE_CHECKING:
     from research.marketdata.inventory import InventoryView
 
-GREEN, YELLOW, RED, CYAN, BOLD, DIM, RESET = "32", "33", "31", "36", "1", "2", "0"
-STALE_S = 300           # a coin with no message for this long is shown as quiet (yellow)
-EVENT_LINES = 5
-RATE_WINDOW_S = 10.0    # bbo/s is averaged over this window
+GREEN, YELLOW, RED, CYAN, BOLD, DIM = "32", "33", "31", "36", "1", "2"
+STYLE = {"g": GREEN, "y": YELLOW, "r": RED, "c": CYAN, "": ""}   # view.py level -> ANSI codes
 CPU_WINDOW_S = 5.0      # Windows' process clock ticks in 15.6 ms steps: average over seconds
 
 Segment = tuple[str, str]   # (text, ANSI style codes; "" = plain)
@@ -65,24 +65,18 @@ def glyphs_for(stream: TextIO) -> dict[str, str]:
         return ASCII_GLYPHS
 
 
-# -- formatting ---------------------------------------------------------------------------------
+# -- the screen ---------------------------------------------------------------------------------
 
-def fmt_duration(seconds: float) -> str:
-    seconds = max(0, int(seconds))
-    h, rem = divmod(seconds, 3600)
-    m, s = divmod(rem, 60)
-    if h:
-        return f"{h}h{m:02d}m"
-    if m:
-        return f"{m}m{s:02d}s"
-    return f"{s}s"
+ENTER_SCREEN = "\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J"   # alternate screen, hide cursor, clear
+LEAVE_SCREEN = "\x1b[?25h\x1b[?1049l"                 # restore cursor and screen
 
 
-def fmt_price(fixed: int | None) -> str:
-    return "-" if fixed is None else f"{from_fixed(fixed, PX_SCALE):.8g}"
+def paint(lines: list[str]) -> str:
+    """Home the cursor, draw ``lines`` over the old frame, clear what is left of it."""
+    return "\x1b[H" + "\x1b[K\n".join(lines) + "\x1b[K\x1b[J"
 
 
-def _line(segments: Iterable[Segment], width: int, color: bool) -> str:
+def fit_line(segments: Iterable[Segment], width: int, color: bool) -> str:
     """Join segments, cut to ``width`` visible characters, style each segment if ``color``."""
     out, left = [], width
     for text, style in segments:
@@ -94,7 +88,7 @@ def _line(segments: Iterable[Segment], width: int, color: bool) -> str:
     return "".join(out)
 
 
-def _rule(title: str, width: int, style: str) -> list[Segment]:
+def rule(title: str, width: int, style: str) -> list[Segment]:
     """pytest-style ``===== title =====`` bar."""
     title = f" {title} "
     side = max(0, width - len(title))
@@ -115,22 +109,10 @@ class RemoteFrame:
 def render_message(message: str, *, width: int, height: int, color: bool,
                    glyphs: dict[str, str]) -> list[str]:
     """A frame that is only a message (e.g. ``watch`` before the status file exists)."""
-    lines = [_line(_rule(f"hl collector {glyphs['sep']} watch", width, YELLOW), width, color), "",
-             _line([(f" {message}", YELLOW)], width, color), ""]
-    lines.append(_line([(f" [q] quit", DIM)], width, color))
+    lines = [fit_line(rule(f"hl collector {glyphs['sep']} watch", width, YELLOW), width, color), "",
+             fit_line([(f" {message}", YELLOW)], width, color), ""]
+    lines.append(fit_line([(f" [q] quit", DIM)], width, color))
     return lines[:max(1, height)]
-
-
-def _usdc_mid(coin: str, mid: float, quotes: QuoteInfo, by_coin: dict[str, CoinSnapshot]) -> str:
-    """``mid`` in USDC: unchanged for USDC-priced coins, times the stablecoin/USDC pair's live mid
-    otherwise ("-" until that pair has a book). Display only; stored prices stay raw."""
-    pair = quotes.pair_for(coin)
-    if pair is None:
-        return f"{mid:.8g}"
-    p = by_coin.get(pair)
-    if p is None or p.bid_px is None or p.ask_px is None:
-        return "-"
-    return f"{mid * (p.bid_px + p.ask_px) / 2 / PX_SCALE:.8g}"
 
 
 def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height: int = 40,
@@ -143,17 +125,10 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
     dot, sep = glyphs["dot"], glyphs["sep"]
     now_s = snap.now_ms / 1000
     elapsed = snap.elapsed_s
-    if snap.connected:
-        state, state_style = "RUNNING", GREEN
-    elif snap.down_since_ms is not None:
-        state, state_style = "RECONNECTING", RED
-    else:
-        state, state_style = "STARTING", YELLOW
+    state, state_level = collector_state(snap, age_s if remote else 0.0)
     lines: list[list[Segment]] = []
     run = f"run {snap.run_id}" if snap.run_id is not None else "run -"
-    if remote and (age_s is None or age_s > STALE_AFTER_S):
-        state, state_style = "STALE" if age_s is None else f"STALE {fmt_duration(age_s)}", RED
-    lines.append(_rule(f"hl collector {sep} {run} {sep} {state}", width, state_style))
+    lines.append(rule(f"hl collector {sep} {run} {sep} {state}", width, STYLE[state_level]))
 
     # progress
     frac = min(1.0, elapsed / snap.duration_s) if snap.duration_s > 0 else 0.0
@@ -182,18 +157,11 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
     # database
     w = snap.writer
     written = w.get("written", {})
-    if not w.get("alive", True):
-        db = (f"{dot} WRITER DEAD", RED)
-    elif w.get("quarantined", 0):
-        db = (f"{dot} {w['quarantined']} rows quarantined", RED)
-    elif w.get("failed_attempts", 0):
-        db = (f"{dot} {w['failed_attempts']} failed writes (retried)", YELLOW)
-    else:
-        db = (f"{dot} ok", GREEN)
+    db_text, db_level = db_state(w)
     queued = w.get("queued", 0)
-    lines.append([(" database   ", ""), db,
+    lines.append([(" database   ", ""), (f"{dot} {db_text}", STYLE[db_level]),
                   (f"   written {written.get('bbo', 0):,} bbo {sep} {written.get('trades', 0):,} trades"
-                   f"   queue ", ""), (f"{queued:,}", YELLOW if queued > 10_000 else "")])
+                   f"   queue ", ""), (f"{queued:,}", STYLE[queue_level(queued)])])
     proc = [f"cpu {extras.cpu_pct:.1f}%" if extras.cpu_pct is not None else "cpu -",
             f"mem {extras.rss_mb:.0f} MB" if extras.rss_mb is not None else "mem -"]
     if snap.dropped_unattributed:
@@ -202,90 +170,57 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
         proc.append(f"unparseable messages {snap.malformed:,}")
     proc_line = [(" " + "   ".join(proc), DIM)]   # always present: the layout stays fixed
     if snap.disk_free_gb is not None:
-        disk_style = RED if snap.disk_free_gb < 5 else YELLOW if snap.disk_free_gb < 20 else DIM
+        disk_style = {"r": RED, "y": YELLOW}.get(disk_level(snap.disk_free_gb), DIM)
         proc_line.append((f"   disk {snap.disk_free_gb:.0f} GB free", disk_style))
     lines.append(proc_line)
     lines.append([])
 
     # coin table
     convert = bool(quotes.pair_of)   # some coin is not priced in USDC
-    by_coin = {c.coin: c for c in snap.coins} if convert else {}
     name_w = max([len(quotes.label(c.coin)) for c in snap.coins] + [4])
-    rates = rates or {}
     head = (f"   {'coin':<{name_w}}  " + (f"{'stable':<6} " if convert else "")
-            + f"{'bid':>12} {'ask':>12} {'spread':>9} {'mid':>13}"
+            + f"{'bid':>12} {'ask':>12} {'spread bp':>9} {'mid':>13}"
             + (f" {'mid USDC':>13}" if convert else "")
             + f" {'bbo/s':>7} {'bbo':>10} {'trades':>9} {'last':>6}")
     lines.append([(head, BOLD)])
     page = table_rows(height)
     offset = clamp_offset(offset, len(snap.coins), page)
-    ordered = ([c for c in snap.coins if not is_spot(c.coin)]       # stablecoin pairs always last
-               + [c for c in snap.coins if is_spot(c.coin)])
-    shown = ordered[offset: offset + page]
-    for c in shown:
-        age = None if c.last_msg_ms is None else (snap.now_ms - c.last_msg_ms) / 1000
-        if not snap.connected:
-            health = RED
-        elif age is None or age > STALE_S:
-            health = YELLOW
-        else:
-            health = GREEN
-        bid, ask = c.bid_px, c.ask_px
-        if bid is not None and ask is not None and bid + ask > 0:
-            mid_fixed = (bid + ask) // 2
-            spread = f"{(ask - bid) / ((bid + ask) / 2) * 1e4:.1f}bp"
-            mid = fmt_price(mid_fixed)
-            usdc = _usdc_mid(c.coin, (bid + ask) / 2 / PX_SCALE, quotes, by_coin)
-        else:
-            spread, mid, usdc = "-", "-", "-"
-        stable = quotes.stable(c.coin)
-        rate = rates.get(c.coin, 0.0)
-        last = "-" if age is None else fmt_duration(age)
-        lines.append([(f" {dot} ", health), (f"{quotes.label(c.coin):<{name_w}}  ", ""),
-                      (f"{stable:<6} " if convert else "", "" if stable in ("USDC", "-") else CYAN),
-                      (f"{fmt_price(bid):>12} {fmt_price(ask):>12} {spread:>9} {mid:>13}"
-                       + (f" {usdc:>13}" if convert else ""), ""),
-                      (f" {rate:>7.1f} {c.bbo_count:>10,} {c.trade_count:>9,} ", ""),
-                      (f"{last:>6}", YELLOW if health == YELLOW else "")])
+    shown = coin_rows(snap, quotes, rates or {}, offset, offset + page)
+    for r in shown:
+        lines.append([(f" {dot} ", STYLE[r.level]), (f"{r.label:<{name_w}}  ", ""),
+                      (f"{r.stable:<6} " if convert else "", STYLE[r.stable_level]),
+                      (f"{r.bid:>12} {r.ask:>12} {r.spread_bp:>9} {r.mid:>13}"
+                       + (f" {r.usdc:>13}" if convert else ""), ""),
+                      (f" {r.rate:>7} {r.bbo:>10} {r.trades:>9} ", ""),
+                      (f"{r.last:>6}", YELLOW if r.level == "y" else "")])
     if len(shown) < len(snap.coins):
         lines.append([(f"   coins {offset + 1}-{offset + len(shown)} of {len(snap.coins)}", BOLD),
                       (f"   {glyphs['updown']} PgUp PgDn Home End (or j/k) to scroll", DIM)])
     lines.append([])
 
     # events
-    lines.append(_rule("recent warnings and errors", width, CYAN))
+    lines.append(rule("recent warnings and errors", width, CYAN))
     if extras.events:
-        for stamp, level, msg in extras.events[-EVENT_LINES:]:
-            style = RED if level >= logging.ERROR else YELLOW
-            lines.append([(f" {stamp} ", DIM), (logging.getLevelName(level)[:5].ljust(5), style),
-                          (f" {msg}", "")])
+        for stamp, name, level, msg in recent_events(extras):
+            lines.append([(f" {stamp} ", DIM), (name.ljust(5), STYLE[level]), (f" {msg}", "")])
     else:
         lines.append([(" none", DIM)])
 
     # summary bar, coloured like pytest's
-    if extras.errors or not w.get("alive", True) or w.get("quarantined", 0):
-        bar = RED
-    elif snap.outages or snap.down_since_ms is not None:
-        bar = YELLOW
-    else:
-        bar = GREEN
-    outages = snap.outages + (1 if snap.down_since_ms is not None else 0)
-    lines.append(_rule(f"{extras.errors} errors {sep} {outages} outages {sep} {fmt_duration(elapsed)}",
-                       width, bar))
+    bar = "r" if extras.errors or db_level == "r" else "y" if outage_count(snap) else "g"
+    lines.append(rule(f"{extras.errors} errors {sep} {outage_count(snap)} outages {sep} {fmt_duration(elapsed)}",
+                       width, STYLE[bar]))
     hints = (f" [i] data in the database   [{glyphs['updown']}/PgUp/PgDn] scroll   [q] quit" if remote else
              f" [d] hide dashboard   [i] data in the database   [{glyphs['updown']}/PgUp/PgDn] scroll"
              f"   [Ctrl+C] stop")
     lines.append([(hints, DIM)])
-    return [_line(segs, width, color) for segs in lines]
+    return [fit_line(segs, width, color) for segs in lines]
 
 
 # -- process stats (no psutil) ------------------------------------------------------------------
 
-_rss_reader: Callable[[], float | None] | None = None
-
-
-def _make_rss_reader() -> Callable[[], float | None]:
-    """Build the platform memory reader once (ctypes setup is too costly to repeat per redraw)."""
+@functools.cache   # the ctypes setup is too costly to repeat per redraw
+def _rss_reader() -> Callable[[], float | None]:
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes
@@ -319,13 +254,19 @@ def _make_rss_reader() -> Callable[[], float | None]:
 
 def rss_mb() -> float | None:
     """Resident memory of this process in MB, or None if it can't be read cheaply."""
-    global _rss_reader
     try:
-        if _rss_reader is None:
-            _rss_reader = _make_rss_reader()
-        return _rss_reader()
+        return _rss_reader()()
     except Exception:  # noqa: BLE001 - a missing number is fine
         return None
+
+
+def _console_mode(kernel32, std_handle: int) -> tuple[int, int] | None:
+    """(handle, mode) of a standard console handle (-10 stdin, -11 stdout, -12 stderr); None if it
+    is not a console."""
+    import ctypes
+    handle = kernel32.GetStdHandle(std_handle)
+    mode = ctypes.c_uint32()
+    return (handle, mode.value) if kernel32.GetConsoleMode(handle, ctypes.byref(mode)) else None
 
 
 def enable_ansi(stream: TextIO) -> bool:
@@ -335,11 +276,8 @@ def enable_ansi(stream: TextIO) -> bool:
     try:
         import ctypes
         kernel32 = ctypes.WinDLL("kernel32")
-        handle = kernel32.GetStdHandle(-11 if stream is sys.stdout else -12)
-        mode = ctypes.c_uint32()
-        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-            return False
-        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+        console = _console_mode(kernel32, -11 if stream is sys.stdout else -12)
+        return console is not None and bool(kernel32.SetConsoleMode(console[0], console[1] | 0x0004))
     except Exception:  # noqa: BLE001
         return False
 
@@ -409,7 +347,7 @@ class TerminalDashboard:
     def __init__(self, console: logging.Handler | None = None, *, stream: TextIO | None = None,
                  key_source: Callable[[], str | None] = windows_key, color: bool = True,
                  visible: bool = True, size: Callable[[], tuple[int, int]] | None = None,
-                 quick_edit_guard: bool = True, redraw_interval_s: float = 1.0,
+                 redraw_interval_s: float = 1.0,
                  inventory: InventoryView | None = None, quotes: QuoteInfo = NO_QUOTES) -> None:
         self._console = console
         self._console_level = console.level if console is not None else logging.NOTSET
@@ -421,7 +359,6 @@ class TerminalDashboard:
         self._started = False
         self._closed = False
         self._glyphs = glyphs_for(self._stream)
-        self._quick_edit_guard = quick_edit_guard
         self._redraw_interval_s = redraw_interval_s
         self._last_draw = float("-inf")
         self._offset = 0
@@ -432,16 +369,15 @@ class TerminalDashboard:
         self._saved_input_mode: tuple[int, int] | None = None
         self._size = size or (lambda: tuple(shutil.get_terminal_size((110, 40))))
         self._events = EventBuffer()
-        self._history: collections.deque[tuple[float, dict[str, int]]] = collections.deque()
+        self._rates = RateTracker()
         self._cpu_last = (time.monotonic(), time.process_time())
         self._cpu_pct: float | None = None
 
     # ui protocol
-    def tick(self, source: CollectorSnapshot | RemoteFrame | str
-             | Callable[[], CollectorSnapshot | RemoteFrame | str]) -> None:
+    def tick(self, source: Callable[[], CollectorSnapshot | RemoteFrame | str]) -> None:
         """Poll keys; redraw at once after a key, else at most every ``redraw_interval_s``.
-        ``source`` may be a zero-argument callable, so the snapshot is only built when drawn. It may
-        also give a ``RemoteFrame`` (``watch``: collector-side numbers) or a plain message string."""
+        ``source`` is only called when drawing. It gives a snapshot, a ``RemoteFrame`` (``watch``:
+        the collector's own numbers) or a plain message string."""
         if self._closed:
             return
         if not self._started:
@@ -481,7 +417,7 @@ class TerminalDashboard:
         if not self._shown or (not changed and now - self._last_draw < self._redraw_interval_s):
             return
         self._last_draw = now
-        frame = source() if callable(source) else source
+        frame = source()
         if isinstance(frame, str):
             lines = render_message(frame, width=max(40, width - 1), height=height, color=self._color,
                                    glyphs=self._glyphs)
@@ -491,21 +427,19 @@ class TerminalDashboard:
             self._seen_version = self._inventory.version
             lines = self._inventory.render(width=max(40, width - 1), height=height,
                                            glyphs=self._glyphs, color=self._color, status=lines[:4])
-        self._write("\x1b[H" + "\x1b[K\n".join(lines) + "\x1b[K\x1b[J")
+        self._write(paint(lines))
 
     def _frame_lines(self, frame: CollectorSnapshot | RemoteFrame, width: int, height: int,
                      page: int) -> list[str]:
         remote = isinstance(frame, RemoteFrame)
         snap = frame.snap if remote else frame
         self._offset = clamp_offset(self._offset, len(snap.coins), page)
-        if remote:   # the collector's numbers; rates on the collector's clock (the file ticks slowly)
+        if remote:   # the collector's numbers
             extras, quotes, age_s = frame.extras, frame.quotes, frame.age_s
-            rates = self._rates(snap, snap.now_ms / 1000)
         else:
             extras, quotes, age_s = Extras(self._cpu(), rss_mb(), *self._events.snapshot()), self._quotes, None
-            rates = self._rates(snap)
         return render(snap, extras, width=max(40, width - 1), height=height, color=self._color,
-                      glyphs=self._glyphs, offset=self._offset, quotes=quotes, rates=rates,
+                      glyphs=self._glyphs, offset=self._offset, quotes=quotes, rates=self._rates.update(snap),
                       remote=remote, age_s=age_s)
 
     def close(self) -> None:
@@ -526,33 +460,31 @@ class TerminalDashboard:
         self._shown = True
         if self._console is not None:
             self._console.setLevel(logging.CRITICAL + 1)
-        self._write("\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J")      # alternate screen, hide cursor
+        self._write(ENTER_SCREEN)
 
     def _hide(self, announce: bool = True) -> None:
         self._shown = False
         if self._console is not None:   # first: a Ctrl+C during the write below must not leave it muted
             self._console.setLevel(self._console_level)
-        self._write("\x1b[?25h\x1b[?1049l")                     # restore screen and cursor
+        self._write(LEAVE_SCREEN)
         if announce:
             self._write("dashboard hidden -- press d to show it again\n")
 
     def _disable_quick_edit(self) -> None:
         """Classic cmd/conhost pauses all console output while text is selected (QuickEdit), which
         would block the collector's main loop on a write; turn it off until close(). Windows
-        Terminal does not pause on selection; this is a no-op where it doesn't apply."""
-        if os.name != "nt" or not self._quick_edit_guard:
+        Terminal does not pause on selection; this is a no-op where it does not apply (and for a
+        stream that is not the real console)."""
+        if os.name != "nt" or self._stream is not sys.stdout:
             return
         try:
             import ctypes
             kernel32 = ctypes.WinDLL("kernel32")
-            handle = kernel32.GetStdHandle(-10)               # stdin: QuickEdit is an input mode
-            mode = ctypes.c_uint32()
-            if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-                return
+            console = _console_mode(kernel32, -10)            # stdin: QuickEdit is an input mode
             quick_edit, extended = 0x0040, 0x0080
-            if mode.value & quick_edit and kernel32.SetConsoleMode(
-                    handle, (mode.value & ~quick_edit) | extended):
-                self._saved_input_mode = (handle, mode.value)
+            if console and console[1] & quick_edit and kernel32.SetConsoleMode(
+                    console[0], (console[1] & ~quick_edit) | extended):
+                self._saved_input_mode = console
         except Exception:  # noqa: BLE001
             pass
 
@@ -572,23 +504,6 @@ class TerminalDashboard:
             self._stream.flush()
         except Exception:  # noqa: BLE001 - a broken terminal must not stop collection
             pass
-
-    def _rates(self, snap: CollectorSnapshot, now: float | None = None) -> dict[str, float]:
-        now = time.monotonic() if now is None else now
-        counts = {c.coin: c.bbo_count for c in snap.coins}
-        if self._history and now < self._history[-1][0]:
-            self._history.clear()                                # clock went back (collector restarted)
-        if self._history and now <= self._history[-1][0]:
-            self._history[-1] = (self._history[-1][0], counts)   # clock not advancing (a stale status
-        else:                                                    # file): replace, never grow unbounded
-            self._history.append((now, counts))
-        while len(self._history) > 1 and now - self._history[0][0] > RATE_WINDOW_S:
-            self._history.popleft()
-        then, old = self._history[0]
-        span = now - then
-        if span <= 0:
-            return {}
-        return {coin: max(0.0, (n - old.get(coin, 0)) / span) for coin, n in counts.items()}
 
     def _cpu(self) -> float | None:
         wall, cpu = time.monotonic(), time.process_time()

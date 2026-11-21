@@ -74,7 +74,7 @@ def parse_status(doc: dict[str, Any]) -> tuple[CollectorSnapshot, QuoteInfo, Ext
     ValueError, for any document that is not a version-2 status document."""
     try:
         if doc["version"] != VERSION:
-            raise ValueError(f"unsupported status file version {doc['version']!r}")
+            raise ValueError(f"status file version {doc['version']!r} is from a different collector version")
         coins = [CoinSnapshot(*row) for row in doc["coins"]]
         snap = CollectorSnapshot(**{k: doc[k] for k in _SNAPSHOT_KEYS}, coins=coins)
         q = doc["quotes"]
@@ -86,8 +86,8 @@ def parse_status(doc: dict[str, Any]) -> tuple[CollectorSnapshot, QuoteInfo, Ext
                         tuple((str(t), int(level), str(msg)) for t, level, msg in doc.get("events") or ()),
                         int(doc.get("errors") or 0))
         return snap, QuoteInfo(stable_of, pair_of, dict(q["labels"])), extras
-    except (KeyError, TypeError, IndexError, AttributeError) as exc:
-        raise ValueError(f"not a collector status document: {exc!r}") from exc
+    except (KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
+        raise ValueError("not a collector status file") from exc
 
 
 def status_age_s(doc: dict[str, Any], now_s: float) -> float | None:
@@ -95,7 +95,7 @@ def status_age_s(doc: dict[str, Any], now_s: float) -> float | None:
     or not a finite number."""
     try:
         age = now_s - float(doc["written_at"]) / 1000
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
     return max(0.0, age) if math.isfinite(age) else None
 

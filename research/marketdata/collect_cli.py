@@ -34,7 +34,7 @@ from research.marketdata.dashboard import (
     EventBuffer, FOOTER_ROWS, HEADER_ROWS, RemoteFrame, TerminalDashboard, dashboard_supported,
     glyphs_for, render, windows_key,
 )
-from research.marketdata.inventory import InventoryView, load_inventory, print_plain, run_viewer
+from research.marketdata.inventory import InventoryView, make_loader, print_plain, run_viewer
 from research.marketdata.keepawake import keep_awake
 from research.marketdata import status_page
 from research.marketdata.stablecoins import NO_QUOTES, resolve_quotes
@@ -317,12 +317,11 @@ def add_inventory_parser(subparsers) -> None:
 
 def run_inventory(args) -> None:
     """Read-only overview of the market-data database; safe to run while a collector runs."""
-    session_factory = db.session_factory()
-    client = default_client()
+    loader = make_loader(db.database_url())
     if not dashboard_supported(sys.stdout):
-        print_plain(session_factory, client, sys.stdout)
+        print_plain(loader, sys.stdout)
         return
-    view = InventoryView(functools.partial(load_inventory, session_factory, client))
+    view = InventoryView(loader)
     try:
         run_viewer(view, stream=sys.stdout, key_source=windows_key,
                    size=lambda: tuple(shutil.get_terminal_size((120, 40))),
@@ -512,11 +511,9 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
                 guarded.append(data_dir)
         disk_guard = DiskGuard(guarded)
         if dashboard_supported(sys.stdout):
-            # "i" opens the data overview: its own session and API client, loaded only while open.
-            overview = InventoryView(functools.partial(
-                load_inventory, session_factory, default_client()))
-            ui = TerminalDashboard(console, visible=not args.no_dashboard, inventory=overview,
-                                   quotes=quotes)
+            # "i" opens the data overview: its own engine and API client, built when first opened.
+            ui = TerminalDashboard(console, visible=not args.no_dashboard, quotes=quotes,
+                                   inventory=InventoryView(make_loader(url)))
         collector_extra = {}
         status_path = getattr(args, "status_file", DEFAULT_STATUS_FILE)
         if status_path:   # written headless too: `watch` draws the same dashboard from this file
@@ -608,9 +605,9 @@ class StatusWatcher:
             try:
                 doc = json.loads(raw)
                 self._parsed, self._doc = parse_status(doc), doc
-            except ValueError:    # half-written, or not a status file: keep the last good frame
+            except ValueError as exc:    # half-written, or not a status file: keep the last good frame
                 if self._parsed is None:
-                    self._message = f"{self.path} is not a collector status file; waiting"
+                    self._message = f"{self.path}: {exc}; waiting"
         if self._parsed is None:
             return self._message
         return RemoteFrame(*self._parsed, status_age_s(self._doc, self._clock()))
@@ -673,34 +670,16 @@ def run_status_page(args, *, sleep: Callable[[float], None] = time.sleep,
     return 0
 
 
-def _overview_view(environ=None) -> InventoryView:
-    """InventoryView for the `i` key: reads MARKET_DATA_DATABASE_URL only when opened; without the
-    variable it shows a message instead of loading."""
-    url = (os.environ if environ is None else environ).get(db.MARKET_DB_ENV)
-    if not url:
-        def missing(**_kw):
-            raise RuntimeError(f"{db.MARKET_DB_ENV} is not set: no database overview here")
-        return InventoryView(missing)
-    built: dict = {}
-
-    def load(**kw):   # engine and API client are built on first use (nothing connects at startup)
-        if not built:
-            built["factory"] = db.session_factory(url)
-            built["client"] = default_client()
-        return load_inventory(built["factory"], built["client"], **kw)
-    return InventoryView(load)
-
-
+WATCH_POLL_S = 0.2
 _QUIT_KEYS = ("q", "Q", "\x1b", "\x03")
 
 
 def run_watch(args, *, stream=None, key_source: Callable[[], str | None] = windows_key,
               size: Callable[[], tuple[int, int]] | None = None,
-              source: Callable[[], "RemoteFrame | str"] | None = None, view: InventoryView | None = None,
-              poll_s: float = 0.2, redraw_interval_s: float = 1.0,
+              source: Callable[[], "RemoteFrame | str"] | None = None,
               sleep: Callable[[float], None] = time.sleep) -> int:
     """Draw the collector's dashboard from its status file until q/Esc/Ctrl+C. Keys are polled every
-    ``poll_s`` (0.2 s); the file is read and the screen redrawn about once a second. Not a terminal:
+    ``WATCH_POLL_S``; the file is read and the screen redrawn about once a second. Not a terminal:
     print one plain frame and return (exit code 1 if there is no readable status file)."""
     stream = stream or sys.stdout
     source = source or StatusWatcher(args.status_file or DEFAULT_STATUS_FILE)
@@ -725,12 +704,12 @@ def run_watch(args, *, stream=None, key_source: Callable[[], str | None] = windo
         return key
 
     dash = TerminalDashboard(None, stream=stream, key_source=keys, size=size,
-                             redraw_interval_s=redraw_interval_s, inventory=view if view is not None else _overview_view())
+                             inventory=InventoryView(make_loader(os.environ.get(db.MARKET_DB_ENV))))
     try:
         while not quit_requested:
             dash.tick(source)
             if not quit_requested:
-                sleep(poll_s)
+                sleep(WATCH_POLL_S)
     except KeyboardInterrupt:
         pass
     finally:

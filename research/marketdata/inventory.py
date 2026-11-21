@@ -2,15 +2,16 @@
 
 ``load_inventory`` reads coverage from the bookkeeping tables (fast: one row per subscription),
 the stablecoin each coin is priced in (Hyperliquid API, once), and exact bbo/trade row counts
-(a GROUP BY over the big tables: seconds on a large database). ``render_inventory`` is a pure
-function to screen lines: a table plus an hourly timeline per coin that scrolls sideways.
-``InventoryView`` holds the scroll position and loads on a background thread only when asked,
-so it costs nothing while closed. The dashboard opens it with ``i``; ``python -m research.cli
-inventory`` runs it on its own.
+(a GROUP BY over the big tables: seconds on a large database). ``render_inventory`` draws a table
+plus a timeline per coin that scrolls sideways. ``InventoryView`` loads on a background thread only
+when opened, so it costs nothing while closed. The dashboard opens it with ``i``;
+``python -m research.cli inventory`` runs it on its own.
 """
 
 from __future__ import annotations
 
+import functools
+import itertools
 import logging
 import threading
 import time
@@ -20,15 +21,19 @@ from typing import Any, Callable
 
 from sqlalchemy import func, select, text
 
+from research import db
+from research.data.hl_market_client import default_client
 from research.marketdata.coins import is_spot
 from research.marketdata.coverage import merge_intervals
+from research.marketdata.dashboard import (
+    ASCII_GLYPHS, BOLD, CYAN, DIM, ENTER_SCREEN, GREEN, LEAVE_SCREEN, RED, YELLOW, fit_line, paint, rule,
+)
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Trade
 from research.marketdata.stablecoins import StableMap, load_stablecoins
 
 logger = logging.getLogger(__name__)
 
 HOUR_MS = 3_600_000
-GREEN, YELLOW, RED, CYAN, BOLD, DIM = "32", "33", "31", "36", "1", "2"
 FULL_COVER = 0.9       # an hour at least this covered is drawn as collected
 
 
@@ -110,11 +115,10 @@ def load_counts(session, register_cancel: Callable[[Callable[[], None]], None] |
 def build_inventory(coverage, counts, stables: StableMap | None, now_ms: int) -> Inventory:
     """``stables`` None: the stablecoin lookup has not succeeded (perps show no stablecoin)."""
     coins = []
-    names = set(coverage) | set(counts.get("bbo", {})) | set(counts.get("trades", {}))
-    for name in sorted(names, key=lambda n: (is_spot(n), n.lower())):  # pairs last
-        kind, intervals = coverage.get(name, ("?", ()))
-        bbo = counts.get("bbo", {}).get(name) if counts else None
-        trades = counts.get("trades", {}).get(name) if counts else None
+    bbo_counts, trade_counts = counts.get("bbo", {}), counts.get("trades", {})
+    for name in sorted(set(coverage) | set(bbo_counts) | set(trade_counts), key=lambda n: (is_spot(n), n.lower())):
+        kind, intervals = coverage.get(name, ("?", ()))      # pairs sort last
+        bbo, trades = bbo_counts.get(name), trade_counts.get(name)
         lows = [x[1] for x in (bbo, trades) if x] or [i[0] for i in intervals[:1]]
         highs = [x[2] for x in (bbo, trades) if x] or [i[1] for i in intervals[-1:]]
         spot = is_spot(name)
@@ -152,11 +156,26 @@ def load_inventory(session_factory, client, *, now_ms: Callable[[], int] | None 
     return build_inventory(coverage, counts, fetched, clock()), fetched
 
 
+def make_loader(url: str | None) -> Callable[..., tuple[Inventory, StableMap | None]]:
+    """``load_inventory`` for the database at ``url``, with its engine and API client built on the
+    first call (nothing connects while the overview is closed). ``url`` None (variable unset): every
+    call raises, and the overview shows the message."""
+    @functools.cache
+    def connections():
+        return db.session_factory(url), default_client()
+
+    def load(**kw) -> tuple[Inventory, StableMap | None]:
+        if url is None:
+            raise RuntimeError(f"{db.MARKET_DB_ENV} is not set: no database overview here")
+        return load_inventory(*connections(), **kw)
+    return load
+
+
 # -- rendering ------------------------------------------------------------------------------------
 
-def _fmt_rows(n: int | None) -> str:
+def _fmt_rows(n: int | None, more: str) -> str:
     if n is None:
-        return "…"
+        return more
     if n >= 10_000_000:
         return f"{n / 1e6:.0f}M"
     if n >= 1_000_000:
@@ -192,10 +211,6 @@ def bucket_cells(intervals, first: int, n: int, bucket_ms: int) -> list[float]:
                 cells[b - first] += (hi - lo) / bucket_ms
             b += 1
     return cells
-
-
-def hour_cells(intervals, first_hour: int, n_hours: int) -> list[float]:
-    return bucket_cells(intervals, first_hour, n_hours, HOUR_MS)
 
 
 def _left_header(coins) -> str:
@@ -241,24 +256,21 @@ def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset
                      loading: bool = False, bucket_ms: int = HOUR_MS) -> tuple[list[str], int, int, int]:
     """Screen lines, the clamped (x_offset, y_offset) and the largest x_offset (in timeline cells
     of ``bucket_ms`` each). ``x_offset`` None = show the latest cells."""
-    from research.marketdata.dashboard import _line, _rule   # shared helpers; avoid an import cycle
-
+    sep, more = glyphs["sep"], glyphs["more"]
     lines: list[list[tuple[str, str]]] = []
     title = "data in the database"
     if loading:
-        title += " · loading…" if glyphs.get("sep") == "·" else " | loading..."
-    lines.append(_rule(title, width, CYAN))
+        title += f" {sep} loading{more}"
+    lines.append(rule(title, width, CYAN))
     if inv is None:
-        lines.append([(" loading coverage…" if glyphs.get("sep") == "·" else " loading coverage...", DIM)])
-        return [*status, *[_line(s, width, color) for s in lines]], 0, 0, 0
+        lines.append([(f" loading coverage{more}", DIM)])
+        return [*status, *[fit_line(s, width, color) for s in lines]], 0, 0, 0
     if inv.error:
         lines.append([(f" could not load: {inv.error}", RED)])
     coins = inv.coins
     total_bbo = sum(c.bbo_rows or 0 for c in coins)
     total_trades = sum(c.trade_rows or 0 for c in coins)
-    counts = f"{total_bbo:,} bbo rows · {total_trades:,} trades" if inv.counted else "counting rows…"
-    if glyphs.get("sep") != "·":
-        counts = counts.replace("·", "|").replace("…", "...")
+    counts = f"{total_bbo:,} bbo rows {sep} {total_trades:,} trades" if inv.counted else f"counting rows{more}"
     lines.append([(f" {len(coins)} coins   {counts}   as of {_fmt_time(inv.loaded_ms)} UTC", "")])
 
     name_w = max([len(c.label or c.coin) for c in coins] + [4])
@@ -276,31 +288,26 @@ def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset
     y = max(0, min(y_offset, max(0, len(coins) - page)))
     for c in coins[y: y + page]:
         kind = {"perpetual": "native", "hip3": "hip3"}.get(c.asset_type, c.asset_type)[:6]
-        row = (f" {(c.label or c.coin):<{name_w}} {kind:<6} {(c.stablecoin or '-'):<6} {_fmt_rows(c.bbo_rows):>7} "
-               f"{_fmt_rows(c.trade_rows):>7} {_fmt_time(c.first_ms):<11} {_fmt_time(c.last_ms):<11} "
+        row = (f" {(c.label or c.coin):<{name_w}} {kind:<6} {(c.stablecoin or '-'):<6} {_fmt_rows(c.bbo_rows, more):>7} "
+               f"{_fmt_rows(c.trade_rows, more):>7} {_fmt_time(c.first_ms):<11} {_fmt_time(c.last_ms):<11} "
                f"{_fmt_hours(c.covered_ms):>7} {c.gaps:>4} ")
         segs = [(row, "")]
         cells = bucket_cells(c.intervals, first + x, shown, bucket_ms)
         lo = c.intervals[0][0] // bucket_ms if c.intervals else None
         hi = (c.intervals[-1][1] - 1) // bucket_ms if c.intervals else None   # end is exclusive
-        run_style, run = None, []
+        drawn = []
         for k, frac in enumerate(cells):
             hour = first + x + k
             if frac >= FULL_COVER:
-                ch, style = glyphs["full"], GREEN
+                drawn.append((glyphs["full"], GREEN))
             elif frac > 0:
-                ch, style = glyphs["half"], YELLOW
+                drawn.append((glyphs["half"], YELLOW))
             elif lo is not None and lo <= hour <= hi:
-                ch, style = glyphs["gap"], RED
+                drawn.append((glyphs["gap"], RED))
             else:
-                ch, style = " ", ""
-            if style != run_style and run:
-                segs.append(("".join(run), run_style or ""))
-                run = []
-            run_style = style
-            run.append(ch)
-        if run:
-            segs.append(("".join(run), run_style or ""))
+                drawn.append((" ", ""))
+        segs.extend(("".join(ch for ch, _ in run), style)
+                    for style, run in itertools.groupby(drawn, key=lambda cell: cell[1]))
         lines.append(segs)
     pos = f" coins {y + 1}-{min(len(coins), y + page)} of {len(coins)}" if len(coins) > page else ""
     zoom = dict(ZOOMS).get(bucket_ms, f"{bucket_ms // 1000}s")
@@ -309,7 +316,7 @@ def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset
     keys = (f" [i] back   [r] refresh   [{glyphs['updown']}] coins   [{glyphs['leftright']}] time   [+/-] zoom"
             f"   {glyphs['full']} collected  {glyphs['half']} partial  {glyphs['gap']} gap")
     lines.append([(keys, DIM)])
-    return [*status, *[_line(s, width, color) for s in lines]], x, y, max_x
+    return [*status, *[fit_line(s, width, color) for s in lines]], x, y, max_x
 
 
 # -- the view ---------------------------------------------------------------------------------------
@@ -317,7 +324,7 @@ def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset
 @dataclass
 class InventoryView:
     """Scroll state plus an on-demand background loader. Nothing runs until ``open()``."""
-    loader: Callable[..., tuple[Inventory, StableMap | None]]
+    loader: Callable[..., tuple[Inventory, StableMap | None]]   # see make_loader
     inventory: Inventory | None = None
     loading: bool = False
     x_offset: int | None = None       # None: follow the latest hours
@@ -444,7 +451,7 @@ def run_viewer(view: InventoryView, *, stream, key_source: Callable[[], str | No
                poll_s: float = 0.1, sleep: Callable[[float], Any] = time.sleep) -> None:
     """Full-screen overview on its own (no collector): q, Esc or i quits."""
     view.open()
-    stream.write("\x1b[?1049h\x1b[?25l")
+    stream.write(ENTER_SCREEN)
     seen, last_size = -1, None
     try:
         while True:
@@ -459,19 +466,18 @@ def run_viewer(view: InventoryView, *, stream, key_source: Callable[[], str | No
                 seen, last_size = view.version, current
                 width, height = current
                 lines = view.render(width=max(40, width - 1), height=height, glyphs=glyphs, color=color)
-                stream.write("\x1b[H" + "\x1b[K\n".join(lines) + "\x1b[K\x1b[J")
+                stream.write(paint(lines))
                 stream.flush()
             sleep(poll_s)
     finally:
         view.close()
-        stream.write("\x1b[?25h\x1b[?1049l")
+        stream.write(LEAVE_SCREEN)
         stream.flush()
 
 
-def print_plain(session_factory, client, stream, width: int = 160) -> None:
+def print_plain(loader: Callable[..., tuple[Inventory, StableMap | None]], stream, width: int = 160) -> None:
     """Non-interactive output (e.g. redirected to a file): load once, print the table, no colour."""
-    from research.marketdata.dashboard import ASCII_GLYPHS
-    inv, _ = load_inventory(session_factory, client)
+    inv, _ = loader()
     lines, *_ = render_inventory(inv, width=width, height=10_000, x_offset=None, y_offset=0,
                                  glyphs=ASCII_GLYPHS, color=False,
                                  bucket_ms=ZOOMS[auto_zoom(inv, width)][0])

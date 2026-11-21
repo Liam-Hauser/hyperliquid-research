@@ -5,9 +5,7 @@ import re
 
 from _fakes import Keys, make_snap
 from research.marketdata.collector import CoinSnapshot
-from research.marketdata.dashboard import (
-    EventBuffer, Extras, TerminalDashboard, fmt_duration, fmt_price, render,
-)
+from research.marketdata.dashboard import EventBuffer, Extras, TerminalDashboard, render
 
 PX = 10**8
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -32,13 +30,6 @@ def plain(lines):
     return [ANSI.sub("", line) for line in lines]
 
 
-def test_formatting_helpers():
-    assert [fmt_duration(s) for s in (0, 41, 125, 11_520)] == ["0s", "41s", "2m05s", "3h12m"]
-    assert fmt_price(None) == "-"
-    assert fmt_price(73748 * PX) == "73748"
-    assert fmt_price(7_110_000) == "0.0711"
-
-
 def test_render_shows_state_progress_coins_and_summary():
     lines = plain(render(snap(), Extras(), width=110, color=False, rates={"BTC": 11.2}))
     text = "\n".join(lines)
@@ -47,7 +38,7 @@ def test_render_shows_state_progress_coins_and_summary():
     assert "● connected 1h00m" in text and "outages 0" in text
     assert "written 1,204,331 bbo · 98,412 trades" in text
     btc = next(line for line in lines if " BTC " in line)
-    assert "73748" in btc and "73749" in btc and "0.1bp" in btc and "11.2" in btc and "5,000" in btc
+    assert "73748" in btc and "73749" in btc and " 0.1 " in btc and "11.2" in btc and "5,000" in btc
     crwd = next(line for line in lines if "para:CRWD" in line)
     assert "41m00s" in crwd                       # quiet coin: last message 41 min ago
     assert "0 errors · 0 outages · 1h00m" in lines[-2]
@@ -119,25 +110,25 @@ def test_driver_draws_mutes_console_toggles_and_restores():
     keys = Keys()
     dash = TerminalDashboard(console, stream=out, key_source=keys, size=lambda: (110, 40),
                              redraw_interval_s=0)
-    dash.tick(snap())
+    dash.tick(lambda: snap())
     assert "\x1b[?1049h" in out.getvalue() and "RUNNING" in out.getvalue()
     assert console.level > logging.CRITICAL                       # console muted while shown
 
     logging.getLogger("research.test").warning("websocket dropped")
     _reset(out)
-    dash.tick(snap())
+    dash.tick(lambda: snap())
     assert "websocket dropped" in out.getvalue()
 
     keys.keys.append("d")                                        # hide: nothing drawn afterwards
     _reset(out)
-    dash.tick(snap())
+    dash.tick(lambda: snap())
     assert "\x1b[?1049l" in out.getvalue() and console.level == logging.INFO
     _reset(out)
-    dash.tick(snap())
+    dash.tick(lambda: snap())
     assert out.getvalue() == ""
 
     keys.keys.append("D")                                        # show again
-    dash.tick(snap())
+    dash.tick(lambda: snap())
     assert "RUNNING" in out.getvalue()
     dash.close()
     dash.close()                                                 # idempotent
@@ -145,7 +136,7 @@ def test_driver_draws_mutes_console_toggles_and_restores():
     assert out.getvalue().endswith("\x1b[?25h\x1b[?1049l")
     assert not any(isinstance(h, EventBuffer) for h in logging.getLogger().handlers)
     _reset(out)
-    dash.tick(snap())                                            # ticks after close draw nothing
+    dash.tick(lambda: snap())                                            # ticks after close draw nothing
     assert out.getvalue() == ""
 
 
@@ -155,22 +146,26 @@ def test_driver_hidden_from_start_draws_nothing_and_survives_broken_stream():
             raise OSError("console gone")
 
     hidden = TerminalDashboard(None, stream=io.StringIO(), key_source=Keys(), visible=False)
-    hidden.tick(snap())
+    hidden.tick(lambda: snap())
     assert hidden._stream.getvalue() == ""
     hidden.close()
     broken = TerminalDashboard(None, stream=Broken(), key_source=Keys(), size=lambda: (80, 30))
-    broken.tick(snap())                                          # write fails silently
+    broken.tick(lambda: snap())                                          # write fails silently
     broken.close()
 
 
-def test_driver_bbo_rate_from_consecutive_snapshots(monkeypatch):
-    import research.marketdata.dashboard as d
-    dash = TerminalDashboard(None, stream=io.StringIO(), key_source=Keys(), visible=False)
-    clock = iter([0.0, 2.0])
-    monkeypatch.setattr(d.time, "monotonic", lambda: next(clock))
-    assert dash._rates(snap()) == {}
-    later = snap(coins=[CoinSnapshot("BTC", None, None, 5_020, 0, None)])
-    assert dash._rates(later)["BTC"] == 10.0
+def test_driver_shows_bbo_rate_from_consecutive_snapshots():
+    out = io.StringIO()
+    dash = TerminalDashboard(None, stream=out, key_source=Keys(), size=lambda: (110, 40), redraw_interval_s=0)
+    first = snap()
+    later = snap(now_ms=first.now_ms + 2_000, coins=[CoinSnapshot("BTC", 73748 * PX, 73749 * PX, 5_040, 0, None)])
+    btc_line = lambda: next(l for l in ANSI.sub("", out.getvalue()).splitlines() if " BTC " in l)
+    dash.tick(lambda: first)
+    assert " 0.0 " not in btc_line()                  # one snapshot: no rate yet, not zero
+    _reset(out)
+    dash.tick(lambda: later)                          # 40 bbo in 2 s of the snapshots' own clock
+    assert " 20.0 " in btc_line()
+    dash.close()
 
 
 def test_ascii_fallback_when_the_terminal_encoding_lacks_the_glyphs():
@@ -188,7 +183,7 @@ def test_ascii_fallback_when_the_terminal_encoding_lacks_the_glyphs():
     "\n".join(lines).encode("cp1252")                          # every character is encodable
     out = Cp1252()
     dash = TerminalDashboard(None, stream=out, key_source=Keys(), size=lambda: (110, 40))
-    dash.tick(snap())
+    dash.tick(lambda: snap())
     dash.close()
     assert "hl collector | run 12 | RUNNING" in ANSI.sub("", out.getvalue())
 
@@ -215,7 +210,7 @@ def test_close_restores_console_even_if_interrupted_mid_write():
     console = logging.StreamHandler(io.StringIO())
     console.setLevel(logging.INFO)
     dash = TerminalDashboard(console, stream=out, key_source=Keys(), size=lambda: (110, 40))
-    dash.tick(snap())
+    dash.tick(lambda: snap())
     out.armed = True
     try:
         dash.close()
@@ -277,26 +272,26 @@ def test_driver_scrolls_on_keys_and_redraws_at_once(monkeypatch):
     def frame():
         return ANSI.sub("", out.getvalue().split("\x1b[H")[-1])
 
-    dash.tick(s)
+    dash.tick(lambda: s)
     assert "coins 1-" in frame()
     _reset(out)
-    dash.tick(s)                                   # same second, no key: nothing redrawn
+    dash.tick(lambda: s)                                   # same second, no key: nothing redrawn
     assert out.getvalue() == ""
     keys.keys += ["down", "j"]
-    dash.tick(s)                                   # key: redrawn immediately
+    dash.tick(lambda: s)                                   # key: redrawn immediately
     assert f"coins 3-{2 + page} of 100" in frame()
     keys.keys += ["pgdn"]
-    dash.tick(s)
+    dash.tick(lambda: s)
     assert f"coins {3 + page}-" in frame()
     keys.keys += ["end"]
-    dash.tick(s)
+    dash.tick(lambda: s)
     assert f"-100 of 100" in frame()
     keys.keys += ["home", "up", "k"]
-    dash.tick(s)
+    dash.tick(lambda: s)
     assert "coins 1-" in frame()
     _reset(out)
     clock[0] += 1.0                                 # a second later: regular redraw
-    dash.tick(s)
+    dash.tick(lambda: s)
     assert "coins 1-" in frame()
     dash.close()
 
@@ -332,7 +327,7 @@ def test_non_usdc_coins_show_their_stablecoin_and_a_usdc_converted_mid():
     ]
     lines = plain(render(snap(coins=coins), Extras(), width=160, color=False, quotes=quotes))
     head = next(line for line in lines if "mid USDC" in line)
-    assert "stable" in head
+    assert "stable" in head and "spread bp" in head
     gold = next(line for line in lines if "flx:GOLD" in line)
     assert "USDH" in gold and "2001 " in gold and "1990.995" in gold        # 2001 x 0.995
     btc = next(line for line in lines if " BTC " in line)
@@ -374,3 +369,13 @@ def test_disk_free_is_shown_yellow_below_20_red_below_5_and_absent_when_unknown(
     assert "disk 12 GB free" in ANSI.sub("", warn) and "\x1b[33mdisk 12 GB free" in warn.replace("   ", "")
     low = disk_line(disk_free_gb=3.2)
     assert "disk 3 GB free" in ANSI.sub("", low) and "\x1b[31m" in low
+
+
+def test_screen_helpers_are_the_one_definition_of_entering_leaving_and_painting():
+    from research.marketdata.dashboard import ENTER_SCREEN, LEAVE_SCREEN, paint
+    assert paint(["a", "b"]) == "\x1b[H" + "a\x1b[K\nb\x1b[K\x1b[J"
+    out = io.StringIO()
+    dash = TerminalDashboard(None, stream=out, key_source=Keys(), size=lambda: (110, 40))
+    dash.tick(lambda: snap())
+    dash.close()
+    assert out.getvalue().startswith(ENTER_SCREEN) and out.getvalue().endswith(LEAVE_SCREEN)
