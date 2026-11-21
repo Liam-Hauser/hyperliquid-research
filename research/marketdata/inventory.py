@@ -156,16 +156,17 @@ def load_inventory(session_factory, client, *, now_ms: Callable[[], int] | None 
     return build_inventory(coverage, counts, fetched, clock()), fetched
 
 
-def make_loader(url: str | None) -> Callable[..., tuple[Inventory, StableMap | None]]:
-    """``load_inventory`` for the database at ``url``, with its engine and API client built on the
-    first call (nothing connects while the overview is closed). ``url`` None (variable unset): every
-    call raises, and the overview shows the message."""
+def make_loader(url: str | None, connect_args: dict | None = None
+                ) -> Callable[..., tuple[Inventory, StableMap | None]]:
+    """``load_inventory`` for the database at ``url`` (``connect_args`` go to the engine), with its
+    engine and API client built on the first call (nothing connects while the overview is closed).
+    ``url`` None or empty (variable unset): every call raises, and the overview shows the message."""
     @functools.cache
     def connections():
-        return db.session_factory(url), default_client()
+        return db.session_factory(url, connect_args=connect_args or {}), default_client()
 
     def load(**kw) -> tuple[Inventory, StableMap | None]:
-        if url is None:
+        if not url:
             raise RuntimeError(f"{db.MARKET_DB_ENV} is not set: no database overview here")
         return load_inventory(*connections(), **kw)
     return load

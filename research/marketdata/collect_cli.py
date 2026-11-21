@@ -317,7 +317,7 @@ def add_inventory_parser(subparsers) -> None:
 
 def run_inventory(args) -> None:
     """Read-only overview of the market-data database; safe to run while a collector runs."""
-    loader = make_loader(db.database_url())
+    loader = make_loader(db.database_url(), dict(DB_CONNECT_ARGS))
     if not dashboard_supported(sys.stdout):
         print_plain(loader, sys.stdout)
         return
@@ -513,7 +513,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
         if dashboard_supported(sys.stdout):
             # "i" opens the data overview: its own engine and API client, built when first opened.
             ui = TerminalDashboard(console, visible=not args.no_dashboard, quotes=quotes,
-                                   inventory=InventoryView(make_loader(url)))
+                                   inventory=InventoryView(make_loader(url, dict(DB_CONNECT_ARGS))))
         collector_extra = {}
         status_path = getattr(args, "status_file", DEFAULT_STATUS_FILE)
         if status_path:   # written headless too: `watch` draws the same dashboard from this file
@@ -704,7 +704,7 @@ def run_watch(args, *, stream=None, key_source: Callable[[], str | None] = windo
         return key
 
     dash = TerminalDashboard(None, stream=stream, key_source=keys, size=size,
-                             inventory=InventoryView(make_loader(os.environ.get(db.MARKET_DB_ENV))))
+                             inventory=InventoryView(make_loader(os.environ.get(db.MARKET_DB_ENV), dict(DB_CONNECT_ARGS))))
     try:
         while not quit_requested:
             dash.tick(source)

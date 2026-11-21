@@ -31,9 +31,10 @@ def test_bucket_cells_fractions():
 
 
 def test_make_loader_without_a_url_says_so_when_called_not_when_made():
+    for unset in (None, ""):                           # "" is a set-but-empty variable
+        with pytest.raises(RuntimeError, match="MARKET_DATA_DATABASE_URL is not set: no database overview here"):
+            make_loader(unset)()
     loader = make_loader(None)
-    with pytest.raises(RuntimeError, match="MARKET_DATA_DATABASE_URL is not set: no database overview here"):
-        loader()
     view = InventoryView(loader)                       # the view shows it as its error line
     view.open()
     view._thread.join(5)
@@ -42,13 +43,15 @@ def test_make_loader_without_a_url_says_so_when_called_not_when_made():
 
 def test_make_loader_builds_the_engine_and_the_api_client_on_first_use_only():
     url = "postgresql://u:p@localhost/hl_general"
-    with patch("research.marketdata.inventory.db") as db,             patch("research.marketdata.inventory.default_client") as client,             patch("research.marketdata.inventory.load_inventory", return_value=("inv", None)) as load:
-        loader = make_loader(url)
+    with patch("research.marketdata.inventory.db") as db, \
+            patch("research.marketdata.inventory.default_client") as client, \
+            patch("research.marketdata.inventory.load_inventory", return_value=("inv", None)) as load:
+        loader = make_loader(url, {"connect_timeout": 10})
         db.session_factory.assert_not_called()
         client.assert_not_called()
         assert loader(stablecoins=None) == ("inv", None)
         loader()
-    db.session_factory.assert_called_once_with(url)
+    db.session_factory.assert_called_once_with(url, connect_args={"connect_timeout": 10})
     client.assert_called_once_with()
     assert load.call_count == 2
     assert load.call_args_list[0].args == (db.session_factory.return_value, client.return_value)

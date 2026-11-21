@@ -507,7 +507,7 @@ def test_the_i_key_opens_the_overview_in_watch_and_q_still_quits(tmp_path, monke
     monkeypatch.setenv("MARKET_DATA_DATABASE_URL", "postgresql://u:p@localhost/hl_general")
     urls = []
 
-    def fake_make_loader(url):
+    def fake_make_loader(url, connect_args):
         urls.append(url)
 
         def load(**_kw):
