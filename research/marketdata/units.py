@@ -19,6 +19,7 @@ import numpy as np
 
 PX_SCALE = 10**8
 SZ_SCALE = 10**8
+INT64_MAX = 2**63 - 1       # the BigInteger columns' limit: a larger value could only be quarantined by the writer
 
 # Every fixed-point column of the bbo and trades tables and the scale it is stored at.
 SCALES: dict[str, int] = {
@@ -34,24 +35,26 @@ FLOAT_NOISE_REL = Decimal("1e-14")
 
 
 # One shared context (a per-call localcontext() costs ~1 us). Inexact is trapped so a long input is
-# never silently rounded; Emax 18 makes anything beyond int64 at 1e-8 (e.g. "1e400") overflow.
+# never silently rounded; Emax 18 stops absurd exponents (e.g. "1e400") early, the int64 check below the rest.
 _CTX = Context(prec=28, Emax=18, traps=[Inexact, InvalidOperation, DivisionByZero, Overflow])
 
 
 def to_fixed(value: str | int, scale: int = PX_SCALE) -> int:
     """Convert a wire value (decimal string or int) to an exact integer at ``scale``.
     Raises ValueError if it is not exactly representable (NaN, infinity and overflow included)."""
-    if scale == 10**8 and type(value) is str:   # plain "123.45" (the wire form): no Decimal needed
+    if scale == PX_SCALE and type(value) is str:   # plain "123.45" (the wire form): no Decimal needed
         whole, _, frac = value.partition(".")
         if whole.isdecimal() and len(whole) < 12 and len(frac) <= 8 and (frac.isdecimal() or not frac):
-            return int(whole + frac.ljust(8, "0"))
+            fixed = int(whole + frac.ljust(8, "0"))
+            if fixed <= INT64_MAX:      # 11 whole digits can pass 2**63 at 1e-8
+                return fixed
     try:
         scaled = _CTX.multiply(Decimal(value), scale)
-        if not scaled % 1:          # (NaN is truthy; infinity raises)
+        if not scaled % 1 and abs(scaled) <= INT64_MAX:     # (NaN is truthy; infinity raises)
             return int(scaled)
     except ArithmeticError:
         pass
-    raise ValueError(f"{value!r} is not exactly representable at scale {scale}")
+    raise ValueError(f"{value!r} is not exactly representable at scale {scale} within 64 bits")
 
 
 @dataclass(frozen=True)
@@ -94,8 +97,8 @@ def on_grid(value: str, scale: int, grid: Grid | None, kind: Literal["px", "sz"]
     if fixed is not None and (grid is None or fixed % _step(fixed, scale, grid, kind) == 0):
         return fixed, "exact"
     exact = Decimal(value) * scale      # off the grid or finer than the storage scale: the slow path
-    if not exact.is_finite():
-        raise ValueError(f"{value!r} is not a finite number")
+    if not exact.is_finite() or abs(exact) > INT64_MAX:
+        raise ValueError(f"{value!r} is not a finite number that fits 64 bits at scale {scale}")
     steps = (1,) if grid is None else (_step(int(exact.to_integral_value()), scale, grid, kind), 1)
     for verdict, step in zip(("snapped", "off_grid"), steps):
         if (snapped := _snap(exact, step)) is not None:

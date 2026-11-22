@@ -35,8 +35,21 @@ def test_from_fixed():
 
 def test_to_fixed_rejects_non_finite_and_out_of_range():
     for bad in ("nan", "sNaN", "Infinity", "1e400", "abc", "100000000000", "1.123456789", "²", "-1.5x"):
-        with pytest.raises((ValueError, ArithmeticError)):
+        with pytest.raises(ValueError):
             to_fixed(bad)
+
+
+def test_nothing_beyond_int64_is_converted_on_any_path():
+    top = "92233720368.54775807"                     # 2**63 - 1 at 1e-8
+    assert to_fixed(top) == 2**63 - 1 and on_grid(top, PX_SCALE, None, "px") == (2**63 - 1, "exact")
+    for bad in ("92233720368.54775808", "99999999999.5", "-99999999999.5", "1e400", "-1e400", "9.3e18"):
+        with pytest.raises(ValueError):
+            to_fixed(bad)
+        for grid in (None, Grid(2, False)):          # the fast and the slow path of on_grid
+            with pytest.raises(ValueError):
+                on_grid(bad, PX_SCALE, grid, "px")
+    with pytest.raises(ValueError):
+        on_grid("92233720368.547758079", PX_SCALE, None, "px")     # off the storage grid and beyond int64
 
 
 SZ1 = Grid(sz_decimals=1, spot=False)
