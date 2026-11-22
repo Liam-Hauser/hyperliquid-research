@@ -77,6 +77,7 @@ def last_activity(session: Session, conns: list[Connection], now_ms: int, *,
         except _BudgetSpent:
             cut_short += 1
         last[conn.id] = min(latest, max(now_ms, conn.init_time))
+    session.execute(text("SET LOCAL statement_timeout = DEFAULT"))   # not for the caller's later reads
     if cut_short:
         logger.warning("looking up the last stored rows took over the %g s budget: %d of %d connection(s) end at "
                        "their init_time (or the last row found before the budget ran out)",

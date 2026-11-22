@@ -1,8 +1,11 @@
 """Coverage intervals, gaps and run/range scoping (unit tests, plus hl_general_test for the scoping)."""
 import pytest
+from sqlalchemy import text
 from test_export import PX, T0, _seed_with_crashed_middle_run
 
-from research.marketdata.coverage import gaps, merge_intervals, scope_range, scope_run, subscription_intervals
+from research.marketdata.coverage import (
+    gaps, last_activity, merge_intervals, scope_range, scope_run, subscription_intervals,
+)
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run
 
 MIN = 60_000
@@ -105,3 +108,18 @@ def test_a_run_with_an_open_connection_and_fresh_data_is_live_and_its_subscripti
 def test_scoping_a_missing_run_is_a_clear_error(md_session):
     with pytest.raises(ValueError, match="run 999999 does not exist"):
         scope_run(md_session, 999_999, T0)
+
+
+def test_looking_up_last_rows_does_not_leave_its_statement_timeout_on_the_session(md_session):
+    """last_activity bounds its own lookups; a later read in the same transaction must not inherit that limit."""
+    run = Run(kind="collector", init_time=T0)
+    md_session.add(run)
+    md_session.flush()
+    conn = Connection(run_id=run.id, init_time=T0)
+    md_session.add(conn)
+    md_session.commit()
+    before = md_session.scalar(text("SHOW statement_timeout"))
+    assert last_activity(md_session, [conn], T0 + MIN) == {conn.id: T0}
+    assert md_session.scalar(text("SHOW statement_timeout")) == before
+    scope_range(md_session, T0, T0 + MIN, T0 + MIN)                         # the same through the public scoping
+    assert md_session.scalar(text("SHOW statement_timeout")) == before

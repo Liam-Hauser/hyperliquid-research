@@ -239,9 +239,9 @@ class _ScriptedSession:
 
     def execute(self, stmt):
         import re
-        self.tick()
-        if not hasattr(stmt, "compile") or "SET LOCAL" in str(stmt):
+        if not hasattr(stmt, "compile") or "SET LOCAL" in str(stmt):     # session settings are not lookups
             return None
+        self.tick()
         from sqlalchemy.dialects import postgresql
         sql = str(stmt.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
         table, lo = re.search(r"(\w+)\.server_time >= (-?\d+)", sql).groups()
