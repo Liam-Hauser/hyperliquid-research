@@ -79,3 +79,17 @@ def test_unreadable_path_is_ignored_and_all_unreadable_is_ok(guard_with):
 def test_default_free_gb(tmp_path):
     assert default_free_gb(tmp_path) > 0
     assert default_free_gb(tmp_path / "missing") is None
+
+
+def test_a_configured_stop_level_moves_the_warn_level_to_four_times_it(monkeypatch):
+    free = {"a": 30.0}
+    monkeypatch.setattr(diskguard, "default_free_gb", lambda p: free["a"])
+    guard = DiskGuard([Path("a")], stop_gb=25.0)
+    assert (guard.stop_gb, guard.warn_gb) == (25.0, 100.0)
+    assert guard.check() == "warn"
+    free["a"] = 24.0
+    assert guard.check() == "stop"
+    free["a"] = 120.0
+    assert guard.check() == "ok"
+    default = DiskGuard([Path("a")])
+    assert (default.stop_gb, default.warn_gb) == (diskguard.STOP_GB, diskguard.WARN_GB)

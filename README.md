@@ -150,7 +150,8 @@ machine without silent gaps or silent data loss. The behaviour that matters over
   it resumes, not every status tick. The per-minute status line also records the collector's CPU and memory.
 - Disk guard: every status tick the free space of the log drive (and of Postgres' data drive when the database is
   local) is checked. Below 20 GB: a WARNING and a mark on the dashboard; below 5 GB: an ERROR and a clean shutdown
-  (exit code 4, `end_reason = 'shutdown'`), because a full disk can corrupt Postgres.
+  (exit code 4, `end_reason = 'shutdown'`), because a full disk can corrupt Postgres. `--min-free-gb GB` moves the
+  stop level (the warning moves to four times it), e.g. on a disk shared with another program's database.
 - Bounded memory during a database outage: the writer's queue is capped at 1,000,000 rows; beyond it the oldest
   queued rows are appended to `logs/unwritten_<stamp>.jsonl` (reload with `reload_jsonl`), one ERROR per episode.
   Rows are never dropped.
@@ -232,6 +233,19 @@ else from the earliest run's log.
 
 A run a crash left open is closed at the next `collect` start (ended at its last stored row, never at the
 next run's start); an export of a still-unclosed older run derives the same end and says so in the README.
+
+**Copying the whole database** to another machine (PostgreSQL 17 + TimescaleDB 2.21.x, `pg_dump`/`pg_restore`
+installed; found on PATH or under `C:\Program Files\PostgreSQL\<major>\bin`):
+
+```
+python -m research.cli backup --out E:\backups          # reads the database only; E:\backups\hl_general_<UTC time>.dump
+python -m research.cli restore --from E:\backups\hl_general_2026-11-22T1830Z.dump   # on the other machine
+```
+
+`backup` works while a collector runs (one consistent snapshot), refuses to start when the drive has less than 1.5x
+the database size free, and only names the file after reading it back. `restore` goes into the empty database
+`MARKET_DATA_DATABASE_URL` names (`createdb` it first), refuses one that already holds runs unless `--replace` (which
+drops everything in it), and never restores into a test or other-system database.
 
 **Resource use** (measured 2026-11-12 on this laptop):
 

@@ -12,6 +12,10 @@ from sqlalchemy.orm import Session, sessionmaker
 load_dotenv()  # at import, so a test that unsets a variable it needs stays unset
 
 MARKET_DB_ENV = "MARKET_DATA_DATABASE_URL"
+# Databases that belong to other systems or are test databases: never collect or restore into these.
+DENIED_DATABASES = frozenset({
+    "mm_test", "mm_test_pytest", "research_test", "perp_pairs", "perp_pairs_test", "hl_general_test",
+})
 # Engine settings for every long-lived market-data connection: fail a connect within 10 s and notice a
 # dead server through TCP keepalives (~60 s) instead of hanging on a half-open socket. No
 # statement_timeout: a large batch insert must never be cut off.

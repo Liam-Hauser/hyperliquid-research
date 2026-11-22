@@ -54,7 +54,7 @@ def test_backfill_subcommand_parses_dates():
 def test_main_dispatches_every_command_via_func():
     subcommands = next(a for a in build_arg_parser()._actions if isinstance(a, argparse._SubParsersAction))
     assert set(subcommands.choices) == {"backfill", "run", "sweep", "screen", "collect", "export", "inventory",
-                                        "watch", "status-page"}
+                                        "watch", "status-page", "backup", "restore"}
     for name, sub in subcommands.choices.items():
         assert callable(sub.get_default("func")), name
 

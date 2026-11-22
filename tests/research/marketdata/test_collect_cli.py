@@ -501,3 +501,18 @@ def test_console_log_only_when_stderr_is_a_terminal(patched, monkeypatch, tty):
         main(["collect", "--coins", "BTC", "--hours", "1"])
     assert len(seen["console"]) == (1 if tty else 0)
     assert len(list(Path("logs").glob("collect_*.log"))) == 1   # the file log is always there
+
+
+@pytest.mark.parametrize("flags, stop_gb", [([], 5.0), (["--min-free-gb", "25"], 25.0)])
+def test_min_free_gb_sets_the_disk_guards_stop_level(patched, monkeypatch, db_url, flags, stop_gb):
+    monkeypatch.setattr("research.marketdata.collect_cli._postgres_data_dir", lambda engine: None)
+    with patch("research.db.create_engine"):
+        main(["collect", "--coins", "BTC", "--hours", "1", *flags])
+    assert patched.call_args.kwargs["disk_guard"].stop_gb == stop_gb
+
+
+@pytest.mark.parametrize("value", ["0", "-3", "nan", "abc"])
+def test_min_free_gb_must_be_a_positive_number(db_url, value, capsys):
+    with pytest.raises(SystemExit):
+        main(["collect", "--coins", "BTC", "--hours", "1", "--min-free-gb", value])
+    assert "--min-free-gb" in capsys.readouterr().err

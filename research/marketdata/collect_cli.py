@@ -26,7 +26,7 @@ from research.data.hl_market_client import default_client
 from research.marketdata.coins import dex_of
 from research.marketdata.collector import MarketDataCollector
 from research.marketdata.dashboard import EventBuffer, TerminalDashboard, dashboard_supported
-from research.marketdata.diskguard import DiskGuard
+from research.marketdata.diskguard import STOP_GB, DiskGuard
 from research.marketdata.inventory import InventoryView, make_loader
 from research.marketdata.keepawake import keep_awake
 from research.marketdata.stablecoins import NO_QUOTES, resolve_quotes
@@ -37,10 +37,6 @@ from research.marketdata.selection import SelectionRow, read_selection, write_se
 from research.marketdata.universe import UNIVERSES, CoinVolume, list_perp_volumes, select_volume_ladder
 from research.marketdata.writer import BatchWriter
 
-# Databases that belong to other systems or are test databases: never collect into these.
-DENIED_DATABASES = frozenset({
-    "mm_test", "mm_test_pytest", "research_test", "perp_pairs", "perp_pairs_test", "hl_general_test",
-})
 MAX_HOURS = 744.0        # sanity cap on a run's length (--hours or --until): 31 days
 EXIT_CONFIG_ERROR = 3    # needs a person: the supervisor waits 15 min, then retries
 EXIT_DISK_LOW = 4        # the disk guard stopped the run cleanly: the supervisor waits 15 min, then retries
@@ -181,6 +177,9 @@ def add_collect_parser(subparsers) -> None:
     when.add_argument("--until", type=utc_time, metavar="YYYY-MM-DDTHH:MM",
                       help="collect until this time (UTC unless it has an offset); a restart with the same "
                            "--until continues to the same end")
+    p.add_argument("--min-free-gb", type=number(float, lo=0, lo_open=True), default=STOP_GB, metavar="GB",
+                   help=f"stop the run cleanly when a guarded drive has less free space (default {STOP_GB:g}; "
+                        "warns below four times this): raise it on a disk shared with other programs")
     p.add_argument("--channels", type=csv_list(DATA_CHANNELS, "channels"), default=list(DATA_CHANNELS),
                    help=f"subset of {','.join(DATA_CHANNELS)} (default all)")
     p.add_argument("--selection-file", type=Path, metavar="PATH",
@@ -197,9 +196,9 @@ def _database_url() -> str:
         raise SystemExit(f"{db.MARKET_DB_ENV} is not a valid database URL") from None
     if not database:
         raise SystemExit(f"{db.MARKET_DB_ENV} names no database; it must end in /hl_general (see README)")
-    if database in DENIED_DATABASES:
+    if database in db.DENIED_DATABASES:
         raise SystemExit(f"refusing to collect into database {database!r} ({db.MARKET_DB_ENV}); "
-                         f"it is on the deny-list {sorted(DENIED_DATABASES)}")
+                         f"it is on the deny-list {sorted(db.DENIED_DATABASES)}")
     return url
 
 
@@ -365,7 +364,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             data_dir = _postgres_data_dir(session_factory.kw["bind"])
             if data_dir is not None:
                 guarded.append(data_dir)
-        disk_guard = DiskGuard(guarded)
+        disk_guard = DiskGuard(guarded, args.min_free_gb)
         if dashboard_supported(sys.stdout):
             # "i" opens the data overview: its own engine and API client, built when first opened.
             ui = TerminalDashboard(console, visible=not args.no_dashboard, quotes=quotes,

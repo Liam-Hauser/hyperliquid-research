@@ -16,6 +16,7 @@ from research.engine.ledger import PortfolioLedger
 from research.engine.simulation import SimulationEngine
 from research.ideas.base import Idea
 from research.ideas.simple_quoter import SimpleQuoterIdea
+from research.marketdata.backup import add_backup_parser, add_restore_parser
 from research.marketdata.collect_cli import add_collect_parser
 from research.marketdata.export import add_export_parser
 from research.marketdata.viewer_cli import add_inventory_parser, add_status_page_parser, add_watch_parser
@@ -72,7 +73,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="research.cli")
     subparsers = parser.add_subparsers(dest="command", required=True)
     for add_parser in (add_backfill_parser, add_run_parser, add_sweep_parser, add_screen_parser, add_collect_parser,
-                       add_export_parser, add_inventory_parser, add_watch_parser, add_status_page_parser):
+                       add_export_parser, add_inventory_parser, add_watch_parser, add_status_page_parser,
+                       add_backup_parser, add_restore_parser):
         add_parser(subparsers)
     return parser
 

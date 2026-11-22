@@ -13,8 +13,8 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 _GB = 1024 ** 3
-WARN_GB = 20.0   # warn below this much free space ...
-STOP_GB = 5.0    # ... stop the run cleanly below this
+WARN_GB = 20.0   # warn below this much free space (never below four times the stop level) ...
+STOP_GB = 5.0    # ... stop the run cleanly below this (default; `collect --min-free-gb` sets it)
 
 
 def default_free_gb(path: Path) -> float | None:
@@ -26,10 +26,12 @@ def default_free_gb(path: Path) -> float | None:
 
 
 class DiskGuard:
-    """``check()`` returns "ok", "warn" (below ``WARN_GB``) or "stop" (below ``STOP_GB``)."""
+    """``check()`` returns "ok", "warn" (below ``warn_gb``) or "stop" (below ``stop_gb``)."""
 
-    def __init__(self, paths: list[Path]) -> None:
+    def __init__(self, paths: list[Path], stop_gb: float = STOP_GB) -> None:
         self._paths = list(paths)
+        self.stop_gb = stop_gb
+        self.warn_gb = max(WARN_GB, 4 * stop_gb)
         self._warned = False
         self.lowest_gb: float | None = None   # minimum over the readable paths at the last check
 
@@ -40,15 +42,15 @@ class DiskGuard:
             return "ok"
         free, path = min(readings)
         self.lowest_gb = free
-        if free < STOP_GB:
+        if free < self.stop_gb:
             logger.error("low disk space: %.1f GB free on %s (stop threshold %g GB); stopping the run "
-                         "cleanly before the disk fills", free, path, STOP_GB)
+                         "cleanly before the disk fills", free, path, self.stop_gb)
             self._warned = True
             return "stop"
-        if free < WARN_GB:
+        if free < self.warn_gb:
             if not self._warned:
                 logger.warning("low disk space: %.1f GB free on %s (warn threshold %g GB, the run stops "
-                               "below %g GB)", free, path, WARN_GB, STOP_GB)
+                               "below %g GB)", free, path, self.warn_gb, self.stop_gb)
                 self._warned = True
             return "warn"
         if self._warned:
