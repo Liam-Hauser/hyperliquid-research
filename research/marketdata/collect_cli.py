@@ -196,9 +196,7 @@ def _database_url() -> str:
         raise SystemExit(f"{db.MARKET_DB_ENV} is not a valid database URL") from None
     if not database:
         raise SystemExit(f"{db.MARKET_DB_ENV} names no database; it must end in /hl_general (see README)")
-    if database in db.DENIED_DATABASES:
-        raise SystemExit(f"refusing to collect into database {database!r} ({db.MARKET_DB_ENV}); "
-                         f"it is on the deny-list {sorted(db.DENIED_DATABASES)}")
+    db.refuse_denied_database(database, "collect into")
     return url
 
 

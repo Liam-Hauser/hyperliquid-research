@@ -30,6 +30,14 @@ def database_url(env: str = MARKET_DB_ENV) -> str:
     return url
 
 
+def refuse_denied_database(database: str | None, action: str) -> None:
+    """SystemExit if ``database`` is on the deny-list: the one place that rule is written (``action``: "collect
+    into", "restore into")."""
+    if database in DENIED_DATABASES:
+        raise SystemExit(f"refusing to {action} database {database!r}: it is on the deny-list "
+                         f"{sorted(DENIED_DATABASES)}")
+
+
 def make_engine(url: str, **kw) -> Engine:
     return create_engine(url, pool_pre_ping=True, **kw)
 

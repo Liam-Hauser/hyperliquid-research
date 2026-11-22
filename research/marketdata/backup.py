@@ -140,9 +140,9 @@ def restore_database(dump: Path, url: str, *, replace: str | None = None) -> Non
     public schema is dropped first. Nothing is dropped without ``replace``."""
     parsed = make_url(url)
     name = parsed.database
-    if not name or name in db.DENIED_DATABASES:
-        raise SystemExit(f"refusing to restore into database {name!r}: it is on the deny-list "
-                         f"{sorted(db.DENIED_DATABASES)} or names no database")
+    if not name:
+        raise SystemExit("refusing to restore: the database URL names no database")
+    db.refuse_denied_database(name, "restore into")
     if replace is not None and replace != name:
         raise SystemExit(f"--replace must name the database it wipes, which is {name!r} (from "
                          f"{db.MARKET_DB_ENV}), got {replace!r}")
