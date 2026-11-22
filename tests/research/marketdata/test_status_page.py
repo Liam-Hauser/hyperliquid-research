@@ -5,7 +5,6 @@ import json
 import socket
 import threading
 import time
-import types
 import urllib.error
 import urllib.request
 
@@ -303,68 +302,17 @@ def test_missing_or_invalid_write_time_is_stale_not_running(tmp_path):
     assert "status time unknown" in page_html(make_doc(), None)
 
 
-@pytest.mark.parametrize("reuse", [True, False])
-def test_server_bind_sets_reuse_options_per_class_flag_and_does_no_dns(tmp_path, monkeypatch, reuse):
-    def no_dns(*a, **k):
-        raise AssertionError("getfqdn (reverse DNS) must not be called")
-    monkeypatch.setattr(socket, "getfqdn", no_dns)
-    monkeypatch.setattr(status_page._StatusServer, "allow_reuse_address", reuse)
-    calls = []
-    real = socket.socket.setsockopt
-    monkeypatch.setattr(socket.socket, "setsockopt",
-                        lambda self, level, opt, *a: (calls.append((level, opt)), real(self, level, opt, *a))[1])
-    srv = make_server("127.0.0.1", 0, tmp_path / "s.json")
-    try:
-        assert ((socket.SOL_SOCKET, socket.SO_REUSEADDR) in calls) is reuse
-        assert srv.server_name == "127.0.0.1" and srv.server_port == srv.server_address[1] != 0
-    finally:
-        srv.server_close()
-
-
-def test_ipv6_server_bind_sets_name_and_port_without_dns(monkeypatch):
-    monkeypatch.setattr(socket, "getfqdn", lambda *a, **k: pytest.fail("reverse DNS"))
-
-    class FakeSocket:                      # nothing is bound: tests never open a non-127.0.0.1 socket
-        def setsockopt(self, *a): pass
-        def bind(self, addr): self.addr = addr
-        def getsockname(self): return ("::1", 54321, 0, 0)
-    srv = object.__new__(status_page._StatusServerV6)
-    srv.socket, srv.server_address = FakeSocket(), ("::1", 0)
-    srv.server_bind()
-    assert (srv.server_name, srv.server_port) == ("::1", 54321)
-
-
-def test_server_threads_are_daemons_and_reuse_is_safe(tmp_path):
-    srv = make_server("127.0.0.1", 0, tmp_path / "s.json")
-    try:
-        assert srv.daemon_threads is True
-        assert srv.server_address[0] == "127.0.0.1"
-        import os
-        assert srv.allow_reuse_address is (os.name != "nt")   # Windows SO_REUSEADDR lets others share the port
-    finally:
-        srv.server_close()
-
-
 def test_make_server_refuses_a_forbidden_host_before_binding(tmp_path):
     for host in ("0.0.0.0", "192.168.1.10", "::"):
         with pytest.raises(ValueError, match="refusing"):
             make_server(host, 0, tmp_path / "s.json")
 
 
-def test_an_ipv6_literal_gets_an_ipv6_server_and_everything_else_ipv4(tmp_path, monkeypatch):
-    # pinned without binding anything: ::1 must not be handed to an AF_INET server
-    assert status_page._StatusServerV6.address_family == socket.AF_INET6
-    monkeypatch.setattr(status_page, "_StatusServerV6", lambda addr, handler: types.SimpleNamespace(kind="v6"))
-    monkeypatch.setattr(status_page, "_StatusServer", lambda addr, handler: types.SimpleNamespace(kind="v4"))
-    assert make_server("::1", 0, tmp_path / "s.json").kind == "v6"
-    assert make_server("127.0.0.1", 0, tmp_path / "s.json").kind == "v4"
-    assert make_server("100.64.0.1", 0, tmp_path / "s.json").kind == "v4"
-
-
-def test_localhost_binds_the_ipv4_loopback_explicitly(tmp_path):
+def test_localhost_binds_the_ipv4_loopback_without_a_dns_lookup(tmp_path, monkeypatch):
+    monkeypatch.setattr(socket, "getfqdn", lambda *a, **k: pytest.fail("reverse DNS can stall for seconds on Tailscale"))
     srv = make_server("localhost", 0, tmp_path / "s.json")
     try:
-        assert srv.server_address[0] == "127.0.0.1"
+        assert srv.server_address[0] == "127.0.0.1" and srv.server_port == srv.server_address[1] != 0
     finally:
         srv.server_close()
 

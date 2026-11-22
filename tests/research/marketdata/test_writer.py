@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy.exc import DataError, IntegrityError, InterfaceError, OperationalError
 
 from research.marketdata.schema import Bbo, Trade
-from research.marketdata.writer import _STOP, BatchWriter
+from research.marketdata.writer import BatchWriter
 
 
 class _SinkSession:
@@ -538,7 +538,9 @@ def test_queue_over_the_cap_spills_oldest_rows_during_an_outage(tmp_path, caplog
     assert stats["queued"] == 0
 
 
-def test_stop_during_an_over_cap_outage_keeps_the_sentinel(tmp_path):
+def test_stop_during_an_over_cap_outage_still_ends_the_writer_and_loses_nothing(tmp_path):
+    """A cap of one row makes the cap take everything, the stop request included: stop() must still end the
+    writer, and every row is written or spilled exactly once."""
     spill = tmp_path / "unwritten.jsonl"
     sink = FakeSink(failures=10**9)
     in_sleep = threading.Event()
@@ -554,12 +556,13 @@ def test_stop_during_an_over_cap_outage_keeps_the_sentinel(tmp_path):
             sink.failures_left = 0  # database back after the capped attempt
 
     writer = BatchWriter(sink, max_batch_rows=5, max_batch_age_s=0.01, retry_delays_s=(0.01,),
-                         sleep=sleep, spill_path=spill, max_queue_rows=10)
-    for i in range(5):
+                         sleep=sleep, spill_path=spill, max_queue_rows=1)
+    expected = list(range(25))
+    for i in expected[:5]:
         writer.submit(Bbo.__table__, _bbo_row(i))
     writer.start()
     assert in_sleep.wait(10)  # batch 0-4 is being retried
-    for i in range(5, 25):
+    for i in expected[5:]:
         writer.submit(Bbo.__table__, _bbo_row(i))
 
     stop_errors = []
@@ -572,27 +575,22 @@ def test_stop_during_an_over_cap_outage_keeps_the_sentinel(tmp_path):
 
     stopper = threading.Thread(target=run_stop)
     stopper.start()
-    for _ in range(1000):
-        if writer._stop_requested:
+    while stopper.is_alive():  # rows racing stop() are submitted until it has refused one
+        try:
+            writer.submit(Bbo.__table__, _bbo_row(len(expected)))
+            expected.append(len(expected))
+        except RuntimeError:
             break
-        threading.Event().wait(0.01)
-    assert writer._stop_requested
-    # Rows racing stop() can land behind the sentinel; the cap then takes the
-    # sentinel too and must put it back.
-    for i in range(25, 40):
-        writer._queue.put((Bbo.__table__, _bbo_row(i)))
+        threading.Event().wait(0.001)
     release.set()
     stopper.join(10)
 
-    assert not stopper.is_alive()
-    assert stop_errors == []
-    assert not writer.stats()["alive"]
+    assert not stopper.is_alive() and stop_errors == []
+    assert not writer.stats()["alive"] and writer.stats()["queued"] == 0
     written = [r["server_time"] for r in sink.rows("bbo")]
     spilled = _spilled_times(spill)
     assert writer.stats()["spilled"] == len(spilled) > 0
-    assert sorted(written + spilled) == list(range(40))  # all written or spilled, exactly once
-    assert writer.stats()["queued"] == 0
-    assert writer._queue.qsize() == 0
+    assert sorted(written + spilled) == expected  # all written or spilled, exactly once
 
 
 def test_cap_and_stop_timeout_spill_each_row_once(tmp_path):
@@ -630,7 +628,7 @@ def test_no_spill_path_means_no_cap():
     observed = []
 
     def sleep(_delay):
-        observed.append(writer._queue.qsize() + len(writer._in_flight))
+        observed.append(writer.stats()["queued"])
 
     writer = BatchWriter(sink, max_batch_rows=5, max_batch_age_s=0.01, retry_delays_s=(0.01,),
                          sleep=sleep, max_queue_rows=10)
@@ -643,119 +641,84 @@ def test_no_spill_path_means_no_cap():
     assert len(observed) == 3 and min(observed) >= 50  # nothing was taken off the queue
 
 
-# -- cap-write failures and stop() races --------------------------------------
+# -- a spill file that cannot be written, and stop() racing the cap's write --------
 
 
-def _capping_writer(tmp_path, max_queue_rows, n_rows):
-    """Writer (thread not started) with n_rows queued over a cap of max_queue_rows."""
-    writer = BatchWriter(FakeSink(), max_batch_rows=5, spill_path=tmp_path / "unwritten.jsonl",
-                         max_queue_rows=max_queue_rows)
-    for i in range(n_rows):
+def test_a_spill_file_that_cannot_be_written_never_drops_rows(tmp_path, caplog):
+    blocker = tmp_path / "blocker"
+    blocker.write_text("a file, so the spill file cannot be created under it")
+    sink = FakeSink(failures=4)
+    writer = BatchWriter(sink, max_batch_rows=5, max_batch_age_s=0.01, retry_delays_s=(0.01,), sleep=_tiny_sleep,
+                         spill_path=blocker / "unwritten.jsonl", max_queue_rows=10)
+    for i in range(40):
         writer.submit(Bbo.__table__, _bbo_row(i))
-    return writer
-
-
-def test_cap_write_failure_before_stop_keeps_the_rows_queued(tmp_path, monkeypatch):
-    writer = _capping_writer(tmp_path, max_queue_rows=10, n_rows=30)
-
-    def fail(_rows):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(writer, "_append_spill_locked", fail)
-    writer._cap_queue()
-
-    assert writer._queue.qsize() == 30  # nothing dropped: the rows went back into the queue
-    assert writer.stats() == {"queued": 30, "written": {}, "failed_attempts": 0, "quarantined": 0,
-                              "alive": False, "spilled": 0}
-    assert not writer._spill_lock.locked()
-
-
-def _stop_during_cap_write(writer, outcomes):
-    """Patch the locked spill append: the first call (the cap's) starts stop()'s spill on another
-    thread, waits until it has marked the writer spilled and is blocked on the spill lock, then
-    plays outcomes[0]; later calls play the following outcomes (None writes, an exception raises)."""
-    calls = []
-    real_append = writer._append_spill_locked
-    stopper_result = []
-    stopper = threading.Thread(target=lambda: stopper_result.append(writer._spill_remaining()))
-
-    def append(rows):
-        calls.append(len(rows))
-        if len(calls) == 1:
-            stopper.start()
-            for _ in range(500):
-                if writer._spilled:
-                    break
-                threading.Event().wait(0.01)
-            assert writer._spilled
-            threading.Event().wait(0.2)
-            calls.append(("stopper alive during the cap write", stopper.is_alive()))
-        outcome = outcomes.pop(0)
-        if isinstance(outcome, BaseException):
-            raise outcome
-        real_append(rows)
-
-    writer._append_spill_locked = append
-    return calls, stopper, stopper_result
-
-
-def test_stop_waits_for_a_cap_write_in_progress(tmp_path):
-    """stop()'s spill passes through the spill lock even with nothing left to spill, so it never
-    returns while the cap is still writing rows it already took off the queue."""
-    writer = _capping_writer(tmp_path, max_queue_rows=1, n_rows=6)  # cap takes every row
-    calls, stopper, stopper_result = _stop_during_cap_write(writer, [None])
-    writer._cap_queue()
-    stopper.join(10)
-
-    assert ("stopper alive during the cap write", True) in calls
-    assert stopper_result == [0]
-    assert sorted(_spilled_times(tmp_path / "unwritten.jsonl")) == list(range(6))
-    assert writer.stats()["queued"] == 0
-
-
-def test_cap_write_failure_after_stop_spilled_writes_the_rows_itself(tmp_path, caplog):
-    """The cap write fails after stop() already spilled the backlog: nobody reads the queue any
-    more, so the cap writes its rows to the spill file itself instead of re-queueing them."""
-    writer = _capping_writer(tmp_path, max_queue_rows=10, n_rows=30)  # cap takes 25, 5 stay queued
-    calls, stopper, stopper_result = _stop_during_cap_write(
-        writer, [OSError("transient disk error"), None, None])
-    writer._cap_queue()
-    stopper.join(10)
-
-    assert ("stopper alive during the cap write", True) in calls
-    assert stopper_result == [5]
-    assert sorted(_spilled_times(tmp_path / "unwritten.jsonl")) == list(range(30))  # each once
-    assert writer._queue.qsize() == 0
-    assert writer.stats()["queued"] == 0
-
-
-def test_cap_write_failure_after_stop_spilled_logs_the_lost_rows(tmp_path, caplog):
-    writer = _capping_writer(tmp_path, max_queue_rows=10, n_rows=30)
-    calls, stopper, _ = _stop_during_cap_write(
-        writer, [OSError("disk gone"), OSError("disk gone"), OSError("disk gone")])
     with caplog.at_level("ERROR", logger="research.marketdata.writer"):
-        writer._cap_queue()
-        stopper.join(10)
-
-    messages = [r.getMessage() for r in caplog.records]
-    assert any("25 unwritten rows lost" in m for m in messages)  # the cap's rows
-    assert any("5 unwritten rows lost" in m for m in messages)   # stop()'s rows
-    assert writer._queue.qsize() == 0  # not re-queued into a queue nobody reads
+        writer.start()
+        writer.stop(timeout_s=10)
+    assert sorted(r["server_time"] for r in sink.rows("bbo")) == list(range(40))  # the rows stayed queued, all written
+    assert writer.stats()["spilled"] == 0
+    assert any("could not write spill file" in r.getMessage() for r in caplog.records)
 
 
-def test_stop_spill_does_not_wait_forever_on_a_stuck_spill_lock(tmp_path, monkeypatch, caplog):
-    import research.marketdata.writer as writer_module
+def _block_the_first_spill_open(monkeypatch, path, outcomes):
+    """Patch the OS boundary: each append-open of ``path`` plays the next outcome (None opens it for real, an
+    exception is raised). The first open also signals ``entered`` and waits for ``gate``."""
+    import builtins
+    real_open = builtins.open
+    entered, gate, lock, plays = threading.Event(), threading.Event(), threading.Lock(), list(outcomes)
 
-    monkeypatch.setattr(writer_module, "_SPILL_LOCK_TIMEOUT_S", 0.2)
-    writer = _capping_writer(tmp_path, max_queue_rows=10**6, n_rows=3)
-    writer._spill_lock.acquire()  # a writer hung inside a file write
+    def fake_open(file, mode="r", *args, **kwargs):
+        if str(file) != str(path) or not mode.startswith("a"):
+            return real_open(file, mode, *args, **kwargs)
+        with lock:
+            outcome = plays.pop(0) if plays else None
+            first = not entered.is_set()
+            entered.set()
+        if first:
+            assert gate.wait(10)
+        if outcome is not None:
+            raise outcome
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    return entered, gate
+
+
+@pytest.mark.parametrize("outcomes, lost", [
+    ([None, None], ()),                                  # the cap's write finishes after stop() asked
+    ([OSError("transient"), None, None], ()),            # the cap's write fails: its rows are written once anyway
+    ([OSError("gone")] * 3, (3, 5)),                     # nothing can be written: the lost rows are reported
+])
+def test_stop_racing_the_caps_spill_write_loses_no_row_and_reports_what_it_cannot_write(
+        tmp_path, monkeypatch, caplog, outcomes, lost):
+    spill = tmp_path / "unwritten.jsonl"
+    entered, gate = _block_the_first_spill_open(monkeypatch, spill, outcomes)
+    sink = FakeSink(failures=10**9)
+    writer = BatchWriter(sink, max_batch_rows=5, max_batch_age_s=0.01, retry_delays_s=(0.01,), sleep=_tiny_sleep,
+                         spill_path=spill, max_queue_rows=1)
+    for i in range(8):  # 5 go in flight, 3 stay queued over the cap of 1
+        writer.submit(Bbo.__table__, _bbo_row(i))
+    writer.start()
     try:
+        assert entered.wait(10)  # the cap is writing its 3 rows
+        threading.Timer(0.5, gate.set).start()
         with caplog.at_level("ERROR", logger="research.marketdata.writer"):
-            assert writer._spill_remaining() == 3
+            with pytest.raises(TimeoutError):
+                writer.stop(timeout_s=0.2)
+            assert gate.is_set()  # stop() waited for the cap's write instead of returning past it
+        messages = [r.getMessage() for r in caplog.records]
+        if lost:
+            assert not spill.exists()
+            assert all(any(f"{n} unwritten rows lost" in m for m in messages) for n in lost)
+        else:
+            assert sorted(_spilled_times(spill)) == list(range(8))  # each row once
     finally:
-        writer._spill_lock.release()
-    assert sorted(_spilled_times(tmp_path / "unwritten.jsonl")) == [0, 1, 2]
-    assert any("spill lock" in r.getMessage() for r in caplog.records)
+        gate.set()
+        sink.failures_left = 0  # database back: let the daemon thread finish
+        for _ in range(500):
+            if not writer.stats()["alive"]:
+                break
+            threading.Event().wait(0.01)
 
 
 # -- reload_jsonl --------------------------------------------------------------

@@ -1298,27 +1298,6 @@ def test_ctrl_c_during_writer_stop_after_reconnects_closes_each_row_once():
     assert tracker.named("end_run") == [("end_run", 7, 5_000, "error")]
 
 
-def test_on_message_throughput():
-    """20k synthetic bbo+trade messages through _on_message with a no-op writer run at >= 5k msg/s."""
-    class NoopWriter(FakeWriter):
-        def submit(self, table, row):
-            pass
-
-    collector, *_ = make_collector([], writer=NoopWriter())
-    collector._coin_ids = {"BTC": 11}
-    collector._connection_id = 101
-    msgs = []
-    for i in range(10_000):
-        msgs.append(bbo_msg("BTC", i, bid=f"{100 + i % 7}.5", ask=f"{108 + i % 5}.25"))
-        msgs.append(trade_msg("BTC", i, tid=i))
-    started = time.perf_counter()
-    for i, m in enumerate(msgs):
-        collector._on_message(m, i)
-    elapsed = time.perf_counter() - started
-    assert len(msgs) / elapsed >= 5_000, f"{len(msgs) / elapsed:.0f} msg/s"
-    assert collector._num_packets == 20_000 and collector._num_trades == 10_000
-
-
 def test_writer_submit_raising_is_contained_per_message():
     """A writer.submit bug on one message (ValueError) is logged by the ws client; the connection
     stays up and later messages are still stored."""

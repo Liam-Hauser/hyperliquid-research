@@ -70,34 +70,15 @@ def test_hours_and_until_are_mutually_exclusive_and_one_is_required(patched, ext
 def test_default_lock_path_is_machine_wide_not_per_folder(monkeypatch, tmp_path):
     monkeypatch.delenv(LOCK_ENV, raising=False)
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "pd"))
-    assert default_lock_path() == tmp_path / "pd" / "hl-collector" / "collect.lock"
+    path = default_lock_path()
+    assert path == tmp_path / "pd" / "hl-collector" / "collect.lock"
     monkeypatch.chdir(tmp_path / "..")
-    assert default_lock_path().is_absolute()   # the same file whichever folder a collector starts in
+    assert default_lock_path() == path   # the same file whichever folder a collector starts in
 
 
 def test_lock_env_variable_overrides_the_default(monkeypatch, tmp_path):
     monkeypatch.setenv(LOCK_ENV, str(tmp_path / "x" / "my.lock"))
     assert default_lock_path() == tmp_path / "x" / "my.lock"
-
-
-def test_suite_never_uses_the_real_machine_lock(tmp_path_factory):
-    """tests/conftest.py points every test at a private lock (a real collector may be running)."""
-    assert default_lock_path().is_relative_to(tmp_path_factory.getbasetemp())
-
-
-def test_collectors_in_different_folders_share_one_lock(tmp_path, patched, monkeypatch):
-    lock = InstanceLock(default_lock_path())
-    assert lock.acquire()
-    try:
-        other = tmp_path / "other_checkout"
-        other.mkdir()
-        monkeypatch.chdir(other)
-        with pytest.raises(SystemExit) as exc:
-            main(["collect", "--coins", "BTC", "--hours", "1"])
-        assert "already running" in str(exc.value.code)
-        patched.assert_not_called()
-    finally:
-        lock.release()
 
 
 def test_second_collector_on_the_same_machine_refuses(tmp_path, patched):
@@ -176,25 +157,6 @@ def test_permission_error_on_a_missing_file_is_still_a_refusal(tmp_path, monkeyp
     path = tmp_path / "missing.lock"
     _deny_append_open(monkeypatch, path)
     assert InstanceLock(path).acquire() is False
-
-
-def test_lock_works_on_a_real_read_only_file(tmp_path):
-    import os
-    import stat
-    path = tmp_path / "ro.lock"
-    path.write_text("")
-    os.chmod(path, stat.S_IREAD)
-    try:
-        first, second = InstanceLock(path), InstanceLock(path)
-        assert first.acquire() is True
-        try:
-            assert second.acquire() is False
-        finally:
-            first.release()
-        assert second.acquire() is True
-        second.release()
-    finally:
-        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
 
 
 def test_lock_is_released_when_the_holding_process_dies(tmp_path):

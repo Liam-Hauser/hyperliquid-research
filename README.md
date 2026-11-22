@@ -168,18 +168,11 @@ same file; it binds only to loopback or a Tailscale (100.64.0.0/10) address and 
 database.
 
 *Unattended operation on Windows.* `scripts/collect_supervisor.ps1` restarts the collector after any exit until the end
-time (backoff 30 s doubling to 5 min; `logs\STOP` stops the restarting; log in `logs\supervisor.log`).
-`scripts/install_collector_task.ps1 -Until <UTC> -SelectionFile <path> [-CollectArgs '--by-volume 300']
-[-Priority AboveNormal] [-StatusPage -StatusHost <tailscale ip>] [-Uninstall]` registers it (and the status page) as
-scheduled tasks `hl-collector` / `hl-status-page` that start at boot without anyone logged in (elevated prompt needed;
-pass `-CollectArgs` as ONE quoted string). `scripts/measure_collector.ps1` measures CPU, memory and disk growth of a
-real 10 minute collection. `scripts/doctor.ps1 [-RepoDir D] [-Skip id,id] [-Json]` is the read-only health check of the
-whole server setup (versions, services, databases and TimescaleDB, SSH and firewall rules, Tailscale, tasks, free disk,
-status-file freshness): one `PASS|WARN|FAIL <id> <detail>` line per check, exit code 1 on any FAIL.
-
-Setting up and operating a dedicated, headless collector server (Tailscale + key-only SSH, PostgreSQL 17 +
-TimescaleDB, the scheduled tasks, day-to-day commands, exporting and copying data) is written as a step-by-step
-runbook for a Claude agent: [`docs/collector-server-runbook.md`](docs/collector-server-runbook.md).
+time; `scripts/install_collector_task.ps1` registers it (and the status page) as scheduled tasks that start at boot;
+`scripts/doctor.ps1` is the read-only health check (one `PASS|WARN|FAIL <id> <detail>` line per check) and
+`scripts/measure_collector.ps1` measures what a real 10 minute collection costs. Setting up and operating a dedicated,
+headless server (Tailscale + key-only SSH from several machines, PostgreSQL 17 + TimescaleDB, sleep settings, the tasks,
+exports) is the step-by-step runbook for a Claude agent: [`docs/collector-server-runbook.md`](docs/collector-server-runbook.md).
 
 **Live dashboard.** In an interactive terminal `collect` shows a live dashboard (redrawn once a second):
 run state, elapsed time and progress, websocket connection and outages, rows written and the writer queue,
@@ -259,20 +252,9 @@ Ctrl+C stops cleanly (buffered rows are flushed and every open row is closed). T
 On Windows Ctrl+C can take up to ~60 s to take effect: press it **once** and wait -- a second press aborts whichever
 shutdown step is running (the remaining steps still run, but the run ends `error`).
 
-`local_recv_time` is the host's wall clock, so sync it before a run (from an Administrator prompt):
-
-```
-w32tm /resync
-```
-
-For a multi-hour run, stop Windows from sleeping, and restore your setting afterwards (the value is minutes,
-`0` = never; note your current value in Power Options first):
-
-```
-powercfg /change standby-timeout-ac 0
-# ... after the run, restore your previous value, e.g.
-powercfg /change standby-timeout-ac 30
-```
+`local_recv_time` is the host's wall clock: sync it before a run (`w32tm /resync` from an Administrator prompt) and stop
+Windows from sleeping for a multi-hour run (the lid and sleep settings are in runbook step A5; `powercfg /change
+standby-timeout-ac 0` is the short form, restore your own value afterwards).
 
 **Logs.** Each run writes `logs/collect_<UTC yyyymmddTHHMMSS>.log` (also echoed to the console; from the next UTC day on,
 `logs/collect_<same timestamp>.<YYYY-MM-DD>.log`) and, if any rows
