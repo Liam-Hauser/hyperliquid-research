@@ -244,8 +244,9 @@ python -m research.cli restore --from E:\backups\hl_general_2026-11-22T1830Z.dum
 
 `backup` works while a collector runs (one consistent snapshot), refuses to start when the drive has less than 1.5x
 the database size free, and only names the file after reading it back; the printed line says which `pg_dump` made it (the other machine needs that PostgreSQL major or newer). `restore` goes into the empty database
-`MARKET_DATA_DATABASE_URL` names (`createdb` it first), refuses one that already holds runs unless `--replace` (which
-drops everything in it), and never restores into a test or other-system database.
+`MARKET_DATA_DATABASE_URL` names (`createdb` it first), refuses one that already has the schema unless `--replace <database name>` (which
+drops everything in it, and is refused while anything else, e.g. a collector, is connected to it), and never restores into a
+test or other-system database.
 
 **Resource use** (measured 2026-11-12 on this laptop):
 

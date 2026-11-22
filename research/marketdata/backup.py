@@ -116,6 +116,8 @@ def backup_database(url: str, out_dir: Path, *, now_utc: datetime) -> BackupResu
                          f"{FREE_SPACE_FACTOR:g}x that to be safe")
     pg_dump, pg_restore = find_pg_tool("pg_dump", major), find_pg_tool("pg_restore", major)
     final = out_dir / f"{parsed.database}_{now_utc.astimezone(timezone.utc):%Y-%m-%dT%H%M}Z.dump"
+    if final.exists():
+        raise SystemExit(f"{final} already exists (backups are named by the minute); not overwriting it")
     partial = final.with_name(final.name + ".partial")
     started = time.monotonic()
     try:
@@ -131,15 +133,19 @@ def backup_database(url: str, out_dir: Path, *, now_utc: datetime) -> BackupResu
                         int(written_by.group(1)) if written_by else None)
 
 
-def restore_database(dump: Path, url: str, *, replace: bool) -> None:
+def restore_database(dump: Path, url: str, *, replace: str | None = None) -> None:
     """Restore ``dump`` into the existing database ``url`` names, with TimescaleDB's pre/post-restore procedure.
-    Refuses a deny-listed database, and one whose ``runs`` table has rows unless ``replace`` (which first drops
-    everything in its public schema)."""
+    Refuses a deny-listed database and one that already has the market-data schema (a ``runs`` table), unless
+    ``replace`` names the target database: then, and only if no other connection is using it, everything in its
+    public schema is dropped first. Nothing is dropped without ``replace``."""
     parsed = make_url(url)
     name = parsed.database
     if not name or name in db.DENIED_DATABASES:
         raise SystemExit(f"refusing to restore into database {name!r}: it is on the deny-list "
                          f"{sorted(db.DENIED_DATABASES)} or names no database")
+    if replace is not None and replace != name:
+        raise SystemExit(f"--replace must name the database it wipes, which is {name!r} (from "
+                         f"{db.MARKET_DB_ENV}), got {replace!r}")
     if not dump.is_file():
         raise SystemExit(f"no such file: {dump}")
     major, _ = _server_major_and_size(url)   # also proves the target database exists and is reachable
@@ -147,11 +153,17 @@ def restore_database(dump: Path, url: str, *, replace: bool) -> None:
     engine = db.make_engine(url, connect_args=db.DB_CONNECT_ARGS, poolclass=NullPool)   # fresh session per step
     try:
         with engine.begin() as conn:
-            has_runs = conn.execute(text("SELECT to_regclass('public.runs') IS NOT NULL")).scalar()
-            if has_runs and not replace and conn.execute(text("SELECT EXISTS (SELECT 1 FROM public.runs)")).scalar():
-                raise SystemExit(f"database {name!r} already holds collected data; restoring would mix two "
-                                 "databases. Use --replace to wipe it first.")
-        if has_runs:
+            has_schema = conn.execute(text("SELECT to_regclass('public.runs') IS NOT NULL")).scalar()
+            if has_schema and replace is None:
+                raise SystemExit(f"database {name!r} already has the market-data schema (a runs table); restoring "
+                                 f"would mix two databases. To wipe it first: --replace {name}")
+            # client backends only: TimescaleDB's own background workers are always connected to its database
+            others = conn.execute(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                                       "AND pid <> pg_backend_pid() AND backend_type = 'client backend'")).scalar()
+            if replace is not None and others:
+                raise SystemExit(f"{others} other connections to {name}; stop the collector and anything else "
+                                 "using it first")
+        if replace is not None and has_schema:
             with engine.begin() as conn:
                 conn.execute(text("DROP EXTENSION IF EXISTS timescaledb CASCADE"))
                 conn.execute(text("DROP SCHEMA public CASCADE"))
@@ -188,8 +200,9 @@ def add_restore_parser(subparsers) -> None:
     p = subparsers.add_parser("restore", help="restore a backup file into the existing, empty database in "
                                               "MARKET_DATA_DATABASE_URL (createdb it first)")
     p.add_argument("--from", dest="dump", type=Path, required=True, metavar="FILE", help="the .dump file")
-    p.add_argument("--replace", action="store_true",
-                   help="wipe a database that already holds data first (default: refuse)")
+    p.add_argument("--replace", metavar="DATABASE",
+                   help="wipe the target database first when it already has the market-data schema; give its name "
+                        "(as in MARKET_DATA_DATABASE_URL) to confirm. Refused while anything else is connected to it")
     p.set_defaults(func=run_restore)
 
 
