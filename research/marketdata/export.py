@@ -36,7 +36,7 @@ from sqlalchemy import select
 from research import db
 from research.cli_types import csv_list, utc_time
 from research.data.hl_market_client import default_client
-from research.marketdata.coins import dex_of, is_spot
+from research.marketdata.coins import dex_of, is_spot, kind_of
 from research.marketdata.coverage import RangeScope, gaps, merge_intervals, scope_range, scope_run, subscription_spans
 from research.marketdata.data import ARROW_TYPES, CHUNK_ROWS, column_chunks, database_replay, first_bbo_ids
 from research.marketdata.schema import Asset, Bbo, Trade
@@ -188,8 +188,8 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
         by_coin: dict[int, list[tuple[int, str, int, int, int]]] = {}
         for span in subscription_spans(session, scope, None, now_ms, window):
             by_coin.setdefault(span[0], []).append(span)
-        assets = {a.id: (a.name, a.asset_type, a.sz_decimals) for a in session.execute(
-            select(Asset.id, Asset.name, Asset.asset_type, Asset.sz_decimals)
+        assets = {a.id: (a.name, a.sz_decimals) for a in session.execute(
+            select(Asset.id, Asset.name, Asset.sz_decimals)
             .where(Asset.id.in_(list(by_coin) or [-1])).order_by(Asset.name))}
     out.mkdir(parents=True, exist_ok=True)
     lo_ms, hi_ms = window or (None, None)
@@ -210,7 +210,7 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
     with open(out / "coverage.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["coin", "channel", "connection_id", "start_ms", "end_ms", "start_utc", "end_utc"])
-        for coin_id, (name, _kind, _szd) in assets.items():
+        for coin_id, (name, _szd) in assets.items():
             for _coin, channel, conn_id, begin, end in by_coin[coin_id]:
                 w.writerow([name, channel, conn_id, begin, end, _utc(begin), _utc(end)])
 
@@ -261,10 +261,10 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
         w = csv.writer(f)
         w.writerow(["coin", "type", "stablecoin", "sz_decimals", "bbo_rows", "trade_rows", "first_utc",
                     "last_utc", "covered_minutes", "gaps", "day_volume_usd_at_selection"])
-        for coin_id, (name, kind, szd) in sorted(assets.items(), key=lambda kv: (is_spot(kv[1][0]), kv[1][0].lower())):
+        for coin_id, (name, szd) in sorted(assets.items(), key=lambda kv: (is_spot(kv[1][0]), kv[1][0].lower())):
             merged = merge_intervals((begin, end) for *_, begin, end in by_coin[coin_id])
             lo, hi = bounds.get(name, [None, None])
-            w.writerow([name, {"perpetual": "native"}.get(kind, kind),
+            w.writerow([name, kind_of(name),
                         _stablecoin_cell(name, stablecoins), szd,
                         counts["bbo"].get(name, 0), counts["trades"].get(name, 0), _utc(lo), _utc(hi),
                         round(sum(e - s for s, e in merged) / 60_000, 1),

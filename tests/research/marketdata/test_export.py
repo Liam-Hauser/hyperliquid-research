@@ -94,7 +94,7 @@ def test_export_writes_exact_values_flags_coverage_and_coins(md_session, md_sess
         coins = {r["coin"]: r for r in csv.DictReader(f)}
     assert coins["W"]["bbo_rows"] == "3" and coins["W"]["trade_rows"] == "2" and coins["W"]["gaps"] == "1"
     assert coins["W"]["covered_minutes"] == "9.0" and coins["W"]["stablecoin"] == "USDC"
-    assert coins["W"]["day_volume_usd_at_selection"] == "86616"
+    assert coins["W"]["day_volume_usd_at_selection"] == "86616" and coins["W"]["type"] == "native"
     assert coins["xyz:NVDA"]["type"] == "hip3" and coins["xyz:NVDA"]["stablecoin"] == ""   # dex not in the map
     assert coins["xyz:NVDA"]["day_volume_usd_at_selection"] == "1264874007"
     readme = (tmp_path / "out" / "README.md").read_text(encoding="utf-8")

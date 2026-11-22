@@ -24,7 +24,7 @@ from sqlalchemy import func, select, text
 
 from research import db
 from research.data.hl_market_client import default_client
-from research.marketdata.coins import is_spot
+from research.marketdata.coins import is_spot, kind_of
 from research.marketdata.coverage import merge_intervals, scope_range, subscription_intervals
 from research.marketdata.dashboard import (
     ASCII_GLYPHS, BOLD, CYAN, DIM, ENTER_SCREEN, GREEN, LEAVE_SCREEN, RED, YELLOW, fit_line, paint, rule,
@@ -41,7 +41,6 @@ FULL_COVER = 0.9       # an hour at least this covered is drawn as collected
 @dataclass(frozen=True)
 class CoinInventory:
     coin: str
-    asset_type: str
     stablecoin: str | None
     intervals: tuple[tuple[int, int], ...]   # merged collection intervals (any channel), ms
     bbo_rows: int | None = None              # None until counted
@@ -69,22 +68,18 @@ class Inventory:
 
 # -- loading --------------------------------------------------------------------------------------
 
-def _coverage_by_coin(session, now_ms: int) -> dict[str, tuple[str, tuple[tuple[int, int], ...]]]:
-    """coin -> (asset_type, merged intervals over both channels), by the one coverage rule of
-    ``coverage.py`` (a run that crashed ends at its last stored row, a live one at ``now_ms``)."""
+def _coverage_by_coin(session, now_ms: int) -> dict[str, tuple[tuple[int, int], ...]]:
+    """coin -> merged intervals over both channels, by the one coverage rule of ``coverage.py`` (a run that
+    crashed ends at its last stored row, a live one at ``now_ms``)."""
     spans = subscription_intervals(session, scope_range(session, 0, now_ms, now_ms), None, now_ms, None)
     raw: dict[int, list[tuple[int, int]]] = {}
     for (coin_id, _channel), intervals in spans.items():
         raw.setdefault(coin_id, []).extend(intervals)
-    assets = {i: (name, kind) for i, name, kind in session.execute(
-        select(Asset.id, Asset.name, Asset.asset_type).where(Asset.id.in_(list(raw) or [-1])))}
+    names = dict(session.execute(select(Asset.id, Asset.name).where(Asset.id.in_(list(raw) or [-1]))).all())
     merged: dict[str, list[tuple[int, int]]] = {}
-    types: dict[str, str] = {}
     for coin_id, intervals in raw.items():
-        name, kind = assets[coin_id]
-        merged.setdefault(name, []).extend(intervals)
-        types[name] = kind
-    return {name: (types[name], tuple(merge_intervals(iv))) for name, iv in merged.items()}
+        merged.setdefault(names[coin_id], []).extend(intervals)
+    return {name: tuple(merge_intervals(iv)) for name, iv in merged.items()}
 
 
 COUNT_TIMEOUT_S = 120
@@ -118,13 +113,13 @@ def build_inventory(coverage, counts, stables: StableMap | None, now_ms: int) ->
     coins = []
     bbo_counts, trade_counts = counts.get("bbo", {}), counts.get("trades", {})
     for name in sorted(set(coverage) | set(bbo_counts) | set(trade_counts), key=lambda n: (is_spot(n), n.lower())):
-        kind, intervals = coverage.get(name, ("?", ()))      # pairs sort last
+        intervals = coverage.get(name, ())
         bbo, trades = bbo_counts.get(name), trade_counts.get(name)
         lows = [x[1] for x in (bbo, trades) if x] or [i[0] for i in intervals[:1]]
         highs = [x[2] for x in (bbo, trades) if x] or [i[1] for i in intervals[-1:]]
         spot = is_spot(name)
         coins.append(CoinInventory(
-            coin=name, asset_type=kind, label=stables.label(name) if spot and stables else None,
+            coin=name, label=stables.label(name) if spot and stables else None,
             stablecoin=stables.stable_of(name) if stables else "USDC" if spot else None,
             intervals=intervals,
             bbo_rows=(bbo[0] if bbo else 0) if counts else None,
@@ -289,7 +284,7 @@ def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset
     page = max(1, height - len(status) - len(lines) - 3)
     y = max(0, min(y_offset, max(0, len(coins) - page)))
     for c in coins[y: y + page]:
-        kind = {"perpetual": "native", "hip3": "hip3"}.get(c.asset_type, c.asset_type)[:6]
+        kind = kind_of(c.coin)
         row = (f" {(c.label or c.coin):<{name_w}} {kind:<6} {(c.stablecoin or '-'):<6} {_fmt_rows(c.bbo_rows, more):>7} "
                f"{_fmt_rows(c.trade_rows, more):>7} {_fmt_time(c.first_ms):<11} {_fmt_time(c.last_ms):<11} "
                f"{_fmt_hours(c.covered_ms):>7} {c.gaps:>4} ")

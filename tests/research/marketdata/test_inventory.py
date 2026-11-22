@@ -59,7 +59,7 @@ def test_make_loader_builds_the_engine_and_the_api_client_on_first_use_only():
 
 
 def test_ascii_glyphs_leave_no_unicode_even_while_counting():
-    inv = Inventory((CoinInventory("BTC", "perpetual", "USDC", ((T0, T0 + H),), None, None, T0, T0 + H),),
+    inv = Inventory((CoinInventory("BTC", "USDC", ((T0, T0 + H),), None, None, T0, T0 + H),),
                     T0 + 2 * H, counted=False)
     lines, *_ = render_inventory(inv, width=140, height=20, x_offset=None, y_offset=0, glyphs=ASCII_GLYPHS,
                                  color=False, loading=True)
@@ -82,8 +82,8 @@ def test_print_plain_loads_once_and_prints_the_table_without_colour():
 
 
 def test_build_inventory_counts_coverage_and_stablecoins():
-    coverage = {"BTC": ("perpetual", ((T0, T0 + 2 * H), (T0 + 3 * H, T0 + 4 * H))),
-                "flx:GOLD": ("hip3", ((T0, T0 + H),))}
+    coverage = {"BTC": ((T0, T0 + 2 * H), (T0 + 3 * H, T0 + 4 * H)),
+                "flx:GOLD": ((T0, T0 + H),)}
     counts = {"bbo": {"BTC": (10, T0 + 1, T0 + 4 * H - 1)}, "trades": {"BTC": (4, T0 + 5, T0 + 3 * H)}}
     inv = build_inventory(coverage, counts, StableMap({"": "USDC", "flx": "USDH"}, {}), T0 + 5 * H)
     btc, gold = inv.coins
@@ -96,19 +96,19 @@ def test_build_inventory_counts_coverage_and_stablecoins():
 
 
 def _inv(n_coins=3, hours=10):
-    coins = tuple(CoinInventory(f"C{i}", "perpetual", "USDC", ((T0, T0 + (hours - 2) * H),), 1_234_567, 89,
+    coins = tuple(CoinInventory(f"C{i}", "USDC", ((T0, T0 + (hours - 2) * H),), 1_234_567, 89,
                                 T0, T0 + (hours - 2) * H) for i in range(n_coins))
     return Inventory(coins, T0 + hours * H - 1, counted=True)
 
 
 def test_render_table_timeline_and_totals():
-    gap = CoinInventory("GAPPY", "hip3", "USDH", ((T0, T0 + H), (T0 + 3 * H, T0 + 4 * H)), 5, 1, T0, T0 + 4 * H)
+    gap = CoinInventory("flx:GAPPY", "USDH", ((T0, T0 + H), (T0 + 3 * H, T0 + 4 * H)), 5, 1, T0, T0 + 4 * H)
     inv = Inventory((gap,), T0 + 6 * H - 1, counted=True)
     lines, x, y, max_x = render_inventory(inv, width=140, height=30, x_offset=None, y_offset=0,
                                           glyphs=ASCII_GLYPHS, color=False)
     text = "\n".join(plain(lines))
     assert "1 coins   5 bbo rows | 1 trades" in text
-    row = next(line for line in plain(lines) if line.startswith(" GAPPY"))
+    row = next(line for line in plain(lines) if line.startswith(" flx:GAPPY"))
     assert "hip3" in row and "USDH" in row and "2.0h" in row
     assert row.rstrip().endswith("#..#")          # collected, gap, gap, collected; then nothing
     assert (x, y, max_x) == (0, 0, 0)
@@ -248,7 +248,7 @@ def test_queries_against_the_test_database(md_session, md_session_factory):
 
 
 def test_spot_pairs_get_their_label_and_usdc_as_stable():
-    coverage = {"@230": ("spot", ((T0, T0 + H),)), "flx:GOLD": ("hip3", ((T0, T0 + H),))}
+    coverage = {"@230": ((T0, T0 + H),), "flx:GOLD": ((T0, T0 + H),)}
     stables = StableMap({"": "USDC", "flx": "USDH"}, {"USDH": "@230"})
     inv = build_inventory(coverage, {}, stables, T0 + 2 * H)
     pair = next(c for c in inv.coins if c.coin == "@230")
@@ -259,7 +259,7 @@ def test_spot_pairs_get_their_label_and_usdc_as_stable():
 
 
 def test_overview_lists_stablecoin_pairs_last():
-    coverage = {"@230": ("spot", ()), "zed": ("perpetual", ()), "ALPHA": ("perpetual", ())}
+    coverage = {"@230": (), "zed": (), "ALPHA": ()}
     inv = build_inventory(coverage, {}, StableMap({}, {"USDH": "@230"}), T0)
     assert [c.coin for c in inv.coins] == ["ALPHA", "zed", "@230"]
 
@@ -320,7 +320,7 @@ def test_counts_run_with_a_timeout_one_worker_and_a_cancel_hook(md_session):
 def test_zoom_shows_a_short_clean_run_as_fully_collected():
     from research.marketdata.inventory import ZOOMS, auto_zoom
     start = T0 + 2 * 60_000 + 57_000                              # like run 16: hh:02:57 for 30 min
-    run = CoinInventory("BTC", "perpetual", "USDC", ((start, start + 30 * 60_000),), 1, 1, start,
+    run = CoinInventory("BTC", "USDC", ((start, start + 30 * 60_000),), 1, 1, start,
                         start + 30 * 60_000)
     inv = Inventory((run,), start + 30 * 60_000 + 1, counted=True)
     assert ZOOMS[auto_zoom(inv, 140)][1] == "1m"                   # 33 minutes fit at 1 minute per cell

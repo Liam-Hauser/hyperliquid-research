@@ -23,7 +23,7 @@ from sqlalchemy.exc import ArgumentError
 from research import db
 from research.cli_types import csv_list, number, utc_time
 from research.data.hl_market_client import default_client
-from research.marketdata.coins import dex_of
+from research.marketdata.coins import kind_of
 from research.marketdata.collector import MarketDataCollector
 from research.marketdata.dashboard import EventBuffer, TerminalDashboard, dashboard_supported
 from research.marketdata.diskguard import STOP_GB, DiskGuard
@@ -280,7 +280,7 @@ def _resolve_coins(args, client) -> tuple[list[str], str, bool]:
         selected = [(c.name, c.universe, c.day_ntl_vlm) for c in picked]
     else:
         notes_prefix = ""
-        selected = [(c, "hip3" if dex_of(c) else "native", None) for c in args.coins]
+        selected = [(c, kind_of(c), None) for c in args.coins]
         if path is not None:   # a typo must not become the campaign's coin list
             unknown, delisted = find_unavailable(client, [n for n, _, _ in selected])
             if unknown or delisted:
