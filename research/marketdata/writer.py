@@ -13,6 +13,9 @@ rows in batches (INSERT ... ON CONFLICT DO NOTHING). Nothing is silently dropped
   key, but `bbo` rows can end up duplicated.
 """
 
+# shortcut: duplicate bbo rows after a lost commit acknowledgement, upgrade with a unique key on the bbo columns if
+# duplicates ever matter to a result
+
 from __future__ import annotations
 
 import json
@@ -68,6 +71,7 @@ def _insert_rows(session: Any, table: Table, rows: list[dict[str, Any]]) -> None
     columns = list(rows[0])
     sql = (f'INSERT INTO "{table.name}" ({", ".join(f'"{c}"' for c in columns)}) VALUES %s '
            "ON CONFLICT DO NOTHING")
+    # shortcut: itemgetter on a single column returns a scalar, not a tuple; every collector row has several columns
     values = list(map(itemgetter(*columns), rows))
     try:
         with dbapi.cursor() as cursor:

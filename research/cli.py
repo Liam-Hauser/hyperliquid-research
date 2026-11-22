@@ -27,7 +27,7 @@ from research.timeutil import parse_date_ms
 IDEA_REGISTRY: dict[str, type[Idea]] = {
     "simple_quoter": SimpleQuoterIdea,
 }
-INTERVAL = "1h"   # the only bar interval backfilled and simulated so far
+INTERVAL = "1h"   # shortcut: the only bar interval backfilled and simulated, upgrade when a strategy needs another
 
 # Shown by `research.cli` and `research.cli help`. Each indented line is an example the README command table
 # repeats (tests/research/test_cli.py keeps them equal). Plain ASCII: it must print in any Windows console.

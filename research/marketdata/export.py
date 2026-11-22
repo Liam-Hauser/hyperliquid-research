@@ -43,6 +43,8 @@ from research.marketdata.stablecoins import StableMap, load_stablecoins
 from research.marketdata.units import SCALES
 from research.timeutil import format_utc, now_ms, parse_time
 
+# shortcut: the 24 h volumes are scraped from the collect log lines by regex (coupled to that log format), upgrade by
+# always writing the picked coins and volumes to a selection file next to the run
 _SELECTION_LINE = re.compile(r"\]\s{3}(\S+)\s+(native|hip3)\s+\$([\d,]+)\s*$")
 
 

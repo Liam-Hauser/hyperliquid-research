@@ -18,8 +18,9 @@ frame there).
 Times are ``datetime64[ns, UTC]``; prices and sizes float64 in normal units (stored as exact 1e-8 fixed
 point; the float is the nearest double); a missing book side is NaN. Prices are in the coin's own
 stablecoin (``stable``); when a loaded coin is not priced in USDC the frame also has ``usdc_rate``. Data of
-a collection that is still running is readable. Rows are streamed in chunks; memory is the size of the
-returned frame.
+a collection that is still running is readable. Database rows are streamed in chunks; peak memory is about twice
+the returned frame (the chunks, then their concatenation), and for an old export folder's trades the whole
+``trades.parquet`` of the requested coins (above).
 """
 
 from __future__ import annotations
@@ -107,6 +108,8 @@ def first_trade_recv(session, pairs: Iterable[tuple[int, int]], hi_ms: int) -> d
     Rows with ``server_time >= hi_ms`` are skipped: pass ``hi_ms`` above the latest ``local_recv_time`` you
     test plus ``CLOCK_SLACK_MS``; such rows arrived later, so they cannot lower the minimum it is compared to.
     There is no lower bound: a replay can be hours older than its connection."""
+    # shortcut: no connection_id index, so this scans every trade of the coin before ``hi_ms``, upgrade with an
+    # index on (connection_id, coin_id) when a read over a long history is slow
     pairs = set(pairs)
     if not pairs:
         return {}
@@ -141,6 +144,8 @@ def replay_flags(trades: pd.DataFrame, first_recv: pd.Series | None = None) -> p
 def _replay(recv: np.ndarray, first_recv: np.ndarray, no_book: np.ndarray) -> np.ndarray:
     """The two conditions of ``replay_flags`` on arrays (``first_recv`` is NaN where there is none). Both
     callers must derive ``no_book`` from ``AT_RECV``."""
+    # shortcut: a live trade in a connection's first trades message that precedes any book is flagged replay too,
+    # upgrade by storing the flag at collection time (a schema change) if that ever matters
     return (recv == first_recv) & no_book
 
 
@@ -301,6 +306,7 @@ class _Folder:
                 "coin": got["coin"], "seed": _numpy(got["is_snapshot"])}
 
     def trades(self, names: list[str], lo: int, hi: int) -> dict:
+        # shortcut: an old folder (no replay column) is read whole before windowing, upgrade by re-exporting it
         old = "replay" not in pq.read_schema(self.path / "trades.parquet").names
         got = self._table("trades.parquet", names, *((None, None) if old else (lo, hi)))
         ms = _ints(got["server_time"])

@@ -8,6 +8,8 @@ that Hyperliquid's tick is not constant per coin: prices are limited to 5 signif
 the C++ side (market_making_hyperliquid/src/Types.hpp) uses `price_multiplier = 100000` (10**5).
 """
 
+# shortcut: prices and sizes are 1e-8 integers, not half ticks, upgrade when a strategy needs tick arithmetic
+
 from __future__ import annotations
 
 from collections.abc import Sequence
