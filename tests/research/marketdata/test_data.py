@@ -377,8 +377,9 @@ def _assert_same_everywhere(md_session_factory, folder, windows=((LO, HI), (DAY 
             for load in (data.load_bbo, data.load_trades, data.load_coverage, data.load_gaps):
                 pd.testing.assert_frame_equal(load(coins, lo, hi, source=md_session_factory),
                                               load(coins, lo, hi, source=folder), obj=f"{load.__name__}{coins}")
-    pd.testing.assert_frame_equal(data.load_gaps("BTC", LO, HI, channel="bbo", source=md_session_factory),
-                                  data.load_gaps("BTC", LO, HI, channel="bbo", source=folder))
+    lo, hi = windows[0]
+    pd.testing.assert_frame_equal(data.load_gaps("BTC", lo, hi, channel="bbo", source=md_session_factory),
+                                  data.load_gaps("BTC", lo, hi, channel="bbo", source=folder))
 
 
 def test_folder_and_database_give_identical_frames(md_session, md_session_factory, tmp_path):
@@ -393,6 +394,25 @@ def test_folder_and_database_give_identical_frames(md_session, md_session_factor
     np.testing.assert_allclose(bbo[bbo["coin"] == "xyz:AAA"]["usdc_rate"].to_numpy(),
                                [np.nan, 1.001, 0.999, 0.999, np.nan, np.nan, 1.002])
     _assert_same_everywhere(md_session_factory, folder)
+
+
+def test_a_range_export_keeps_the_pairs_quote_in_force_at_its_start(md_session, md_session_factory, tmp_path):
+    from research.marketdata.export import export_range
+    _usdc_world(md_session)
+    after_first_pair_row, after_pair_gap = DAY + 6 * M, DAY + 9 * M
+    for start, expected in ((after_first_pair_row, [0.999, np.nan, np.nan, 1.002]),
+                            (after_pair_gap, [np.nan, np.nan, 1.002])):   # no quote in force across a gap
+        folder = tmp_path / f"from_{start}"
+        export_range(md_session_factory, start, HI, folder, log_dir=tmp_path, stablecoins=FOLDER_STABLES)
+        for source in (folder, md_session_factory):
+            rows = data.load_bbo("xyz:AAA", start, HI, source=source)
+            np.testing.assert_allclose(rows["usdc_rate"].to_numpy(), expected, err_msg=str(source))
+        _assert_same_everywhere(md_session_factory, folder, windows=((start, HI),))
+    def pair_row_times(start):
+        rows = pd.read_parquet(tmp_path / f"from_{start}" / "bbo.parquet", filters=[("coin", "==", "@230")])
+        return rows["server_time"].tolist()
+    assert pair_row_times(after_first_pair_row) == [DAY + 5 * M, DAY + 21 * M]    # the row before the range, then its own
+    assert pair_row_times(after_pair_gap) == [DAY + 21 * M]                       # a gap since: nothing in force
 
 
 def test_old_export_folder_without_replay_loads_the_same(md_session, md_session_factory, tmp_path):

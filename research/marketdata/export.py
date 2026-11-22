@@ -13,7 +13,8 @@ nearest double). Times are epoch milliseconds, UTC. Rows are read in chunks, so 
 however large the run is. Every run involved must have ended (an active run would export a moving
 target). A range ``[start, end)`` takes the rows whose ``server_time`` lies in it from every
 connection of every run that overlaps it; ``coverage.csv`` is clipped to it, so the time between two
-runs shows up as a gap. ``research.marketdata.data`` reads these folders back (``source=<folder>``).
+runs shows up as a gap. The one addition: each spot pair also brings its last bbo row before the start and
+its coverage from there (see ``_quotes_in_force``), so ``usdc_rate`` reads the same as from the database. ``research.marketdata.data`` reads these folders back (``source=<folder>``).
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ from typing import Callable
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from research import db
 from research.cli_types import csv_list, utc_time
@@ -177,6 +178,27 @@ def _selection_volumes(scope: RangeScope, selection_file, log_dir) -> dict[str, 
     return selection_from_logs(next(iter(scope.runs)), log_dir)    # the earliest run
 
 
+def _quotes_in_force(session, pair_ids: list[int], lo_ms: int, now_ms: int) -> tuple[list[int], list[tuple]]:
+    """What ``data.load_bbo`` needs of each spot pair (the stablecoin/USDC pairs that price non-USDC coins) to
+    know its ``usdc_rate`` from the first row of a range: the id of the pair's last bbo row before ``lo_ms`` and
+    the pair's coverage spans from that row to ``lo_ms``. Only when the pair was covered without a gap from
+    that row to ``lo_ms``: otherwise the rate is unknown there (the database reads NaN too) and the pair's
+    first row inside the range is the first to count."""
+    ids, spans = [], []
+    for pair_id in pair_ids:
+        last = session.execute(select(Bbo.id, Bbo.server_time).where(Bbo.coin_id == pair_id, Bbo.server_time < lo_ms)
+                               .order_by(Bbo.server_time.desc(), Bbo.id.desc()).limit(1)).first()
+        if last is None:
+            continue
+        row_id, at = last
+        found = [s for s in subscription_spans(session, scope_range(session, at, lo_ms, now_ms), [pair_id], now_ms,
+                                               (at, lo_ms)) if s[1] == "bbo"]
+        if merge_intervals((s[3], s[4]) for s in found) == [(at, lo_ms)]:
+            ids.append(row_id)
+            spans.extend(found)
+    return ids, spans
+
+
 def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path, *, now_ms: int,
             selection_file: str | Path | None = None,
             coins: list[str] | None = None, log_dir: str | Path = "logs",
@@ -205,13 +227,19 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
     conn_ids = list(conns)
     name_of = {k: v[0] for k, v in assets.items()}
     in_range = (lambda col: [col >= lo_ms, col < hi_ms]) if lo_ms is not None else (lambda col: [])
+    quote_ids, quote_spans = [], []
+    if lo_ms is not None:
+        with session_factory() as session:
+            quote_ids, quote_spans = _quotes_in_force(
+                session, [i for i, (name, _szd) in assets.items() if is_spot(name)], lo_ms, now_ms)
 
     # -- coverage.csv ----------------------------------------------------------------------------
     with open(out / "coverage.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["coin", "channel", "connection_id", "start_ms", "end_ms", "start_utc", "end_utc"])
         for coin_id, (name, _szd) in assets.items():
-            for _coin, channel, conn_id, begin, end in by_coin[coin_id]:
+            spans = [*(s for s in quote_spans if s[0] == coin_id), *by_coin[coin_id]]
+            for _coin, channel, conn_id, begin, end in spans:
                 w.writerow([name, channel, conn_id, begin, end, _utc(begin), _utc(end)])
 
     counts: dict[str, dict[str, int]] = {t.name: {} for t in _TABLES}
@@ -227,9 +255,11 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
         for table in _TABLES:
             read = ["coin_id", *table.extra, *table.columns]
             model = table.model
-            query = (select(*(getattr(model, c) for c in read))
-                     .where(model.connection_id.in_(conn_ids or [-1]), model.coin_id.in_(coin_ids or [-1]),
-                            *in_range(model.server_time))
+            wanted_rows = and_(model.connection_id.in_(conn_ids or [-1]), model.coin_id.in_(coin_ids or [-1]),
+                               *in_range(model.server_time))
+            if table.name == "bbo" and quote_ids:      # rows before the range, whatever their connection
+                wanted_rows = or_(wanted_rows, Bbo.id.in_(quote_ids))
+            query = (select(*(getattr(model, c) for c in read)).where(wanted_rows)
                      .order_by(*(getattr(model, c) for c in table.order)))
             schema = _schema(table)
             writer = pq.ParquetWriter(out / f"{table.name}.parquet", schema, compression="zstd")
@@ -372,7 +402,11 @@ def _readme(scope: RangeScope, window: tuple[int, int] | None, s: ExportSummary)
                   f"({_utc(scope.run_end[run_id])} UTC) is derived from its last stored row.")
     if window is not None:
         notes += ("\n\nThe range can start in the middle of a connection: such a connection has no starting-book "
-                  "(`is_snapshot`) row, because its snapshot was taken before the range began.")
+                  "(`is_snapshot`) row, because its snapshot was taken before the range began."
+                  "\n\nFor each spot pair (e.g. `@230`, USDH/USDC) that was collected without a gap up to the "
+                  "start, `bbo.parquet` also holds the pair's last row before the start (the pair's quote in force "
+                  "at the start) and `coverage.csv` its coverage from that row, so a non-USDC coin's `usdc_rate` is "
+                  "known from its first row. That row counts in `bbo_rows` and `first_utc` of the pair.")
     return f"""# Hyperliquid market data — {title}
 
 Collected from Hyperliquid's public websocket (`bbo` and `trades` channels) {span},
