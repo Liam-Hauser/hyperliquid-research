@@ -7,10 +7,11 @@ from unittest.mock import patch
 import pytest
 
 from _fakes import Keys, make_snap
+from research.marketdata import data
 from research.marketdata.dashboard import ASCII_GLYPHS, UNICODE_GLYPHS, TerminalDashboard
 from research.marketdata.inventory import (
     HOUR_MS, CoinInventory, Inventory, InventoryView, bucket_cells, build_inventory, load_counts,
-    load_coverage, load_inventory, make_loader, print_plain, render_inventory,
+    load_inventory, make_loader, print_plain, render_inventory,
 )
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run, Trade
 from research.marketdata.stablecoins import StableMap
@@ -230,8 +231,6 @@ def test_queries_against_the_test_database(md_session, md_session_factory):
     ])
     md_session.commit()
 
-    cov = load_coverage(md_session, now_ms=T0 + 5 * H)
-    assert cov == {"BTC": ("perpetual", ((T0, T0 + 2 * H), (T0 + 3 * H, T0 + 5 * H)))}
     counts = load_counts(md_session)
     assert counts["bbo"] == {"BTC": (2, T0 + 10, T0 + 3 * H + 10)}
     assert counts["trades"] == {"BTC": (1, T0 + 20, T0 + 20)}
@@ -241,6 +240,11 @@ def test_queries_against_the_test_database(md_session, md_session_factory):
                                  on_partial=partials.append)
     assert partials and not partials[0].counted and inv.counted
     assert [c.coin for c in inv.coins] == ["BTC"] and inv.coins[0].bbo_rows == 2 and stable is None
+    # one coverage rule: the connection that never closed crashed (its last row is hours old), so it ends at
+    # that row, exactly as data.load_coverage says, not at "now"
+    assert inv.coins[0].intervals == ((T0, T0 + 2 * H), (T0 + 3 * H, T0 + 3 * H + 10))
+    shown = data.load_coverage("BTC", T0, T0 + 5 * H, channel="bbo", source=md_session_factory)
+    assert [(t.value // 10**6, e.value // 10**6) for t, e in zip(shown["start"], shown["end"])]         == [(T0, T0 + 2 * H), (T0 + 3 * H, T0 + 3 * H + 10)]
 
 
 def test_spot_pairs_get_their_label_and_usdc_as_stable():

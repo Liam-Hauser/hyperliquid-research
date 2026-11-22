@@ -1,6 +1,7 @@
 """What is already in the market-data database: per coin, how much and when.
 
-``load_inventory`` reads coverage from the bookkeeping tables (fast: one row per subscription),
+``load_inventory`` reads coverage from the bookkeeping tables by the rule of ``coverage.py`` (one row per
+subscription, plus a last-stored-row lookup for each run that never closed),
 the stablecoin each coin is priced in (Hyperliquid API, once), and exact bbo/trade row counts
 (a GROUP BY over the big tables: seconds on a large database). ``render_inventory`` draws a table
 plus a timeline per coin that scrolls sideways. ``InventoryView`` loads on a background thread only
@@ -24,11 +25,11 @@ from sqlalchemy import func, select, text
 from research import db
 from research.data.hl_market_client import default_client
 from research.marketdata.coins import is_spot
-from research.marketdata.coverage import merge_intervals
+from research.marketdata.coverage import merge_intervals, scope_range, subscription_intervals
 from research.marketdata.dashboard import (
     ASCII_GLYPHS, BOLD, CYAN, DIM, ENTER_SCREEN, GREEN, LEAVE_SCREEN, RED, YELLOW, fit_line, paint, rule,
 )
-from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Trade
+from research.marketdata.schema import Asset, Bbo, Trade
 from research.marketdata.stablecoins import StableMap, load_stablecoins
 
 logger = logging.getLogger(__name__)
@@ -68,22 +69,22 @@ class Inventory:
 
 # -- loading --------------------------------------------------------------------------------------
 
-def load_coverage(session, now_ms: int) -> dict[str, tuple[str, tuple[tuple[int, int], ...]]]:
-    """coin -> (asset_type, merged intervals) from connection_subscriptions. An open subscription
-    runs to its connection's end, or to ``now_ms`` while the connection is still open."""
-    rows = session.execute(
-        select(Asset.name, Asset.asset_type, ConnectionSubscription.subscribed_at,
-               ConnectionSubscription.unsubscribed_at, Connection.ended_time)
-        .join(Connection, Connection.id == ConnectionSubscription.connection_id)
-        .join(Asset, Asset.id == ConnectionSubscription.coin_id)
-    ).all()
-    raw: dict[str, list[tuple[int, int]]] = {}
+def _coverage_by_coin(session, now_ms: int) -> dict[str, tuple[str, tuple[tuple[int, int], ...]]]:
+    """coin -> (asset_type, merged intervals over both channels), by the one coverage rule of
+    ``coverage.py`` (a run that crashed ends at its last stored row, a live one at ``now_ms``)."""
+    spans = subscription_intervals(session, scope_range(session, 0, now_ms, now_ms), None, now_ms, None)
+    raw: dict[int, list[tuple[int, int]]] = {}
+    for (coin_id, _channel), intervals in spans.items():
+        raw.setdefault(coin_id, []).extend(intervals)
+    assets = {i: (name, kind) for i, name, kind in session.execute(
+        select(Asset.id, Asset.name, Asset.asset_type).where(Asset.id.in_(list(raw) or [-1])))}
+    merged: dict[str, list[tuple[int, int]]] = {}
     types: dict[str, str] = {}
-    for name, kind, start, unsub, conn_end in rows:
-        end = unsub if unsub is not None else (conn_end if conn_end is not None else now_ms)
-        raw.setdefault(name, []).append((start, end))
+    for coin_id, intervals in raw.items():
+        name, kind = assets[coin_id]
+        merged.setdefault(name, []).extend(intervals)
         types[name] = kind
-    return {name: (types[name], tuple(merge_intervals(iv))) for name, iv in raw.items()}
+    return {name: (types[name], tuple(merge_intervals(iv))) for name, iv in merged.items()}
 
 
 COUNT_TIMEOUT_S = 120
@@ -142,7 +143,7 @@ def load_inventory(session_factory, client, *, now_ms: Callable[[], int] | None 
     retries later)."""
     clock = now_ms or (lambda: int(time.time() * 1000))
     with session_factory() as session:
-        coverage = load_coverage(session, clock())
+        coverage = _coverage_by_coin(session, clock())
     if on_partial is not None:
         on_partial(build_inventory(coverage, {}, stablecoins, clock()))
     fetched = stablecoins
