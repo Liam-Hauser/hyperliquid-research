@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 from research.marketdata.coins import is_spot
 from research.marketdata.collector import CollectorSnapshot
-from research.marketdata.diskguard import STOP_GB, WARN_GB
+from research.marketdata.diskguard import STOP_GB, warn_level_gb
 from research.marketdata.stablecoins import QuoteInfo
 from research.marketdata.status_file import STALE_AFTER_S, Extras
 from research.marketdata.units import PX_SCALE, from_fixed
@@ -106,10 +106,10 @@ def db_state(writer: dict) -> tuple[str, str]:
     return "ok", "g"
 
 
-def disk_level(gb: float | None) -> str:
+def disk_level(gb: float | None, stop_gb: float = STOP_GB) -> str:
     if gb is None:
         return ""
-    return "r" if gb < STOP_GB else "y" if gb < WARN_GB else "g"
+    return "r" if gb < stop_gb else "y" if gb < warn_level_gb(stop_gb) else "g"
 
 
 def queue_level(queued: int) -> str:

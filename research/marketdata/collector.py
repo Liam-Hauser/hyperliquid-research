@@ -24,6 +24,7 @@ from typing import Any
 from sqlalchemy import select
 
 from research.marketdata.assets import NoAvailableCoins, sync_perp_assets
+from research.marketdata.diskguard import STOP_GB
 from research.marketdata.parsers import (
     BboRecord,
     HyperliquidWsError,
@@ -88,6 +89,7 @@ class CollectorSnapshot:
     coins: list[CoinSnapshot]
     malformed: int = 0           # unparseable messages dropped
     disk_free_gb: float | None = None   # lowest free space over the guarded paths (None: no guard/reading)
+    disk_stop_gb: float = STOP_GB       # the disk guard's stop level (the viewers colour disk_free_gb by it)
 
 
 def _message_coin(msg: dict) -> Any:
@@ -170,6 +172,7 @@ class MarketDataCollector:
         self._notes_prefix = notes_prefix
         self._disk_guard = disk_guard       # .check() -> "ok"|"warn"|"stop", .lowest_gb; None: unguarded
         self._disk_free_gb: float | None = None
+        self._disk_stop_gb = disk_guard.stop_gb if disk_guard is not None else STOP_GB
         self.stopped_for_low_disk = False   # set when the disk guard ended the run (the CLI exits 4)
         self._ui = ui                      # optional live display: ui.tick(CollectorSnapshot)
         self._ui_interval_s = ui_interval_s
@@ -342,7 +345,7 @@ class MarketDataCollector:
             reconnects=ws.reconnect_count if ws is not None else 0, outages=self._outages,
             outage_ms=self._outage_ms, writer=self._writer.stats(),
             dropped_unattributed=self._dropped_unattributed, coins=coins, malformed=self._malformed,
-            disk_free_gb=self._disk_free_gb,
+            disk_free_gb=self._disk_free_gb, disk_stop_gb=self._disk_stop_gb,
         )
 
     def _tick_ui(self) -> None:

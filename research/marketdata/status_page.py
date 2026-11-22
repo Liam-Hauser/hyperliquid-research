@@ -166,7 +166,7 @@ def render_status_html(snap: CollectorSnapshot, quotes: QuoteInfo, extras: Extra
     ]
     if snap.disk_free_gb is not None:
         cards.append(_card("disk free", f"{snap.disk_free_gb:.0f} GB",
-                           "" if (disk := disk_level(snap.disk_free_gb)) == "g" else disk))
+                           "" if (disk := disk_level(snap.disk_free_gb, snap.disk_stop_gb)) == "g" else disk))
     if snap.dropped_unattributed:
         cards.append(_card("dropped", f"{snap.dropped_unattributed:,}", "y"))
     if snap.malformed:

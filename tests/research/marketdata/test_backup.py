@@ -41,19 +41,21 @@ def program_files(tmp_path, monkeypatch):
     return tmp_path   # the real lookup inside an install's bin folder, never on the machine's PATH
 
 
-def test_find_pg_tool_takes_the_server_major_over_missing_or_older_installs(program_files):
+def test_find_pg_tool_takes_the_server_major_over_missing_older_or_newer_installs(program_files):
     _install(program_files, 15)
     _install(program_files, 16)
     wanted = _install(program_files, 17)
-    (program_files / "PostgreSQL" / "18").mkdir()                      # an install without bin
+    _install(program_files, 18)
+    (program_files / "PostgreSQL" / "19").mkdir()                      # an install without bin
     assert find_pg_tool("pg_dump", 17).parent == wanted
     assert find_pg_tool("pg_dump", 17).stem == "pg_dump"
 
 
-def test_find_pg_tool_takes_the_highest_major_that_is_not_older_than_the_server(program_files):
-    _install(program_files, 17)
-    newest = _install(program_files, 18)
-    assert find_pg_tool("pg_dump", 17).parent == newest
+def test_find_pg_tool_falls_back_to_the_lowest_newer_major(program_files):
+    _install(program_files, 16)
+    wanted = _install(program_files, 18)
+    _install(program_files, 19)
+    assert find_pg_tool("pg_dump", 17).parent == wanted
 
 
 def test_find_pg_tool_names_what_it_searched_when_nothing_fits(program_files):
@@ -64,10 +66,17 @@ def test_find_pg_tool_names_what_it_searched_when_nothing_fits(program_files):
     assert "pg_dump" in message and "17" in message and str(program_files) in message and "PATH" in message
 
 
-def test_find_pg_tool_prefers_the_path(program_files, monkeypatch):
-    _install(program_files, 17)
-    monkeypatch.setattr(backup.shutil, "which", lambda name, path=None: "/usr/bin/pg_dump")
-    assert find_pg_tool("pg_dump", 17) == Path("/usr/bin/pg_dump")
+@pytest.mark.parametrize("path_major, expected", [(17, Path("/usr/bin/pg_dump")), (18, "install 17"), (16, "install 17")])
+def test_find_pg_tool_uses_the_path_tool_only_when_it_is_the_right_major(program_files, monkeypatch, path_major,
+                                                                         expected):
+    installed = _install(program_files, 17)
+    real = backup.shutil.which
+    monkeypatch.setattr(backup.shutil, "which", lambda name, path=None: real(name, path=path) if path
+                        else "/usr/bin/pg_dump")
+    monkeypatch.setattr(backup.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(
+        argv, 0, stdout=f"pg_dump (PostgreSQL) {path_major}.1\n", stderr=""))
+    found = find_pg_tool("pg_dump", 17)
+    assert found == (installed / "pg_dump.exe" if expected == "install 17" else expected)
 
 
 # -- backup_database with recorded subprocess calls -----------------------------------------------------------
@@ -91,7 +100,8 @@ class FakeTools:
         if tool == "pg_dump":
             Path(argv[argv.index("--file") + 1]).write_bytes(b"dump")
         failure = self.fail.get(tool)
-        return subprocess.CompletedProcess(argv, 1 if failure else 0, stdout="", stderr=failure or "")
+        stdout = "; Dumped from database version: 17.6\n; Dumped by pg_dump version: 17.6\n" if tool == "pg_restore" else ""
+        return subprocess.CompletedProcess(argv, 1 if failure else 0, stdout=stdout, stderr=failure or "")
 
     def names(self):
         return [Path(argv[0]).stem for argv, _ in self.calls]
@@ -110,6 +120,7 @@ def test_backup_writes_a_named_dump_checks_it_and_keeps_the_password_off_the_com
     result = backup_database(test_url, tmp_path, now_utc=NOW)
     assert result.path == tmp_path / "hl_general_test_2026-11-22T1830Z.dump"
     assert result.path.read_bytes() == b"dump" and result.size_bytes == 4 and result.seconds >= 0
+    assert result.pg_dump_major == 17
     assert sorted(p.name for p in tmp_path.iterdir()) == [result.path.name]            # no .partial left
     assert tools.names() == ["pg_dump", "pg_restore"]
     dump_argv, dump_kwargs = tools.calls[0]
@@ -160,13 +171,14 @@ def test_restore_refuses_a_missing_dump_file(tools, tmp_path):
         restore_database(tmp_path / "nope.dump", "postgresql://u:p@localhost:5432/hl_copy", replace=False)
 
 
-def test_the_cli_commands_take_their_arguments(monkeypatch, tmp_path):
+def test_the_cli_commands_take_their_arguments(monkeypatch, tmp_path, capsys):
     seen = {}
     monkeypatch.setenv("MARKET_DATA_DATABASE_URL", "postgresql://u:p@localhost:5432/hl_general")
     monkeypatch.setattr(backup, "backup_database", lambda url, out_dir, *, now_utc: seen.update(
-        url=url, out=out_dir) or backup.BackupResult(out_dir / "x.dump", 3 * 1024 ** 2, 1.5))
+        url=url, out=out_dir) or backup.BackupResult(out_dir / "x.dump", 3 * 1024 ** 2, 1.5, 17))
     main(["backup", "--out", str(tmp_path)])
     assert seen == {"url": "postgresql://u:p@localhost:5432/hl_general", "out": tmp_path}
+    assert "3.0 MB" in (out := capsys.readouterr().out) and "pg_dump 17" in out and "PostgreSQL 17 or newer" in out
     monkeypatch.setattr(backup, "restore_database", lambda dump, url, *, replace: seen.update(
         dump=dump, replace=replace))
     main(["restore", "--from", str(tmp_path / "x.dump"), "--replace"])

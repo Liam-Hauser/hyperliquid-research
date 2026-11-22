@@ -37,7 +37,7 @@ def through_json(snap, quotes=NO_QUOTES):
 
 
 def test_round_trip_is_exact_through_real_json():
-    snap = make_snap(3)
+    snap = make_snap(3, disk_stop_gb=25.0)
     doc = json.loads(json.dumps(snapshot_to_json(snap, quotes_to_json(QUOTES))))
     assert through_json(snap, QUOTES) == (snap, QUOTES, Extras())
     assert doc["version"] == 2
@@ -46,7 +46,7 @@ def test_round_trip_is_exact_through_real_json():
     assert doc["quotes"]["stable_of"] == {"xyz:NVDA": "USDH"}          # USDC coins are not written
     back = through_json(snap, QUOTES)[0]
     assert back.coins[1].bid_px is None and back.coins[2].ask_px is None and back.coins[1].last_msg_ms is None
-    assert (back.malformed, back.disk_free_gb) == (7, 123.456)
+    assert (back.malformed, back.disk_free_gb, back.disk_stop_gb) == (7, 123.456, 25.0)
     assert type(back.coins[0].bid_px) is int and type(back.started_ms) is int
 
 
@@ -591,3 +591,9 @@ def test_dashboard_draws_a_message_source():
     dash.tick(lambda: "no status file yet (logs/status.json)")
     dash.close()
     assert "no status file yet" in plain(out.getvalue())
+
+
+def test_a_file_from_before_the_stop_level_was_recorded_still_parses_with_the_default_level():
+    doc = good_doc()
+    del doc["disk_stop_gb"]
+    assert parse_status(doc)[0].disk_stop_gb == 5.0

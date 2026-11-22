@@ -896,6 +896,7 @@ class StubGuard:
     def __init__(self, verdicts, lowest=None):
         self.verdicts = list(verdicts)
         self.lowest_gb = lowest
+        self.stop_gb = 5.0
         self.checks = 0
 
     def check(self):
@@ -935,6 +936,7 @@ def test_disk_guard_is_checked_every_status_tick_and_warn_does_not_stop():
 def test_a_broken_disk_guard_never_stops_collection():
     class Broken:
         lowest_gb = None
+        stop_gb = 5.0
 
         def check(self):
             raise RuntimeError("boom")
@@ -950,6 +952,14 @@ def test_a_broken_disk_guard_never_stops_collection():
 def test_snapshot_disk_free_defaults_to_none_without_a_guard():
     collector, *_ = make_collector([lambda ws: ws.connect(1_000)])
     assert collector.snapshot().disk_free_gb is None
+    assert collector.snapshot().disk_stop_gb == 5.0
+
+
+def test_snapshot_carries_the_guards_stop_level():
+    guard = StubGuard(["ok"], lowest=50.0)
+    guard.stop_gb = 25.0
+    collector, *_ = make_collector([lambda ws: ws.connect(1_000)], disk_guard=guard)
+    assert collector.snapshot().disk_stop_gb == 25.0
 
 
 def test_disk_guard_stop_sets_stopped_for_low_disk_and_a_normal_end_does_not():

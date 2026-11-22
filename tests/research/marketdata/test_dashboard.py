@@ -379,3 +379,12 @@ def test_screen_helpers_are_the_one_definition_of_entering_leaving_and_painting(
     dash.tick(lambda: snap())
     dash.close()
     assert out.getvalue().startswith(ENTER_SCREEN) and out.getvalue().endswith(LEAVE_SCREEN)
+
+
+def test_disk_colours_follow_the_configured_stop_level():
+    from research.marketdata.view import disk_level
+    assert [disk_level(gb, 25.0) for gb in (10, 60, 120)] == ["r", "y", "g"]       # warn below 4 x 25
+    assert [disk_level(gb) for gb in (3, 12, 30)] == ["r", "y", "g"]               # the default 5 / 20
+    warn = next(line for line in render(snap(disk_free_gb=60.0, disk_stop_gb=25.0), Extras(), width=110)
+                if "disk" in ANSI.sub("", line))
+    assert "\x1b[33mdisk 60 GB free" in warn.replace("   ", "")

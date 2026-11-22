@@ -17,6 +17,11 @@ WARN_GB = 20.0   # warn below this much free space (never below four times the s
 STOP_GB = 5.0    # ... stop the run cleanly below this (default; `collect --min-free-gb` sets it)
 
 
+def warn_level_gb(stop_gb: float) -> float:
+    """Free GB below which to warn: ``WARN_GB``, but never under four times the stop level."""
+    return max(WARN_GB, 4 * stop_gb)
+
+
 def default_free_gb(path: Path) -> float | None:
     """Free space in GB on the volume holding ``path``; None if it can't be read."""
     try:
@@ -31,7 +36,7 @@ class DiskGuard:
     def __init__(self, paths: list[Path], stop_gb: float = STOP_GB) -> None:
         self._paths = list(paths)
         self.stop_gb = stop_gb
-        self.warn_gb = max(WARN_GB, 4 * stop_gb)
+        self.warn_gb = warn_level_gb(stop_gb)
         self._warned = False
         self.lowest_gb: float | None = None   # minimum over the readable paths at the last check
 

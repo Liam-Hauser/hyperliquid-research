@@ -235,7 +235,7 @@ A run a crash left open is closed at the next `collect` start (ended at its last
 next run's start); an export of a still-unclosed older run derives the same end and says so in the README.
 
 **Copying the whole database** to another machine (PostgreSQL 17 + TimescaleDB 2.21.x, `pg_dump`/`pg_restore`
-installed; found on PATH or under `C:\Program Files\PostgreSQL\<major>\bin`):
+installed; the tool of the server's own major version, found on PATH or under `C:\Program Files\PostgreSQL\<major>\bin`):
 
 ```
 python -m research.cli backup --out E:\backups          # reads the database only; E:\backups\hl_general_<UTC time>.dump
@@ -243,7 +243,7 @@ python -m research.cli restore --from E:\backups\hl_general_2026-11-22T1830Z.dum
 ```
 
 `backup` works while a collector runs (one consistent snapshot), refuses to start when the drive has less than 1.5x
-the database size free, and only names the file after reading it back. `restore` goes into the empty database
+the database size free, and only names the file after reading it back; the printed line says which `pg_dump` made it (the other machine needs that PostgreSQL major or newer). `restore` goes into the empty database
 `MARKET_DATA_DATABASE_URL` names (`createdb` it first), refuses one that already holds runs unless `--replace` (which
 drops everything in it), and never restores into a test or other-system database.
 

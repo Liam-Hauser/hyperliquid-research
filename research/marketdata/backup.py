@@ -8,6 +8,7 @@ environment, never on a command line or in a message, and they never prompt (`--
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -32,22 +33,41 @@ class BackupResult:
     path: Path
     size_bytes: int
     seconds: float
+    pg_dump_major: int | None   # the version of the tool that wrote it: the other machine needs at least this
+
+
+def _major_reported_by(tool: str) -> int | None:
+    """The major version a tool says it is (`pg_dump (PostgreSQL) 17.6`); None if it will not say."""
+    try:
+        done = subprocess.run([tool, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    found = re.search(r"\) (\d+)", done.stdout)
+    return int(found.group(1)) if found else None
 
 
 def find_pg_tool(name: str, server_major: int) -> Path:
-    """``pg_dump`` / ``pg_restore`` from PATH, else from the highest ``<ProgramFiles>/PostgreSQL/<major>/bin``
-    whose major is at least the server's (an older tool refuses a newer server)."""
-    if found := shutil.which(name):
-        return Path(found)
+    """``pg_dump`` / ``pg_restore`` of the server's major version, else of the lowest newer one. Never a newer one
+    when the server's is installed: a dump from a newer pg_dump may not restore on the PostgreSQL 17 of another
+    machine, and an older tool refuses the server. Looks on PATH (asking the tool its version) and in
+    ``<ProgramFiles>/PostgreSQL/<major>/bin``."""
+    candidates: dict[int, Path] = {}
     root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "PostgreSQL"
-    majors = sorted((int(d.name) for d in root.glob("[0-9]*") if d.name.isdigit() and int(d.name) >= server_major),
-                    reverse=True)
-    for major in majors:
-        if found := shutil.which(name, path=str(root / str(major) / "bin")):
-            return Path(found)
-    raise SystemExit(f"{name} for PostgreSQL {server_major} or newer not found: searched PATH and "
-                     f"{root}{os.sep}<major>{os.sep}bin (majors found: {majors or 'none'}). Install the "
-                     f"PostgreSQL {server_major} command line tools or put their folder on PATH.")
+    for folder in sorted(root.glob("[0-9]*"), key=lambda d: d.name):
+        if folder.name.isdigit() and (found := shutil.which(name, path=str(folder / "bin"))):
+            candidates[int(folder.name)] = Path(found)
+    on_path = shutil.which(name)
+    path_major = _major_reported_by(on_path) if on_path else None
+    if path_major is not None:
+        candidates[path_major] = Path(on_path)   # PATH is the user's own choice: it wins a tie
+    usable = [major for major in candidates if major >= server_major]
+    if usable:
+        return candidates[min(usable)]
+    raise SystemExit(f"{name} for PostgreSQL {server_major} or newer not found: searched PATH "
+                     f"({f'found major {path_major}' if path_major is not None else 'not found'}) and "
+                     f"{root}{os.sep}<major>{os.sep}bin (majors with {name}: {sorted(candidates) or 'none'}). "
+                     f"Install the PostgreSQL {server_major} command line tools or put their folder on PATH.")
 
 
 def _server_major_and_size(url: str) -> tuple[int, int]:
@@ -67,8 +87,8 @@ def _connection_args(parsed: URL) -> list[str]:
     return [part for flag, value in flags if value for part in (flag, str(value))] + ["--no-password"]
 
 
-def _run_tool(argv: list, parsed: URL, timeout_s: int) -> None:
-    """Run one PostgreSQL tool; SystemExit with its own error text if it fails or hangs."""
+def _run_tool(argv: list, parsed: URL, timeout_s: int) -> str:
+    """Run one PostgreSQL tool and return its stdout; SystemExit with its own error text if it fails or hangs."""
     tool = Path(argv[0]).stem
     env = {**os.environ, "PGCONNECT_TIMEOUT": "10"}
     if parsed.password:
@@ -80,6 +100,7 @@ def _run_tool(argv: list, parsed: URL, timeout_s: int) -> None:
         raise SystemExit(f"{tool} did not finish within {timeout_s // 60} minutes and was stopped") from None
     if done.returncode:
         raise SystemExit(f"{tool} failed (exit code {done.returncode}): {done.stderr.strip()[-2000:]}")
+    return done.stdout
 
 
 def backup_database(url: str, out_dir: Path, *, now_utc: datetime) -> BackupResult:
@@ -100,12 +121,14 @@ def backup_database(url: str, out_dir: Path, *, now_utc: datetime) -> BackupResu
     try:
         _run_tool([pg_dump, "--format=custom", "--no-owner", "--file", partial, *_connection_args(parsed),
                    "--dbname", parsed.database], parsed, TOOL_TIMEOUT_S)
-        _run_tool([pg_restore, "--list", partial, "--no-password"], parsed, LIST_TIMEOUT_S)
+        contents = _run_tool([pg_restore, "--list", partial, "--no-password"], parsed, LIST_TIMEOUT_S)
         os.replace(partial, final)
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
-    return BackupResult(final, final.stat().st_size, time.monotonic() - started)
+    written_by = re.search(r"Dumped by pg_dump version: (\d+)", contents)
+    return BackupResult(final, final.stat().st_size, time.monotonic() - started,
+                        int(written_by.group(1)) if written_by else None)
 
 
 def restore_database(dump: Path, url: str, *, replace: bool) -> None:
@@ -156,7 +179,9 @@ def add_backup_parser(subparsers) -> None:
 
 def run_backup(args) -> None:
     result = backup_database(db.database_url(), args.out, now_utc=datetime.now(timezone.utc))
-    print(f"wrote {result.path}  {result.size_bytes / 1024 ** 2:,.1f} MB  in {result.seconds:,.0f} s")
+    needs = f"  made by pg_dump {result.pg_dump_major}: restore needs PostgreSQL {result.pg_dump_major} or newer" \
+        if result.pg_dump_major else ""
+    print(f"wrote {result.path}  {result.size_bytes / 1024 ** 2:,.1f} MB  in {result.seconds:,.0f} s{needs}")
 
 
 def add_restore_parser(subparsers) -> None:

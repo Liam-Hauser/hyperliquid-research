@@ -170,7 +170,7 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
         proc.append(f"unparseable messages {snap.malformed:,}")
     proc_line = [(" " + "   ".join(proc), DIM)]   # always present: the layout stays fixed
     if snap.disk_free_gb is not None:
-        disk_style = {"r": RED, "y": YELLOW}.get(disk_level(snap.disk_free_gb), DIM)
+        disk_style = {"r": RED, "y": YELLOW}.get(disk_level(snap.disk_free_gb, snap.disk_stop_gb), DIM)
         proc_line.append((f"   disk {snap.disk_free_gb:.0f} GB free", disk_style))
     lines.append(proc_line)
     lines.append([])

@@ -76,7 +76,7 @@ def parse_status(doc: dict[str, Any]) -> tuple[CollectorSnapshot, QuoteInfo, Ext
         if doc["version"] != VERSION:
             raise ValueError(f"status file version {doc['version']!r} is from a different collector version")
         coins = [CoinSnapshot(*row) for row in doc["coins"]]
-        snap = CollectorSnapshot(**{k: doc[k] for k in _SNAPSHOT_KEYS}, coins=coins)
+        snap = CollectorSnapshot(**{k: doc[k] for k in _SNAPSHOT_KEYS if k in doc}, coins=coins)   # an older file lacks newer optional keys
         q = doc["quotes"]
         stable_of, pair_of = dict(q["stable_of"]), dict(q["pair_of"])
         if pair_of:   # the stable column exists only then: a perp that is not listed is USDC-priced
