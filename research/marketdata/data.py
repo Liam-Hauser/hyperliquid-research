@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import csv
 import functools
+import logging
 import os
 import time
 from collections.abc import Iterable, Iterator, Sequence
@@ -45,6 +46,8 @@ from research.marketdata.schema import Asset, Bbo, Trade
 from research.marketdata.stablecoins import USDC, StableMap, load_stablecoins
 from research.marketdata.units import SCALES, to_float_array
 from research.timeutil import parse_time
+
+logger = logging.getLogger(__name__)
 
 CHUNK_ROWS = 200_000
 CHANNELS = ("bbo", "trades")
@@ -348,11 +351,22 @@ def _default_factory() -> sessionmaker:
     return session_factory()
 
 
-@functools.cache
-def _stable_map() -> StableMap:
-    """Coin -> stablecoin, from the Hyperliquid API once per process."""
+@functools.cache      # a failure raises, so it is not cached: the next read tries the API again
+def _loaded_stable_map() -> StableMap:
     from research.data.hl_market_client import default_client
     return load_stablecoins(default_client())
+
+
+def _stable_map() -> StableMap:
+    """Coin -> stablecoin, from the Hyperliquid API once per process. API unreachable: one WARNING and the
+    map that needs no lookup (native perps and spot pairs in USDC; a HIP-3 dex is "?", so its ``usdc_rate``
+    is NaN, never guessed)."""
+    try:
+        return _loaded_stable_map()
+    except Exception as exc:  # noqa: BLE001 - stored data stays readable offline
+        logger.warning("could not look up the stablecoins (%s); HIP-3 coins get stable '?' and a NaN usdc_rate "
+                       "until the Hyperliquid API is reachable", exc)
+        return StableMap({"": USDC}, {})
 
 
 def _source(source) -> _Database | _Folder:
@@ -462,7 +476,8 @@ def load_bbo(coins: str | Sequence[str], start, end, *, source=None) -> pd.DataF
     at or before the row's time (read over the range plus the pair's last row before it); NaN before the
     pair's first row, where the row's time is in a gap of the pair's bbo coverage, when that pair row is from
     before such a gap (after a re-subscribe, until the pair's next row), or when the pair was not collected
-    (never guessed). The coin -> stablecoin map comes from the Hyperliquid API, once per process."""
+    (never guessed). The coin -> stablecoin map comes from the Hyperliquid API, once per process; when the API is
+    unreachable a WARNING is logged and a HIP-3 coin's ``stable`` is "?" with a NaN ``usdc_rate``."""
     lo, hi = _range(start, end)
     names = _names(coins)
     with _source(source) as src:

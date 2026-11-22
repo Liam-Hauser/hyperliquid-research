@@ -1,5 +1,7 @@
 """The research data API on the database (hl_general_test): columns, dtypes, flags, coverage, usdc_rate."""
+import logging
 import time
+import types
 
 import numpy as np
 import pandas as pd
@@ -26,6 +28,9 @@ TRADE_DTYPES = {
     "connection_id": "Int64", "hash": "object", "buyer": "object", "seller": "object",
 }
 SPAN_DTYPES = {"coin": "object", "channel": "object", "start": "datetime64[ns, UTC]", "end": "datetime64[ns, UTC]"}
+
+
+REAL_STABLE_MAP = data._stable_map
 
 
 @pytest.fixture(autouse=True)
@@ -273,6 +278,33 @@ def test_usdc_rate(md_session, md_session_factory):
     np.testing.assert_allclose(late["usdc_rate"].to_numpy(), [0.999, np.nan, np.nan, 1.002])
     pairs = data.load_bbo("@230", DAY, DAY + 30 * M, source=md_session_factory)
     assert set(pairs["stable"]) == {"USDC"} and "usdc_rate" not in pairs
+
+
+def test_reads_work_offline_and_never_guess_an_unknown_stablecoin(md_session, md_session_factory, monkeypatch,
+                                                                    caplog):
+    import research.data.hl_market_client as hl_client
+    _usdc_world(md_session)
+    data._loaded_stable_map.cache_clear()
+    monkeypatch.setattr(data, "_stable_map", REAL_STABLE_MAP)
+    outage = types.SimpleNamespace(spot_meta=lambda: (_ for _ in ()).throw(ConnectionError("no network")))
+    monkeypatch.setattr(hl_client, "default_client", lambda: outage)
+
+    with caplog.at_level(logging.WARNING, logger="research.marketdata.data"):
+        bbo = data.load_bbo(["BTC", "@230", "xyz:AAA"], DAY, DAY + 30 * M, source=md_session_factory)
+    assert [r.levelno for r in caplog.records] == [logging.WARNING] and "no network" in caplog.text
+    assert bbo.groupby("coin")["stable"].first().to_dict() == {"@230": "USDC", "BTC": "USDC", "xyz:AAA": "?"}
+    rate = bbo.groupby("coin")["usdc_rate"]
+    assert rate.apply(lambda s: s.eq(1.0).all()).to_dict() == {"@230": True, "BTC": True, "xyz:AAA": False}
+    assert bbo.loc[bbo["coin"] == "xyz:AAA", "usdc_rate"].isna().all()           # never 1.0 for an unknown
+    assert data.load_trades("BTC", DAY, DAY + 30 * M, source=md_session_factory)["tid"].tolist() == [6]
+
+    healthy = types.SimpleNamespace(
+        spot_meta=lambda: {"tokens": [{"index": 0, "name": "USDC"}], "universe": []},
+        perp_dexs=lambda: [], meta=lambda dex: {})
+    monkeypatch.setattr(hl_client, "default_client", lambda: healthy)         # the outage was not cached
+    assert set(data.load_bbo("xyz:AAA", DAY, DAY + 30 * M, source=md_session_factory)["stable"]) == {"?"}
+    assert data._loaded_stable_map() is data._loaded_stable_map()
+    data._loaded_stable_map.cache_clear()
 
 
 def test_with_mid_before_never_uses_equal_time_or_other_connection(md_session, md_session_factory):
