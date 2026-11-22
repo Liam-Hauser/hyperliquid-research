@@ -25,7 +25,6 @@ from sqlalchemy import select
 
 from research.marketdata.assets import NoAvailableCoins, sync_perp_assets
 from research.marketdata.parsers import (
-    DATA_CHANNELS,
     BboRecord,
     HyperliquidWsError,
     TradeRecord,
@@ -145,12 +144,6 @@ class MarketDataCollector:
         status_writer: Any = None,
         ws_client_factory: Callable[..., Any] = HyperliquidWsClient,
     ) -> None:
-        unknown = [c for c in channels if c not in DATA_CHANNELS]
-        if unknown:
-            raise ValueError(
-                f"unsupported channels: {', '.join(unknown)} "
-                f"(supported: {', '.join(DATA_CHANNELS)})"
-            )
         if not coins:
             raise ValueError("no coins given")
         if not channels:

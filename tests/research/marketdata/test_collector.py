@@ -395,11 +395,6 @@ def test_status_line_mem_unknown_when_rss_unreadable(caplog, monkeypatch):
     assert " mem=?" in line
 
 
-def test_rejects_unknown_channel():
-    with pytest.raises(ValueError, match="l2Book"):
-        MarketDataCollector(["BTC"], ["l2Book"], FakeSession, object(), duration_s=1, writer=FakeWriter())
-
-
 def test_stop_ends_run_early():
     script = [lambda ws: ws.connect(1_000)]
     collector, _, tracker, _, _ = make_collector(script, duration_s=30)

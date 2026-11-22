@@ -59,16 +59,17 @@ def test_main_dispatches_every_command_via_func():
         assert callable(sub.get_default("func")), name
 
 
-@pytest.mark.parametrize("command, runner, code", [("watch", "run_watch", 1), ("status-page", "run_status_page", 2),
-                                                   ("watch", "run_watch", 0)])
+@pytest.mark.parametrize("command, runner, code", [("watch", "run_watch", 1), ("status-page", "run_status_page", 2)])
 def test_main_exits_with_the_code_a_viewer_command_returns(monkeypatch, command, runner, code):
     monkeypatch.setattr(viewer_cli, runner, lambda args: code)
-    if code == 0:
-        main([command])
-        return
     with pytest.raises(SystemExit) as exc:
         main([command])
     assert exc.value.code == code
+
+
+def test_main_returns_normally_when_a_viewer_command_returns_zero(monkeypatch):
+    monkeypatch.setattr(viewer_cli, "run_watch", lambda args: 0)
+    main(["watch"])
 
 
 def test_main_dispatches_backfill_command_to_the_right_functions(monkeypatch, capsys):

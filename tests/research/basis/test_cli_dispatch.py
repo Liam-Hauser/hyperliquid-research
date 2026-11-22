@@ -2,7 +2,7 @@ from research import cli
 from research.basis import screen_cli
 
 
-def test_screen_is_dispatched_before_any_session_factory_is_created(monkeypatch):
+def test_screen_runs_without_creating_a_session_factory(monkeypatch):
     called = {}
 
     def boom(*a, **k):
