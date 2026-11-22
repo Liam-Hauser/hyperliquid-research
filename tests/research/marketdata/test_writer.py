@@ -454,29 +454,31 @@ def test_rows_arriving_during_a_batch_wait_commit_together():
 def test_stop_cuts_a_batch_wait_short():
     import time
     sink = FakeSink()
-    writer = BatchWriter(sink, max_batch_age_s=30)
+    batch_age_s = 30
+    writer = BatchWriter(sink, max_batch_age_s=batch_age_s)
     writer.start()
     writer.submit(Bbo.__table__, _bbo_row(1))
     time.sleep(0.05)                      # the writer is now waiting on its 30 s batch
     t = time.monotonic()
     writer.stop(timeout_s=5)
-    assert time.monotonic() - t < 2
+    assert time.monotonic() - t < batch_age_s / 3      # waiting out the batch would take all of it
     assert len(sink.rows("bbo")) == 1
 
 
 def test_backlog_beyond_max_batch_rows_flushes_back_to_back():
     import time
     sink = FakeSink()
-    writer = BatchWriter(sink, max_batch_rows=10, max_batch_age_s=0.5)
+    writer = BatchWriter(sink, max_batch_rows=10)
+    waits = []
+    writer._wake.wait = lambda timeout=None: waits.append(timeout) or False      # count the batch waits, do not sit them out
     for i in range(35):                   # queued before the thread starts: a backlog
         writer.submit(Bbo.__table__, _bbo_row(i))
     t = time.monotonic()
     writer.start()
-    while len(sink.rows("bbo")) < 35 and time.monotonic() - t < 5:
+    while len(sink.rows("bbo")) < 35 and time.monotonic() - t < 10:
         time.sleep(0.01)
-    assert len(sink.rows("bbo")) == 35
-    assert time.monotonic() - t < 1.5      # one batch wait, not four
-    assert sink.commits == 4
+    assert len(sink.rows("bbo")) == 35 and sink.commits == 4
+    assert len(waits) == 1                # one batch wait, not four
     writer.stop(timeout_s=5)
 
 

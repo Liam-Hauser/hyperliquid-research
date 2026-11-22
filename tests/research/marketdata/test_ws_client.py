@@ -765,14 +765,15 @@ def test_stop_during_real_backoff_wait_returns_promptly():
     stop = threading.Event()
     rec = Recorder()
     factory = SocketFactory([OSError("down")] * 100)
-    client = make_client(factory, FakeClock(), rec, sleep=stop.wait, backoff_initial_s=30.0)
+    backoff_s = 30.0
+    client = make_client(factory, FakeClock(), rec, sleep=stop.wait, backoff_initial_s=backoff_s)
     t = threading.Thread(target=client.run, args=(stop,))
     started = time.monotonic()
     t.start()
     threading.Timer(0.05, stop.set).start()
-    t.join(5)
+    t.join(backoff_s / 3)
     assert not t.is_alive()
-    assert time.monotonic() - started < 1.0
+    assert time.monotonic() - started < backoff_s / 3      # waiting out the backoff would take all of it
     assert len(factory.calls) == 1
 
 

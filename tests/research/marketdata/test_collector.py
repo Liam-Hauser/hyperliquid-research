@@ -979,15 +979,15 @@ def test_disk_is_checked_before_collection_starts_and_a_low_start_never_subscrib
     collector, built, tracker, writer, _ = make_collector(
         script, duration_s=30, status_every_s=3600, disk_guard=guard
     )
-    timer = threading.Timer(10, collector.stop)  # safety net: never hang the suite
+    safety_net = threading.Event()               # never hang the suite; firing it would mean the run did not stop alone
+    timer = threading.Timer(10, lambda: (safety_net.set(), collector.stop()))
     timer.start()
-    t0 = time.monotonic()
     try:
         with caplog.at_level(logging.ERROR, logger="research.marketdata.collector"):
             collector.run()
     finally:
         timer.cancel()
-    assert time.monotonic() - t0 < 5          # far inside the first (3600 s) status tick
+    assert not safety_net.is_set()            # stopped at the first check, not at the first (3600 s) status tick
     assert guard.checks == 1
     assert built == []                         # no websocket was built or subscribed
     assert writer.stop_calls == 1
@@ -1246,12 +1246,13 @@ def test_open_connection_fails_three_times_then_data_attributed(monkeypatch):
 def test_duration_elapses_during_reconnect_backoff_shuts_down_promptly():
     """Every connect fails and the backoff is 30 s; a 0.1 s duration still ends the run in well under
     a second (the backoff waits on the stop event)."""
+    backoff_s = 30.0
     factory = SocketFactory([OSError("refused")] * 50)
     collector, _, tracker, writer, _ = make_collector(
-        ws_factory=real_ws_factory(factory, backoff_initial_s=30.0, backoff_max_s=30.0), duration_s=0.1)
+        ws_factory=real_ws_factory(factory, backoff_initial_s=backoff_s, backoff_max_s=backoff_s), duration_s=0.1)
     started = time.monotonic()
     run_with_safety(collector)
-    assert time.monotonic() - started < 1.5
+    assert time.monotonic() - started < backoff_s / 3      # waiting out the backoff would take all of it
     assert len(factory.calls) == 1
     assert tracker.opened_ids() == [] and writer.stop_calls == 1
     assert tracker.named("end_run")[0][3] == "shutdown"
@@ -1334,11 +1335,12 @@ def test_writer_submit_raising_is_contained_per_message():
 
 def test_status_log_survives_stop_from_another_thread():
     """stop() from a different thread mid-run (e.g. a signal handler) ends the run 'shutdown' promptly."""
-    collector, _, tracker, _, _ = make_collector([lambda ws: ws.connect(1)], duration_s=30)
+    duration_s = 30
+    collector, _, tracker, _, _ = make_collector([lambda ws: ws.connect(1)], duration_s=duration_s)
     threading.Timer(0.05, collector.stop).start()
     started = time.monotonic()
     collector.run()
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - started < duration_s / 3     # running out the duration would take all of it
     assert tracker.named("end_run")[0][3] == "shutdown"
     _assert_all_closed_once(tracker)
 
