@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import logging
 import subprocess
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select, update
@@ -29,6 +28,7 @@ from research.marketdata.schema import (
     Run,
     RunAssetActivity,
 )
+from research.timeutil import format_utc
 
 if TYPE_CHECKING:    # the collector side (websocket) must not load with the research reads
     from research.marketdata.ws_client import DisconnectInfo
@@ -147,7 +147,7 @@ class CollectionTracker:
                 self._end_run(session, run.id, run_end, "error")
                 session.commit()
                 logger.warning("closed stale run %d (ended abruptly) at %s UTC", run.id,
-                               datetime.fromtimestamp(run_end / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+                               format_utc(run_end))
 
     # The idempotent close/end statements shared by the normal paths and close_stale: each only touches
     # rows whose end column is still NULL.

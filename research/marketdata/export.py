@@ -23,9 +23,7 @@ import csv
 import re
 import shutil
 import sys
-import time
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -43,6 +41,7 @@ from research.marketdata.data import ARROW_TYPES, CHUNK_ROWS, column_chunks, dat
 from research.marketdata.schema import Asset, Bbo, Trade
 from research.marketdata.stablecoins import StableMap, load_stablecoins
 from research.marketdata.units import SCALES
+from research.timeutil import format_utc, now_ms, parse_time
 
 _SELECTION_LINE = re.compile(r"\]\s{3}(\S+)\s+(native|hip3)\s+\$([\d,]+)\s*$")
 
@@ -59,7 +58,7 @@ class ExportSummary:
 
 
 def _utc(ms: int | None) -> str:
-    return "" if ms is None else datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    return "" if ms is None else format_utc(ms, "%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
 def selection_from_logs(run_id: int, log_dir: str | Path) -> dict[str, float]:
@@ -121,8 +120,8 @@ def _refuse_live(scope: RangeScope) -> RangeScope:
     return scope
 
 
-def _now(now_ms: int | None) -> int:
-    return int(time.time() * 1000) if now_ms is None else now_ms
+def _now(given_ms: int | None) -> int:
+    return now_ms() if given_ms is None else given_ms
 
 
 def export_run(session_factory, run_id: int, out_dir: str | Path, *, now_ms: int | None = None,
@@ -349,8 +348,7 @@ def run_export(args) -> None:
     try:
         if ranged:
             out = args.out or f"export/{args.start:%Y%m%dT%H%M}_{args.end:%Y%m%dT%H%M}"
-            summary = export_range(session_factory, int(args.start.timestamp() * 1000),
-                                   int(args.end.timestamp() * 1000), out, **common)
+            summary = export_range(session_factory, parse_time(args.start), parse_time(args.end), out, **common)
         else:
             out = args.out or f"export/run_{args.run}"
             summary = export_run(session_factory, args.run, out, **common)

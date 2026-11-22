@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from research.marketdata.coins import is_spot
 from research.marketdata.diskguard import STOP_GB
 from research.marketdata.stablecoins import NO_QUOTES, USDC, QuoteInfo
+from research.timeutil import now_ms
 
 if TYPE_CHECKING:
     from research.marketdata.dashboard import EventBuffer
@@ -72,10 +73,6 @@ class CollectorSnapshot:
 
 
 _SNAPSHOT_KEYS = [f.name for f in fields(CollectorSnapshot) if f.name != "coins"]
-
-
-def _wall_ms() -> int:
-    return time.time_ns() // 1_000_000
 
 
 # -- the collector's own process numbers and recent warnings (the watcher's would be wrong) ------
@@ -188,7 +185,7 @@ class StatusFileWriter:
         t0 = time.perf_counter()
         try:
             events, errors = self._events.snapshot() if self._events is not None else ((), 0)
-            job = (snapshot_fn(), _wall_ms(), self._cpu_pct, self._rss_mb, events, errors)
+            job = (snapshot_fn(), now_ms(), self._cpu_pct, self._rss_mb, events, errors)
         except Exception as exc:  # noqa: BLE001 - never raise into the collector loop
             self._failed(exc)
             return False

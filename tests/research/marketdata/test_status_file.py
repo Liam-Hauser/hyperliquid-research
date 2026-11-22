@@ -84,7 +84,7 @@ def test_an_older_collectors_file_is_called_a_version_mismatch_not_garbage():
 
 def test_writer_writes_at_most_every_every_s_and_builds_the_snapshot_only_when_due(tmp_path, monkeypatch):
     path = tmp_path / "status.json"
-    monkeypatch.setattr(status_file, "_wall_ms", lambda: 42)
+    monkeypatch.setattr(status_file, "now_ms", lambda: 42)
     w = StatusFileWriter(path, every_s=2.0, quotes=QUOTES)
     built = []
 

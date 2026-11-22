@@ -27,3 +27,7 @@ def _loaded(module: str, *names: str) -> list[str]:
 ])
 def test_reads_and_viewers_do_not_load_the_collector_side(module, forbidden):
     assert _loaded(module, *forbidden) == []
+
+
+def test_the_collector_and_the_viewers_do_not_import_pandas_for_time_parsing():
+    assert _loaded("research.timeutil", "pandas") == []

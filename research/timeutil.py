@@ -3,11 +3,24 @@
 from __future__ import annotations
 
 import numbers
+import time
 from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 
-import pandas as pd
+if TYPE_CHECKING:     # only a type: the collector and viewers must not pay for importing pandas
+    import pandas as pd
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def now_ms() -> int:
+    """Now, in epoch milliseconds."""
+    return time.time_ns() // 1_000_000
+
+
+def format_utc(ms: int, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
+    """Epoch milliseconds as UTC text (``fmt`` is a strftime format)."""
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime(fmt)
 
 
 def parse_date_ms(date_str: str) -> int:

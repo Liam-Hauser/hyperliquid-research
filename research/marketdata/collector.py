@@ -17,7 +17,6 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import select
@@ -36,6 +35,7 @@ from research.marketdata.schema import Asset, Bbo, Trade
 from research.marketdata.status_file import CoinSnapshot, CollectorSnapshot
 from research.marketdata.tracker import CollectionTracker, git_hash
 from research.marketdata.units import Grid
+from research.timeutil import format_utc, now_ms
 from research.marketdata.ws_client import DisconnectInfo, HyperliquidWsClient
 
 logger = logging.getLogger(__name__)
@@ -54,10 +54,6 @@ _BBO_TABLE = Bbo.__table__
 _TRADE_TABLE = Trade.__table__
 
 _PendingClose = tuple[int, DisconnectInfo, int, int, int]
-
-
-def _epoch_ms() -> int:
-    return time.time_ns() // 1_000_000
 
 
 def _message_coin(msg: dict) -> Any:
@@ -105,7 +101,7 @@ class MarketDataCollector:
         asset_sync: Callable[..., dict[str, int]] = sync_perp_assets,
         stale_warn_s: float = 300,
         status_every_s: float = 60,
-        clock_ms: Callable[[], int] = _epoch_ms,
+        clock_ms: Callable[[], int] = now_ms,
         notes_prefix: str = "",
         bbo_only: Any = (),
         ui: Any = None,
@@ -379,12 +375,9 @@ class MarketDataCollector:
 
     @staticmethod
     def _log_sleep_gap(gap_s: float, start_ms: int, end_ms: int) -> None:
-        def utc(ms: int, fmt: str) -> str:
-            return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime(fmt)
-
         # A stall of the main thread alone also lands here while data keeps flowing: "may be missing".
         logger.warning("system was asleep or frozen for %dh%02dm (%s -> %s UTC); data in that window may be missing",
-                       gap_s // 3600, gap_s % 3600 // 60, utc(start_ms, "%Y-%m-%d %H:%M:%S"), utc(end_ms, "%H:%M:%S"))
+                       gap_s // 3600, gap_s % 3600 // 60, format_utc(start_ms), format_utc(end_ms, "%H:%M:%S"))
 
     def _tick_s(self) -> float:
         """Longest sleep between loop iterations: the writer check, or the status file's period."""

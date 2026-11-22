@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 from sqlalchemy import func, select, text
 
-from research import db
+from research import db, timeutil
 from research.data.hl_market_client import default_client
 from research.marketdata.coins import is_spot, kind_of
 from research.marketdata.coverage import merge_intervals, scope_range, subscription_intervals
@@ -136,7 +136,7 @@ def load_inventory(session_factory, client, *, now_ms: Callable[[], int] | None 
     """Coverage first (reported through ``on_partial``), then stablecoins and exact counts.
     The returned stablecoins are None if there is no client or the API lookup failed (so the caller
     retries later)."""
-    clock = now_ms or (lambda: int(time.time() * 1000))
+    clock = now_ms or timeutil.now_ms
     with session_factory() as session:
         coverage = _coverage_by_coin(session, clock())
     if on_partial is not None:
@@ -183,7 +183,7 @@ def _fmt_rows(n: int | None, more: str) -> str:
 
 
 def _fmt_time(ms: int | None) -> str:
-    return "-" if ms is None else datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%m-%d %H:%M")
+    return "-" if ms is None else timeutil.format_utc(ms, "%m-%d %H:%M")
 
 
 def _fmt_hours(ms: int) -> str:
@@ -388,7 +388,7 @@ class InventoryView:
         except Exception as exc:  # noqa: BLE001 - shown on screen, never raised into the collector
             if current():
                 logger.warning("inventory load failed", exc_info=True)
-                base = self.inventory or Inventory((), int(time.time() * 1000))
+                base = self.inventory or Inventory((), timeutil.now_ms())
                 self.inventory = replace(base, error=str(exc).splitlines()[0][:120])
         finally:
             self._cancel = None

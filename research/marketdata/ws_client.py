@@ -24,6 +24,8 @@ from typing import Any
 
 import websocket
 
+from research.timeutil import now_ms
+
 WS_URL = "wss://api.hyperliquid.xyz/ws"
 
 # A connection that lived longer than this resets the reconnect backoff.
@@ -56,10 +58,6 @@ def _noop(*_args: Any) -> None:
     return None
 
 
-def _epoch_ms() -> int:
-    return time.time_ns() // 1_000_000
-
-
 class HyperliquidWsClient:
     def __init__(
         self,
@@ -76,7 +74,7 @@ class HyperliquidWsClient:
         backoff_initial_s: float = 1.0,
         backoff_max_s: float = 60.0,
         socket_factory: Callable[..., Any] = None,  # type: ignore[assignment]
-        clock_ms: Callable[[], int] = _epoch_ms,
+        clock_ms: Callable[[], int] = now_ms,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._url = url

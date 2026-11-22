@@ -16,12 +16,12 @@ import shutil
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable, Iterable, TextIO
 
 from research.marketdata.procstats import CpuMeter, rss_mb
 from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo
 from research.marketdata.status_file import CollectorSnapshot, Extras
+from research.timeutil import format_utc
 from research.marketdata.view import (
     EVENT_LINES, RateTracker, coin_rows, collector_state, db_state, disk_level, fmt_duration,
     outage_count, queue_level, recent_events,
@@ -133,8 +133,7 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
     frac = min(1.0, elapsed / snap.duration_s) if snap.duration_s > 0 else 0.0
     bar_w = 24
     filled = int(round(frac * bar_w))
-    started = (datetime.fromtimestamp(snap.started_ms / 1000, timezone.utc).strftime("%H:%M UTC")
-               if snap.started_ms else "-")
+    started = format_utc(snap.started_ms, "%H:%M UTC") if snap.started_ms else "-"
     lines.append([(f" started {started}   elapsed {fmt_duration(elapsed)} / "
                    f"{fmt_duration(snap.duration_s)}  ", ""),
                   (glyphs["full"] * filled, GREEN), (glyphs["empty"] * (bar_w - filled), DIM), (f" {frac * 100:3.0f}%", BOLD)])

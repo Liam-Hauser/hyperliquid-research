@@ -28,7 +28,6 @@ import csv
 import functools
 import logging
 import os
-import time
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
@@ -45,7 +44,7 @@ from research.marketdata.coverage import (
 from research.marketdata.schema import Asset, Bbo, Trade
 from research.marketdata.stablecoins import USDC, StableMap, load_stablecoins
 from research.marketdata.units import SCALES, to_float_array
-from research.timeutil import parse_time
+from research.timeutil import now_ms, parse_time
 
 logger = logging.getLogger(__name__)
 
@@ -264,7 +263,7 @@ class _Database:
         ids = _coin_ids(self.session, names)
         if top <= lo:
             return {}
-        now = _now()
+        now = now_ms()
         found = subscription_intervals(self.session, scope_range(self.session, lo, top, now), ids.values(), now,
                                        (lo, top))
         name_of = {i: n for n, i in ids.items()}
@@ -377,10 +376,6 @@ def _source(source) -> _Database | _Folder:
     return _Database(source)
 
 
-def _now() -> int:
-    return int(time.time() * 1000)
-
-
 def _names(coins: str | Sequence[str]) -> list[str]:
     names = list(dict.fromkeys([coins] if isinstance(coins, str) else coins))
     if not names:
@@ -442,7 +437,7 @@ def _with_usdc_rate(src, df: pd.DataFrame, ms: np.ndarray, stables: set[str], pa
         matched = pd.merge_asof(left, right, on="t", direction="backward", allow_exact_matches=True)
         # The pair row must lie in the same covered stretch as the row: never a mid from before a pair gap.
         first = min(lo, int(pair_t[0])) if len(pair_t) else lo
-        covered = src.intervals([pair], first, min(hi, _now())).get((pair, "bbo"), [])
+        covered = src.intervals([pair], first, min(hi, now_ms())).get((pair, "bbo"), [])
         at_row = _interval_of(matched["t"].to_numpy(), covered)
         at_pair = _interval_of(matched["pair_t"].fillna(-1).to_numpy("int64"), covered)
         same = (at_row >= 0) & (at_row == at_pair)
@@ -526,7 +521,7 @@ def _spans(coins, start, end, channel: str | None, source, complement: bool) -> 
     names = _names(coins)
     if channel is not None and channel not in CHANNELS:
         raise ValueError(f"channel must be one of {', '.join(CHANNELS)}, not {channel!r}")
-    top = min(hi, _now())
+    top = min(hi, now_ms())
     with _source(source) as src:
         found = src.intervals(names, lo, top)
     rows = [(name, ch, s, e) for name in sorted(names) for ch in ([channel] if channel else CHANNELS)
