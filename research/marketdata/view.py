@@ -13,10 +13,9 @@ import threading
 from dataclasses import dataclass
 
 from research.marketdata.coins import is_spot
-from research.marketdata.collector import CollectorSnapshot
 from research.marketdata.diskguard import STOP_GB, warn_level_gb
 from research.marketdata.stablecoins import QuoteInfo
-from research.marketdata.status_file import STALE_AFTER_S, Extras
+from research.marketdata.status_file import STALE_AFTER_S, CollectorSnapshot, Extras
 from research.marketdata.units import PX_SCALE, from_fixed
 
 RATE_WINDOW_S = 10.0        # bbo/s is averaged over this window

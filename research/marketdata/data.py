@@ -38,10 +38,11 @@ import pyarrow.parquet as pq
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import sessionmaker
 
-from research.marketdata.coverage import gaps, merge_intervals, scope_range, subscription_intervals
+from research.marketdata.coverage import (
+    ACTIVITY_LOOKBACK_MS, gaps, merge_intervals, scope_range, subscription_intervals,
+)
 from research.marketdata.schema import Asset, Bbo, Trade
 from research.marketdata.stablecoins import USDC, StableMap, load_stablecoins
-from research.marketdata.tracker import ACTIVITY_LOOKBACK_MS
 from research.marketdata.units import SCALES, to_float_array
 from research.timeutil import parse_time
 

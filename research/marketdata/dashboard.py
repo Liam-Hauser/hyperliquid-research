@@ -10,7 +10,6 @@ while shown, warnings and errors appear in the events box instead).
 from __future__ import annotations
 
 import collections
-import functools
 import logging
 import os
 import shutil
@@ -20,9 +19,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable, Iterable, TextIO
 
-from research.marketdata.collector import CollectorSnapshot
+from research.marketdata.procstats import CpuMeter, rss_mb
 from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo
-from research.marketdata.status_file import Extras
+from research.marketdata.status_file import CollectorSnapshot, Extras
 from research.marketdata.view import (
     EVENT_LINES, RateTracker, coin_rows, collector_state, db_state, disk_level, fmt_duration,
     outage_count, queue_level, recent_events,
@@ -217,49 +216,6 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
     return [fit_line(segs, width, color) for segs in lines]
 
 
-# -- process stats (no psutil) ------------------------------------------------------------------
-
-@functools.cache   # the ctypes setup is too costly to repeat per redraw
-def _rss_reader() -> Callable[[], float | None]:
-    if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-
-        class Counters(ctypes.Structure):
-            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
-                (name, ctypes.c_size_t) for name in (
-                    "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
-                    "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage",
-                    "PagefileUsage", "PeakPagefileUsage")]
-
-        kernel32 = ctypes.WinDLL("kernel32")
-        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-        psapi = ctypes.WinDLL("psapi")
-        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters),
-                                               wintypes.DWORD]
-        counters = Counters()
-        counters.cb = ctypes.sizeof(Counters)
-        handle = kernel32.GetCurrentProcess()
-        ref = ctypes.byref(counters)
-
-        def read() -> float | None:
-            return counters.WorkingSetSize / 2**20 if psapi.GetProcessMemoryInfo(handle, ref, counters.cb) else None
-        return read
-    import resource
-
-    def read_unix() -> float | None:
-        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024   # Linux reports KB (peak)
-    return read_unix
-
-
-def rss_mb() -> float | None:
-    """Resident memory of this process in MB, or None if it can't be read cheaply."""
-    try:
-        return _rss_reader()()
-    except Exception:  # noqa: BLE001 - a missing number is fine
-        return None
-
-
 def _console_mode(kernel32, std_handle: int) -> tuple[int, int] | None:
     """(handle, mode) of a standard console handle (-10 stdin, -11 stdout, -12 stderr); None if it
     is not a console."""
@@ -370,8 +326,7 @@ class TerminalDashboard:
         self._size = size or (lambda: tuple(shutil.get_terminal_size((110, 40))))
         self._events = EventBuffer()
         self._rates = RateTracker()
-        self._cpu_last = (time.monotonic(), time.process_time())
-        self._cpu_pct: float | None = None
+        self._cpu = CpuMeter(CPU_WINDOW_S)
 
     # ui protocol
     def tick(self, source: Callable[[], CollectorSnapshot | RemoteFrame | str]) -> None:
@@ -437,7 +392,7 @@ class TerminalDashboard:
         if remote:   # the collector's numbers
             extras, quotes, age_s = frame.extras, frame.quotes, frame.age_s
         else:
-            extras, quotes, age_s = Extras(self._cpu(), rss_mb(), *self._events.snapshot()), self._quotes, None
+            extras, quotes, age_s = Extras(self._cpu.percent(), rss_mb(), *self._events.snapshot()), self._quotes, None
         return render(snap, extras, width=max(40, width - 1), height=height, color=self._color,
                       glyphs=self._glyphs, offset=self._offset, quotes=quotes, rates=self._rates.update(snap),
                       remote=remote, age_s=age_s)
@@ -504,14 +459,6 @@ class TerminalDashboard:
             self._stream.flush()
         except Exception:  # noqa: BLE001 - a broken terminal must not stop collection
             pass
-
-    def _cpu(self) -> float | None:
-        wall, cpu = time.monotonic(), time.process_time()
-        last_wall, last_cpu = self._cpu_last
-        if wall - last_wall >= CPU_WINDOW_S:
-            self._cpu_pct = 100 * (cpu - last_cpu) / (wall - last_wall)
-            self._cpu_last = (wall, cpu)
-        return self._cpu_pct
 
 
 def dashboard_supported(stream: TextIO) -> bool:

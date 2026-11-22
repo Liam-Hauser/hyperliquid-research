@@ -385,9 +385,9 @@ def test_status_line_has_cpu_and_mem(caplog):
 
 
 def test_status_line_mem_unknown_when_rss_unreadable(caplog, monkeypatch):
-    import research.marketdata.dashboard as dashboard
+    import research.marketdata.collector as collector_mod
 
-    monkeypatch.setattr(dashboard, "rss_mb", lambda: None)
+    monkeypatch.setattr(collector_mod, "rss_mb", lambda: None)
     collector, _, tick = _status_driver()
     with caplog.at_level(logging.INFO, logger="research.marketdata.collector"):
         tick()
@@ -1054,8 +1054,8 @@ def test_a_failing_staleness_check_still_checks_the_disk(caplog, monkeypatch):
 def test_a_status_tick_exception_inside_the_run_loop_does_not_end_the_run(monkeypatch):
     script = [lambda ws: ws.connect(1_000)]
     collector, _, tracker, *_ = make_collector(script, duration_s=0.2, status_every_s=0.02)
-    from research.marketdata import dashboard
-    monkeypatch.setattr(dashboard, "rss_mb", lambda: (_ for _ in ()).throw(RuntimeError("psutil gone")))
+    import research.marketdata.collector as collector_mod
+    monkeypatch.setattr(collector_mod, "rss_mb", lambda: (_ for _ in ()).throw(RuntimeError("psutil gone")))
     collector.run()
     assert tracker.named("end_run")[0][3] == "shutdown"
 

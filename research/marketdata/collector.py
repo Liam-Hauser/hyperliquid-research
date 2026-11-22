@@ -17,7 +17,6 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
@@ -32,7 +31,9 @@ from research.marketdata.parsers import (
     parse_book_top,
     parse_message,
 )
+from research.marketdata.procstats import CpuMeter, rss_mb
 from research.marketdata.schema import Asset, Bbo, Trade
+from research.marketdata.status_file import CoinSnapshot, CollectorSnapshot
 from research.marketdata.tracker import CollectionTracker, git_hash
 from research.marketdata.units import Grid
 from research.marketdata.ws_client import DisconnectInfo, HyperliquidWsClient
@@ -57,39 +58,6 @@ _PendingClose = tuple[int, DisconnectInfo, int, int, int]
 
 def _epoch_ms() -> int:
     return time.time_ns() // 1_000_000
-
-
-@dataclass(frozen=True)
-class CoinSnapshot:
-    coin: str
-    bid_px: int | None           # latest BBO on the current connection (None until one arrives)
-    ask_px: int | None
-    bbo_count: int               # bbo rows submitted this run (incl. l2Book starting rows)
-    trade_count: int             # live trades this run (the trades replayed on each subscribe are stored,
-                                 # but not counted here, so they never inflate a coin's trade rate)
-    last_msg_ms: int | None      # latest receipt on any channel (subscribe time until the first)
-
-
-@dataclass(frozen=True)
-class CollectorSnapshot:
-    """Cheap, lock-free view of a running collector for a live display (values may be a tick stale)."""
-    run_id: int | None
-    now_ms: int
-    started_ms: int | None
-    elapsed_s: float             # on the same monotonic clock as the run's deadline
-    duration_s: float
-    connected: bool
-    connected_since_ms: int | None
-    down_since_ms: int | None    # set while disconnected after a drop
-    reconnects: int
-    outages: int                 # completed disconnect -> reconnect gaps
-    outage_ms: int               # their total length
-    writer: dict[str, Any]
-    dropped_unattributed: int
-    coins: list[CoinSnapshot]
-    malformed: int = 0           # unparseable messages dropped
-    disk_free_gb: float | None = None   # lowest free space over the guarded paths (None: no guard/reading)
-    disk_stop_gb: float = STOP_GB       # the disk guard's stop level (the viewers colour disk_free_gb by it)
 
 
 def _message_coin(msg: dict) -> Any:
@@ -214,7 +182,7 @@ class MarketDataCollector:
         # Main thread only (the status tick): (channel, coin) pairs currently reported stale, mapped
         # to the last-message time seen when the spell was logged (so a later message is detectable).
         self._stale: dict[tuple[str, str], int] = {}
-        self._cpu_mark = (time.monotonic(), time.process_time())  # CPU% is measured between ticks
+        self._cpu = CpuMeter()     # CPU% is measured between status ticks
         self._unknown_coins_logged: set[str] = set()
         self._unrequested_logged: set[tuple[str, str]] = set()  # (channel, coin)
         self._pending_closes: list[_PendingClose] = []  # guarded by _conn_lock
@@ -476,11 +444,7 @@ class MarketDataCollector:
             f"{table}={(written.get(table, 0) - written_before.get(table, 0)) / elapsed:.1f}/s"
             for table in (_BBO_TABLE.name, _TRADE_TABLE.name)
         )
-        cpu_now = time.process_time()
-        cpu_pct = 100.0 * (cpu_now - self._cpu_mark[1]) / max(now - self._cpu_mark[0], 1e-9)
-        self._cpu_mark = (now, cpu_now)
-        from research.marketdata.dashboard import rss_mb   # lazy: dashboard imports this module
-
+        cpu_pct = self._cpu.percent()
         mem = rss_mb()
         logger.info(
             "status: %s queued=%d quarantined=%d dropped_unattributed=%d "

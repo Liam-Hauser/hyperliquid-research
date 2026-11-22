@@ -4,7 +4,7 @@ import logging
 import re
 
 from _fakes import Keys, make_snap
-from research.marketdata.collector import CoinSnapshot
+from research.marketdata.status_file import CoinSnapshot
 from research.marketdata.dashboard import EventBuffer, Extras, TerminalDashboard, render
 
 PX = 10**8

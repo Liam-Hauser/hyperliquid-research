@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from research.marketdata.coins import is_spot
-from research.marketdata.collector import CoinSnapshot, CollectorSnapshot
+from research.marketdata.diskguard import STOP_GB
 from research.marketdata.stablecoins import NO_QUOTES, USDC, QuoteInfo
 
 if TYPE_CHECKING:
@@ -34,6 +34,43 @@ REPLACE_ATTEMPTS = 5       # os.replace fails with PermissionError while a Windo
 REPLACE_WAIT_S = 0.01
 CPU_BUDGET = 0.001         # at most 0.1 % of one core: writes are spaced >= cost / budget apart
 MAX_STRETCH_S = 5.0        # ... but never so far apart that `watch` calls the collector stale (10 s)
+
+
+# -- the collector's live state (what a display shows) ------------------------------------------
+
+@dataclass(frozen=True)
+class CoinSnapshot:
+    coin: str
+    bid_px: int | None           # latest BBO on the current connection (None until one arrives)
+    ask_px: int | None
+    bbo_count: int               # bbo rows submitted this run (incl. l2Book starting rows)
+    trade_count: int             # live trades this run (the trades replayed on each subscribe are stored,
+                                 # but not counted here, so they never inflate a coin's trade rate)
+    last_msg_ms: int | None      # latest receipt on any channel (subscribe time until the first)
+
+
+@dataclass(frozen=True)
+class CollectorSnapshot:
+    """Cheap, lock-free view of a running collector for a live display (values may be a tick stale)."""
+    run_id: int | None
+    now_ms: int
+    started_ms: int | None
+    elapsed_s: float             # on the same monotonic clock as the run's deadline
+    duration_s: float
+    connected: bool
+    connected_since_ms: int | None
+    down_since_ms: int | None    # set while disconnected after a drop
+    reconnects: int
+    outages: int                 # completed disconnect -> reconnect gaps
+    outage_ms: int               # their total length
+    writer: dict[str, Any]
+    dropped_unattributed: int
+    coins: list[CoinSnapshot]
+    malformed: int = 0           # unparseable messages dropped
+    disk_free_gb: float | None = None   # lowest free space over the guarded paths (None: no guard/reading)
+    disk_stop_gb: float = STOP_GB       # the disk guard's stop level (the viewers colour disk_free_gb by it)
+
+
 _SNAPSHOT_KEYS = [f.name for f in fields(CollectorSnapshot) if f.name != "coins"]
 
 
