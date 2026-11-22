@@ -188,8 +188,8 @@ def served(tmp_path):
         thread.join(5)
 
 
-def fetch(url, method="GET", data=None):
-    req = urllib.request.Request(url, method=method, data=data)
+def fetch(url, method="GET"):
+    req = urllib.request.Request(url, method=method)
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, dict(r.headers), r.read()
@@ -253,7 +253,9 @@ def test_server_404_for_everything_else_and_no_directory_listing(served):
 def test_server_is_get_only_and_other_methods_get_the_stdlibs_501(served):
     _, base = served
     for method in ("POST", "PUT", "DELETE", "HEAD"):
-        status, _, _ = fetch(base + "/", method, data=b"x" if method in ("POST", "PUT") else None)
+        # no body: the stdlib's 501 never reads one, and on Windows closing a socket with unread bytes sends RST,
+        # which can beat the response to the client (ConnectionAbortedError instead of 501)
+        status, _, _ = fetch(base + "/", method)
         assert status == 501, method
 
 
