@@ -395,7 +395,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
                 raise
             raise _ConfigError(f"{exc} (selection file {args.selection_file})") from None
     except _ConfigError as exc:
-        logger.error("configuration error, not restarting: %s", exc)
+        logger.error("configuration error (the supervisor retries in 15 min): %s", exc)
         raise SystemExit(EXIT_CONFIG_ERROR) from None
     except BaseException:
         logger.exception("collect failed")  # startup or top-level crash lands in the log file too
@@ -413,6 +413,6 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             handler.close()
     print(f"run_id={run_id}", flush=True)
     if low_disk:
-        logger.error("run %d stopped for low disk space; exiting with code %d so it is not restarted "
-                     "until space is freed", run_id, EXIT_DISK_LOW)
+        logger.error("run %d stopped for low disk space; exiting with code %d (the supervisor retries in 15 min "
+                     "and stops again until space is freed)", run_id, EXIT_DISK_LOW)
         raise SystemExit(EXIT_DISK_LOW)

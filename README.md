@@ -181,8 +181,10 @@ reconnects at once and records the gap and a new `seed` row. Expected, not an er
 ends before the run started (`export --start ... --end ...`; see the runbook, "Export a slice").
 
 **`MARKET_DATA_DATABASE_URL is not set`.** Check that `.env` is in the repo root and has the line. A variable that is
-already set in the shell, even an empty one, wins over `.env`: look with `echo %MARKET_DATA_DATABASE_URL%` and clear it with
-`set MARKET_DATA_DATABASE_URL=` (cmd) or `Remove-Item Env:MARKET_DATA_DATABASE_URL` (PowerShell).
+already set in the shell, even an empty one, wins over `.env`: see what it points at, without printing the password, with
+`.venv\Scripts\python -c "import os; from sqlalchemy.engine import make_url; u = make_url(os.environ['MARKET_DATA_DATABASE_URL']); print(u.host, u.database)"`
+(a `KeyError` means it is not set in this shell), and clear it with `set MARKET_DATA_DATABASE_URL=` (cmd) or
+`Remove-Item Env:MARKET_DATA_DATABASE_URL` (PowerShell).
 
 **`invalid choice: 'backup'` (or `export`, `watch`, ...).** The checkout is older than the command. `python -m research.cli -h`
 lists what it has; update with `git pull`. On the collector server do not update during a campaign (runbook, Rule 7).
@@ -195,7 +197,7 @@ and the run ends `error`.
 
 ## Other tools
 
-- `scripts\fetch_hl_data.py` downloads your own fills, orders, funding and ledger from the public `/info` API into `data/trades/hl_data/` (git-ignored). It needs only `HYPERLIQUID_ACCOUNT_ADDRESS` (public); the private key is never read.
+- `scripts\fetch_hl_data.py` downloads your own fills, orders, funding and ledger from the public `/info` API into `data/trades/hl_data/` (git-ignored). It needs only `HYPERLIQUID_ACCOUNT_ADDRESS` (public); the private key is never read. Run it on your own machine, never on the collector server.
 
 ## Tests
 
