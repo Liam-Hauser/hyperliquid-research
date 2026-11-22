@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import csv
 import os
+import sys
 from datetime import datetime, timezone
 
 from research.basis.screen_cli import add_screen_parser
@@ -27,6 +28,28 @@ IDEA_REGISTRY: dict[str, type[Idea]] = {
     "simple_quoter": SimpleQuoterIdea,
 }
 INTERVAL = "1h"   # the only bar interval backfilled and simulated so far
+
+# Shown by `research.cli` and `research.cli help`. Each indented line is an example the README command table
+# repeats (tests/research/test_cli.py keeps them equal). Plain ASCII: it must print in any Windows console.
+QUICK_HELP = r"""research.cli: record and read Hyperliquid block-level market data
+
+Collect
+  python -m research.cli collect --coins BTC,ETH,SOL --hours 24
+Monitor
+  python -m research.cli watch
+  python -m research.cli inventory
+  python -m research.cli status-page --host 100.64.0.1
+Data (Python)
+  python -c "from research.marketdata.data import load_bbo; print(load_bbo('BTC', '2026-11-13', '2026-11-14'))"
+Export
+  python -m research.cli export --run 17 --zip
+Backup
+  python -m research.cli backup --out E:\backups
+  python -m research.cli restore --from E:\backups\hl_general_2026-11-22T1830Z.dump
+Server
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\doctor.ps1
+
+`<command> -h` for all options. Research backtests: backfill, run, sweep, screen. Docs: README.md"""
 
 
 def _add_window_flags(parser: argparse.ArgumentParser) -> None:
@@ -148,6 +171,10 @@ def run_sweep(args) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv in ([], ["help"]):
+        print(QUICK_HELP)
+        return
     args = build_arg_parser().parse_args(argv)
     code = args.func(args)
     if isinstance(code, int) and code:   # a command may return its exit code (the viewers do)

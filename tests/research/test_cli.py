@@ -1,7 +1,10 @@
 import argparse
+import re
+from pathlib import Path
 
 import pytest
 
+import research.cli as cli
 from research.cli import IDEA_REGISTRY, build_arg_parser, main
 from research.marketdata import viewer_cli
 from research.ideas.simple_quoter import SimpleQuoterIdea
@@ -99,3 +102,46 @@ def test_main_dispatches_backfill_command_to_the_right_functions(monkeypatch, ca
     fake_session.commit.assert_called_once()
     captured = capsys.readouterr()
     assert "backfilled 3 funding rows, 5 candle rows" in captured.out
+
+
+README = Path(__file__).resolve().parents[2] / "README.md"
+CLI_PREFIX = "python -m research.cli "
+
+
+def test_no_command_prints_the_cheat_sheet(capsys):
+    main([])
+    out = capsys.readouterr().out
+    assert out == cli.QUICK_HELP + "\n"
+    for word in ("collect", "watch", "inventory", "export", "status-page", "backup", "-h"):
+        assert word in out
+
+
+def test_help_command_matches_no_command(capsys):
+    main([])
+    bare = capsys.readouterr().out
+    main(["help"])
+    assert capsys.readouterr().out == bare
+
+
+def _readme_table() -> dict[str, str]:
+    """command -> its table row, from the README's "Command reference" section."""
+    section = README.read_text(encoding="utf-8").split("## Command reference")[1].split("\n## ")[0]
+    rows = [line for line in section.splitlines() if line.startswith("| `")]
+    return {re.match(r"\| `([^`]+)`", row).group(1): row for row in rows}
+
+
+def test_readme_command_table_covers_every_subcommand():
+    subcommands = next(a for a in build_arg_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    assert set(_readme_table()) == set(subcommands.choices)
+
+
+def test_readme_command_table_carries_the_cheat_sheet_examples():
+    table, readme = _readme_table(), README.read_text(encoding="utf-8")
+    examples = [line.strip() for line in cli.QUICK_HELP.splitlines() if line.startswith("  ") and line.strip()]
+    assert examples
+    for example in examples:
+        if example.startswith(CLI_PREFIX):
+            rest = example.removeprefix(CLI_PREFIX)
+            assert f"`{rest}`" in table[rest.split()[0]], example
+        else:
+            assert example in readme, example
