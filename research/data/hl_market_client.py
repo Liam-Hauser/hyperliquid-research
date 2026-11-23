@@ -14,6 +14,8 @@ from collections import deque
 
 import requests
 
+from research.marketdata.coins import wire_coin
+
 MAINNET_API_URL = "https://api.hyperliquid.xyz/info"
 
 
@@ -152,7 +154,7 @@ class HyperliquidMarketClient:
     def fetch_funding_history(self, dex: str, ticker: str, start_ms: int, end_ms: int) -> list[dict]:
         return self._post({
             "type": "fundingHistory",
-            "coin": f"{dex}:{ticker}",
+            "coin": wire_coin(dex, ticker),
             "startTime": start_ms,
             "endTime": end_ms,
         })
@@ -161,7 +163,7 @@ class HyperliquidMarketClient:
                        interval: str = "1h") -> list[dict]:
         return self._post({
             "type": "candleSnapshot",
-            "req": {"coin": f"{dex}:{ticker}", "interval": interval,
+            "req": {"coin": wire_coin(dex, ticker), "interval": interval,
                      "startTime": start_ms, "endTime": end_ms},
         })
 

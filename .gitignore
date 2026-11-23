@@ -10,3 +10,9 @@ screen_output/
 
 # research.cli export output
 export/
+
+# scripts/plot_funding_price.py output
+data/plots/
+
+# research.cli backup default output
+backups/

@@ -189,8 +189,6 @@ already set in the shell, even an empty one, wins over `.env`: see what it point
 **`invalid choice: 'backup'` (or `export`, `watch`, ...).** The checkout is older than the command. `python -m research.cli -h`
 lists what it has; update with `git pull`. On the collector server do not update during a campaign (runbook, Rule 7).
 
-**`backups/` shows up in `git status`.** `.gitignore` does not list it and dumps are large. Add `backups/` to `.gitignore`,
-or pass `--out` to another drive.
 
 **Ctrl+C seems to hang.** On Windows it can take up to 60 s. Press it once and wait; a second press aborts a shutdown step
 and the run ends `error`.
@@ -198,6 +196,7 @@ and the run ends `error`.
 ## Other tools
 
 - `scripts\fetch_hl_data.py` downloads your own fills, orders, funding and ledger from the public `/info` API into `data/trades/hl_data/` (git-ignored). It needs only `HYPERLIQUID_ACCOUNT_ADDRESS` (public); the private key is never read. Run it on your own machine, never on the collector server.
+- `python -m scripts.plot_funding_price NVDA-USDC --days 14` plots any perp's hourly funding (annualised) and price from the public API into `data/plots/` (git-ignored); `TICKER-QUOTE` picks the most-traded live match, or pass a wire name (`xyz:NVDA`, `BTC`). In Python: `research.data.funding_price.hourly_funding_and_price(client, coin, start_ms, end_ms)`.
 
 ## Tests
 

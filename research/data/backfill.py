@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from research.data.candle_fetch import fetch_candles_chunked
+from research.data.funding_fetch import fetch_funding_paged
 from research.data.hl_market_client import HyperliquidMarketClient
 from research.data.repository import ensure_asset
 from research.data.schema import Candle, FundingRateHistory
@@ -18,7 +19,8 @@ from research.data.schema import Candle, FundingRateHistory
 def backfill_funding(session: Session, client: HyperliquidMarketClient, dex: str, ticker: str,
                       start_ms: int, end_ms: int) -> int:
     coin_id = ensure_asset(session, client, dex, ticker)
-    records = client.fetch_funding_history(dex, ticker, start_ms, end_ms)
+    # Paged: fundingHistory returns only the 500 OLDEST records per request (funding_fetch).
+    records = fetch_funding_paged(client, dex, ticker, start_ms, end_ms)
     if not records:
         return 0
 

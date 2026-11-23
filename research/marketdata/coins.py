@@ -17,3 +17,13 @@ def dex_of(coin: str) -> str:
 def kind_of(coin: str) -> str:
     """"spot", "hip3" or "native"."""
     return "spot" if is_spot(coin) else "hip3" if dex_of(coin) else "native"
+
+
+def ticker_of(coin: str) -> str:
+    """The ticker without its dex prefix ("xyz:NVDA" -> "NVDA", "BTC" -> "BTC")."""
+    return coin.partition(":")[2] if dex_of(coin) else coin
+
+
+def wire_coin(dex: str, ticker: str) -> str:
+    """The coin name on the wire: "xyz:NVDA" for a HIP-3 perp, bare "BTC" for a native perp (dex "")."""
+    return f"{dex}:{ticker}" if dex else ticker
