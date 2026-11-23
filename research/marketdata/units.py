@@ -44,12 +44,11 @@ _CTX = Context(prec=28, Emax=18, traps=[Inexact, InvalidOperation, DivisionByZer
 def to_fixed(value: str | int, scale: int = PX_SCALE) -> int:
     """Convert a wire value (decimal string or int) to an exact integer at ``scale``.
     Raises ValueError if it is not exactly representable (NaN, infinity and overflow included)."""
-    if scale == PX_SCALE and type(value) is str:   # plain "123.45" (the wire form): no Decimal needed
+    if scale == 10**8 and type(value) is str:   # plain "123.45" (the wire form): no Decimal needed
         whole, _, frac = value.partition(".")
-        if whole.isdecimal() and len(whole) < 12 and len(frac) <= 8 and (frac.isdecimal() or not frac):
-            fixed = int(whole + frac.ljust(8, "0"))
-            if fixed <= INT64_MAX:      # 11 whole digits can pass 2**63 at 1e-8
-                return fixed
+        # under 11 whole digits the result is under 1e18, inside int64; a larger value takes the checked path below
+        if whole.isdecimal() and len(whole) < 11 and len(frac) <= 8 and (frac.isdecimal() or not frac):
+            return int(whole + frac.ljust(8, "0"))
     try:
         scaled = _CTX.multiply(Decimal(value), scale)
         if not scaled % 1 and abs(scaled) <= INT64_MAX:     # (NaN is truthy; infinity raises)
