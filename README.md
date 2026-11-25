@@ -16,7 +16,7 @@ Commands assume the venv is active (`.venv\Scripts\activate`) and run from the r
 
 ```
 py -3.13 -m venv .venv
-.venv\Scripts\pip install -r requirements-dev.txt
+.venv\Scripts\pip install -r requirements-dev.txt -c constraints.txt
 ```
 
 **2. Databases and `.env`.** The tables come from the Alembic chain of the sibling repository
