@@ -55,7 +55,8 @@ python -m research.cli watch
 python -m research.cli inventory
 ```
 
-**6. Export a finished run** to Parquet + CSV + a README, for someone without this database. The run must have ended:
+**6. Export a run** to Parquet + CSV + a README, for someone without this database. A run that is still collecting
+gives a snapshot of everything up to about a minute ago (the CLI prints the cutoff; export again later for more):
 
 ```
 python -m research.cli export --run 17 --zip
@@ -91,7 +92,9 @@ Every example starts with `python -m research.cli`.
   YYYY-MM-DDTHH:MM` (UTC unless it has an offset). `--by-volume` picks N perps spread evenly in log 24 h volume
   (`--universe`, `--min-volume`, `--max-volume`, `--exclude` refine it). A restart with the same `--until` and
   `--selection-file` continues the same campaign with the same coins.
-- `export` takes the rows of every run overlapping `[start, end)`; the time between runs counts as a gap.
+- `export` takes the rows of every run overlapping `[start, end)`; the time between runs counts as a gap. When a run is
+  still collecting, the export stops at a cutoff a minute before its newest stored row (printed, and in the export's
+  README) and `coverage.csv` ends there; an `--end` in the future is fine. Export again later for more.
 - `backup` prints which `pg_dump` made the file; the machine that restores it needs that PostgreSQL major or newer.
   `restore` goes into an empty database (`createdb` it first); `--replace <name>` wipes a database that already has
   the schema and is refused while anything else, such as a collector, is connected.
@@ -177,8 +180,9 @@ fail to apply. Test it: close the lid for a minute, open it, and look in the new
 **There is a gap of about 2 seconds every 3 hours.** Hyperliquid closes the websocket about every 3 hours; the collector
 reconnects at once and records the gap and a new `seed` row. Expected, not an error.
 
-**`export` says the run is still running.** It refuses a run that has not ended. Wait for it, or export a time range that
-ends before the run started (`export --start ... --end ...`; see the runbook, "Export a slice").
+**`export` says the run is still collecting.** Not an error: the export is a snapshot of the run's rows up to the printed
+cutoff (a minute before its newest stored row). A range that *starts* after that cutoff, or a `--run` of a run less
+than a minute old, is refused: nothing complete is stored there yet; export again in a minute.
 
 **`MARKET_DATA_DATABASE_URL is not set`.** Check that `.env` is in the repo root and has the line. A variable that is
 already set in the shell, even an empty one, wins over `.env`: see what it points at, without printing the password, with

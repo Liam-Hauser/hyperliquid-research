@@ -1,4 +1,4 @@
-"""Run export to Parquet/CSV: values, snapshot flags, coverage, coins, refusal of active runs, zip."""
+"""Run export to Parquet/CSV: values, snapshot flags, coverage, coins, snapshots of a run still collecting, zip."""
 import csv
 import time
 import zipfile
@@ -130,10 +130,50 @@ def test_coin_filter_and_unknown_coins(md_session, md_session_factory, tmp_path)
         export_run(md_session_factory, run_id, tmp_path / "x", coins=["BTC"], log_dir=tmp_path)
 
 
-def test_refuses_an_active_or_missing_run(md_session, md_session_factory, tmp_path):
-    run_id = _seed(md_session, ended=False)
-    with pytest.raises(ValueError, match="still running"):       # its last stored row is under 5 min old
-        export_run(md_session_factory, run_id, tmp_path / "o", log_dir=tmp_path, now_ms=T0 + 660_000)
+def test_a_run_still_collecting_exports_a_snapshot_up_to_its_cutoff(md_session, md_session_factory, tmp_path):
+    run_id = _seed(md_session, ended=False)                     # its last stored row (T0 + 600 s) is 1 min old
+    w_id = md_session.scalar(select(Asset.id).where(Asset.name == "W"))
+    c2 = md_session.scalar(select(Connection.id).where(Connection.run_id == run_id, Connection.init_time > T0))
+    md_session.add(Bbo(coin_id=w_id, connection_id=c2, server_time=T0 + 590_000, local_recv_time=T0 + 590_001,
+                       bid_px=PX, bid_sz=PX, bid_n=1, ask_px=PX, ask_sz=PX, ask_n=1))   # after the cutoff
+    md_session.commit()
+    summary = export_run(md_session_factory, run_id, tmp_path / "o", log_dir=tmp_path, now_ms=T0 + 660_000)
+    cutoff = T0 + 600_000 - 60_000
+    assert summary.cutoff_ms == cutoff and (summary.bbo_rows, summary.trade_rows) == (4, 2)
+    assert max(r["server_time"] for r in pq.read_table(tmp_path / "o" / "bbo.parquet").to_pylist()) < cutoff
+    with open(tmp_path / "o" / "coverage.csv", encoding="utf-8") as f:
+        assert {int(r["end_ms"]) for r in csv.DictReader(f)} == {T0 + 200_000, cutoff}
+    readme = (tmp_path / "o" / "README.md").read_text(encoding="utf-8")
+    assert f"snapshot: run {run_id} was still collecting" in readme
+    assert "UTC (0.15 h)" in readme                    # 540 s: the run ends at the cutoff, not at 600 s
+
+    # A range that ends before the cutoff is complete already: not a snapshot.
+    early = export_range(md_session_factory, T0, T0 + 100_000, tmp_path / "e", log_dir=tmp_path, now_ms=T0 + 660_000)
+    assert early.cutoff_ms is None and early.run_ids == [run_id]
+    assert "This export is a snapshot" not in (tmp_path / "e" / "README.md").read_text(encoding="utf-8")
+
+
+def test_a_run_too_young_to_have_complete_rows_is_refused(md_session, md_session_factory, tmp_path):
+    _seed(md_session)
+    young = Run(kind="collector", init_time=T0 + 700_000)
+    md_session.add(young)
+    md_session.flush()
+    conn = Connection(run_id=young.id, init_time=T0 + 700_000)
+    md_session.add(conn)
+    md_session.flush()
+    w_id = md_session.scalar(select(Asset.id).where(Asset.name == "W"))
+    md_session.add_all([
+        ConnectionSubscription(connection_id=conn.id, coin_id=w_id, channel="bbo", subscribed_at=T0 + 700_000),
+        Bbo(coin_id=w_id, connection_id=conn.id, server_time=T0 + 710_000, local_recv_time=T0 + 710_001,
+            bid_px=PX, bid_sz=PX, bid_n=1, ask_px=PX, ask_sz=PX, ask_n=1)])
+    md_session.commit()
+    with pytest.raises(ValueError, match=f"run {young.id} is still collecting .* before the run starts"):
+        export_run(md_session_factory, young.id, tmp_path / "o", log_dir=tmp_path, now_ms=T0 + 720_000)
+    assert not (tmp_path / "o").exists()
+
+
+def test_refuses_a_missing_run(md_session, md_session_factory, tmp_path):
+    _seed(md_session)
     with pytest.raises(ValueError, match="does not exist"):
         export_run(md_session_factory, 999_999, tmp_path / "o", log_dir=tmp_path)
 
@@ -330,11 +370,10 @@ def test_range_refusals(md_session, md_session_factory, tmp_path):
     active = Run(kind="collector", init_time=latest, ended_time=None)
     md_session.add(active)
     md_session.commit()
-    with pytest.raises(ValueError, match=f"run {active.id} is still running"):
-        export_range(md_session_factory, START, latest + 500_000, tmp_path / "o", log_dir=tmp_path,
-                     now_ms=latest + 60_000)
-    # A range that ends before the active run started is fine.
-    assert export_range(md_session_factory, START, END, tmp_path / "ok", log_dir=tmp_path).run_ids == [ra, rb]
+    # An active run with no connection in the range is not part of it: no snapshot, not listed as a source.
+    past = export_range(md_session_factory, START, latest + 500_000, tmp_path / "past", log_dir=tmp_path,
+                        now_ms=latest + 60_000)
+    assert active.id not in past.run_ids and past.cutoff_ms is None
 
 
 # -- the `export` command ------------------------------------------------------------------------------
@@ -405,7 +444,7 @@ def test_cli_export_argument_errors(cli, args, message):
         cli(*args)
 
 
-def test_cli_refuses_an_active_run_in_range(md_session, cli):
+def test_cli_exports_a_snapshot_of_an_active_run_in_range(md_session, cli, tmp_path, capsys):
     _seed_campaign(md_session)
     now = int(time.time() * 1000)
     active = Run(kind="collector", init_time=now - 600_000, ended_time=None)
@@ -421,8 +460,10 @@ def test_cli_refuses_an_active_run_in_range(md_session, cli):
                        connection_id=conn.id, server_time=now - 60_000, local_recv_time=now - 59_000,
                        bid_px=PX, bid_sz=PX, bid_n=1, ask_px=PX, ask_sz=PX, ask_n=1))
     md_session.commit()
-    with pytest.raises(SystemExit, match=f"run {active.id} is still running"):
-        cli("--start", _iso(START), "--end", _iso(now + 3_600_000))
+    cli("--start", _iso(START), "--end", _iso(now + 3_600_000), "--out", str(tmp_path / "o"))
+    assert f"run {active.id} is still collecting: a snapshot" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="before the range starts"):          # the cutoff is ~2 min ago
+        cli("--start", _iso(now - 60_000), "--end", _iso(now + 3_600_000), "--out", str(tmp_path / "p"))
 
 
 # -- runs a crash left open ----------------------------------------------------------------------------
@@ -481,18 +522,17 @@ def test_run_export_of_a_crashed_run_and_the_cli_note(md_session, cli, tmp_path,
     assert int(row["end_ms"]) == T0 + 1_200_050
 
 
-def test_a_crashed_latest_run_is_refused_only_while_its_last_row_is_recent(md_session, md_session_factory,
-                                                                          tmp_path):
+def test_a_latest_run_is_a_snapshot_only_while_its_last_row_is_recent(md_session, md_session_factory, tmp_path):
     _, r2, r3 = _seed_with_crashed_middle_run(md_session)
     md_session.execute(Run.__table__.update().where(Run.id == r3).values(ended_time=None))
     md_session.commit()
     last_row = T0 + 2_600_000                  # the run's last connection ended here
-    with pytest.raises(ValueError, match=f"run {r3} is still running"):
-        export_range(md_session_factory, T0, T0 + 3_000_000, tmp_path / "a", log_dir=tmp_path,
-                     now_ms=last_row + 60_000)                  # last row 1 min ago: really running
+    live = export_range(md_session_factory, T0, T0 + 3_000_000, tmp_path / "a", log_dir=tmp_path,
+                        now_ms=last_row + 60_000)               # last row 1 min ago: really running
+    assert live.cutoff_ms == last_row - 60_000 and live.unclosed_run_ids == [r2]
     ok = export_range(md_session_factory, T0, T0 + 3_000_000, tmp_path / "b", log_dir=tmp_path,
                       now_ms=last_row + 10 * 60_000)            # 10 min ago: crashed, export it
-    assert ok.unclosed_run_ids == [r2, r3]
+    assert ok.unclosed_run_ids == [r2, r3] and ok.cutoff_ms is None
 
 
 def test_a_timeout_finding_an_unclosed_runs_last_row_is_a_clear_error(md_session, md_session_factory, tmp_path,

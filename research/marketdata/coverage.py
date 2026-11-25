@@ -4,8 +4,8 @@ range or a single run covers (with the end of a run that crashed derived from it
 A run that never recorded an end is either still collecting (it is the latest collector run and stored a
 row in the last ``ACTIVE_WINDOW_MS``: ``RangeScope.live``) or crashed (``RangeScope.derived``: its end is
 its last stored row, as `CollectionTracker.close_stale` would set it). Scoping never refuses a live run:
-the caller decides, because an export must (a moving target) and a research read of the running
-collection must not.
+the caller decides what a live run means (an export cuts it at a snapshot cutoff, a research read of the running
+collection reads it as it is).
 """
 
 from __future__ import annotations
@@ -178,10 +178,10 @@ def scope_range(session, start_ms: int, end_ms: int, now_ms: int) -> RangeScope:
         select(Connection).where(Connection.run_id.in_(list(runs) or [-1])).order_by(Connection.id))}
     run_end, conn_end = _effective_ends(runs, all_conns, d_run, d_conn, live)
     conns = {i: c for i, c in all_conns.items() if c.init_time < end_ms and conn_end.get(i, now_ms) > start_ms}
-    used = {c.run_id for c in conns.values()} | live
+    used = {c.run_id for c in conns.values()}
     runs = {i: r for i, r in runs.items() if i in used}
     return RangeScope(runs, conns, {i: run_end[i] for i in runs}, {i: e for i, e in conn_end.items() if i in conns},
-                      {i for i in runs if i in d_run} - live, live)
+                      {i for i in runs if i in d_run} - live, live & used)
 
 
 def subscription_spans(session, scope: RangeScope, coin_ids: Collection[int] | None, now_ms: int,

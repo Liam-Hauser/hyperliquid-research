@@ -1,5 +1,5 @@
-"""Export one finished collection run, or any time range across runs, to portable files for someone
-without our database.
+"""Export one collection run, or any time range across runs, to portable files for someone without our
+database.
 
     export/run_<id>/     (or export/<start>_<end>/ for a range)
       bbo.parquet       every stored best-bid/offer change of the run (+ is_snapshot flag)
@@ -10,8 +10,10 @@ without our database.
 
 Prices and sizes are float64 in normal units (stored as exact 1e-8 fixed point; the float is the
 nearest double). Times are epoch milliseconds, UTC. Rows are read in chunks, so memory stays flat
-however large the run is. Every run involved must have ended (an active run would export a moving
-target). A range ``[start, end)`` takes the rows whose ``server_time`` lies in it from every
+however large the run is. A run that is still collecting is exported as a snapshot: only rows with
+``server_time`` before a fixed cutoff (``SNAPSHOT_LAG_MS`` before its newest stored row, see
+`_snapshot_cutoff`), so the rows it keeps writing during the export do not make a moving target.
+A range ``[start, end)`` takes the rows whose ``server_time`` lies in it from every
 connection of every run that overlaps it; ``coverage.csv`` is clipped to it, so the time between two
 runs shows up as a gap. The one addition: each spot pair also brings its last bbo row before the start and
 its coverage from there (see ``_quotes_in_force``), so ``usdc_rate`` reads the same as from the database. ``research.marketdata.data`` reads these folders back (``source=<folder>``).
@@ -57,6 +59,8 @@ class ExportSummary:
     trade_rows: int
     zip_path: Path | None = None
     unclosed_run_ids: list[int] = field(default_factory=list)   # end derived from the run's last row
+    cutoff_ms: int | None = None    # a snapshot: rows end before this server_time, because run
+    live_run_id: int | None = None  # this run was still collecting
 
 
 def _utc(ms: int | None) -> str:
@@ -114,12 +118,26 @@ def _schema(table: _Table) -> pa.Schema:
 EXPORT_FILES = ("bbo.parquet", "trades.parquet", "coverage.csv", "coins.csv", "README.md")
 
 
-def _refuse_live(scope: RangeScope) -> RangeScope:
+# One thread receives and one writer commits in receive order, in batches at most ~2 s old, so once a row is stored
+# every row received well before it is stored too. The newest row's time is mostly our clock (local_recv_time) while
+# the cutoff filters on server_time: the margin also assumes our clock is within seconds of the exchange's (w32tm).
+SNAPSHOT_LAG_MS = 60_000
+
+
+def _snapshot_cutoff(scope: RangeScope, window: tuple[int, int] | None) -> int | None:
+    """The ``server_time`` the export must stop before because a run in scope is still collecting: its newest
+    stored row minus ``SNAPSHOT_LAG_MS`` (not the wall clock, so a writer backlog moves the cutoff back instead of
+    leaving holes). None when no run is collecting or the range ends before the cutoff anyway. ValueError when
+    nothing of the run or range is complete yet."""
     run_id = next(iter(scope.live), None)        # at most one: the latest collector run
-    if run_id is not None:
-        raise ValueError(f"run {run_id} is still running (its last stored row is from "
-                         f"{_utc(scope.run_end[run_id])} UTC); export it after it ends")
-    return scope
+    if run_id is None:
+        return None
+    cutoff_ms = scope.run_end[run_id] - SNAPSHOT_LAG_MS
+    start_ms = scope.runs[run_id].init_time if window is None else window[0]
+    if cutoff_ms <= start_ms:
+        raise ValueError(f"run {run_id} is still collecting and its rows are complete up to {_utc(cutoff_ms)} UTC, "
+                         f"before the {'run' if window is None else 'range'} starts; export again in a minute")
+    return cutoff_ms if window is None or cutoff_ms < window[1] else None
 
 
 def _now(given_ms: int | None) -> int:
@@ -128,31 +146,32 @@ def _now(given_ms: int | None) -> int:
 
 def export_run(session_factory, run_id: int, out_dir: str | Path, *, now_ms: int | None = None,
                **kwargs) -> ExportSummary:
-    """Write the run's data to ``out_dir`` (created; existing export files are overwritten).
+    """Write the run's data to ``out_dir`` (created; existing export files are overwritten). A run still
+    collecting gives a snapshot up to `_snapshot_cutoff` (``ExportSummary.cutoff_ms``).
 
     ``coins`` limits the export to those coins; ``stablecoins`` (``stablecoins.load_stablecoins``) fills
     coins.csv's stablecoin column (blank for perps without it); ``selection_file`` (a campaign's selection CSV)
     supplies the 24 h volume at selection, else the run's log is read.
     If anything fails, the export's files are removed: never a half export that looks complete."""
     now = _now(now_ms)
-    return _guarded(session_factory, lambda session: _refuse_live(scope_run(session, run_id, now)), None,
-                    Path(out_dir), now_ms=now, **kwargs)
+    return _guarded(session_factory, lambda session: scope_run(session, run_id, now), None, Path(out_dir),
+                    now_ms=now, **kwargs)
 
 
 def export_range(session_factory, start_ms: int, end_ms: int, out_dir: str | Path, *,
                  now_ms: int | None = None, **kwargs) -> ExportSummary:
     """Write every row with ``start_ms <= server_time < end_ms`` of every run overlapping that range.
 
-    Refused (ValueError) when ``end_ms <= start_ms``, when no connection overlaps the range, or when an
-    overlapping run is still active. A run that was never closed (a crash) ends at its last
-    stored row. Without ``selection_file`` the earliest run's log supplies the 24 h volumes. Other options as
-    `export_run`."""
+    Refused (ValueError) when ``end_ms <= start_ms``, when no connection overlaps the range, or when the range
+    starts after the snapshot cutoff of a run still collecting (the end is clipped to that cutoff, for every
+    run in the range). A run that was never closed (a crash) ends at its last stored row.
+    Without ``selection_file`` the earliest run's log supplies the 24 h volumes. Other options as `export_run`."""
     if end_ms <= start_ms:
         raise ValueError(f"the end ({_utc(end_ms)}) must be after the start ({_utc(start_ms)})")
     now = _now(now_ms)
 
     def scope(session) -> RangeScope:
-        found = _refuse_live(scope_range(session, start_ms, end_ms, now))
+        found = scope_range(session, start_ms, end_ms, now)
         if not found.conns:
             raise ValueError(f"no collected data between {_utc(start_ms)} and {_utc(end_ms)} UTC "
                              f"(no run has a connection in that range)")
@@ -208,14 +227,18 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
     with session_factory() as session:
         scope = scope_fn(session)
         runs, conns = scope.runs, scope.conns
+        cutoff_ms = _snapshot_cutoff(scope, window)
+        if cutoff_ms is not None and window is not None:
+            window = (window[0], cutoff_ms)
+        clip = window if window is not None or cutoff_ms is None else (next(iter(runs.values())).init_time, cutoff_ms)
         by_coin: dict[int, list[tuple[int, str, int, int, int]]] = {}
-        for span in subscription_spans(session, scope, None, now_ms, window):
+        for span in subscription_spans(session, scope, None, now_ms, clip):
             by_coin.setdefault(span[0], []).append(span)
         assets = {a.id: (a.name, a.sz_decimals) for a in session.execute(
             select(Asset.id, Asset.name, Asset.sz_decimals)
             .where(Asset.id.in_(list(by_coin) or [-1])).order_by(Asset.name))}
     out.mkdir(parents=True, exist_ok=True)
-    lo_ms, hi_ms = window or (None, None)
+    lo_ms, hi_ms = window or (None, cutoff_ms)
     label = f"run {next(iter(runs))}" if window is None else f"runs {', '.join(map(str, runs))} in the range"
 
     if coins is not None:
@@ -227,7 +250,9 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
     coin_ids = list(assets)
     conn_ids = list(conns)
     name_of = {k: v[0] for k, v in assets.items()}
-    in_range = (lambda col: [col >= lo_ms, col < hi_ms]) if lo_ms is not None else (lambda col: [])
+
+    def in_range(col) -> list:
+        return [*([col >= lo_ms] if lo_ms is not None else []), *([col < hi_ms] if hi_ms is not None else [])]
     quote_ids, quote_spans = [], []
     if lo_ms is not None:
         with session_factory() as session:
@@ -303,7 +328,8 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
                         "" if name not in picked else f"{picked[name]:.0f}"])
 
     summary = ExportSummary(list(runs), out, len(assets), sum(counts["bbo"].values()),
-                            sum(counts["trades"].values()), unclosed_run_ids=[i for i in runs if i in scope.derived])
+                            sum(counts["trades"].values()), unclosed_run_ids=[i for i in runs if i in scope.derived],
+                            cutoff_ms=cutoff_ms, live_run_id=None if cutoff_ms is None else next(iter(scope.live)))
     (out / "README.md").write_text(_readme(scope, window, summary), encoding="utf-8")
     if make_zip:
         archive = Path(shutil.make_archive(str(out), "zip", root_dir=out.parent, base_dir=out.name))
@@ -313,8 +339,8 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
 
 def add_export_parser(subparsers) -> None:
     p = subparsers.add_parser(
-        "export", help="write one finished run, or a time range across runs, to Parquet/CSV files with a "
-                       "README (to share the data)")
+        "export", help="write one run, or a time range across runs, to Parquet/CSV files with a README (to share "
+                       "the data); a run still collecting gives a snapshot up to about a minute ago")
     p.add_argument("--run", type=int, default=None, help="run id (see the data overview or the run's log)")
     p.add_argument("--start", type=utc_time, default=None, metavar="YYYY-MM-DDTHH:MM",
                    help="with --end instead of --run: first moment to export (UTC unless it has an offset)")
@@ -331,7 +357,7 @@ def add_export_parser(subparsers) -> None:
 
 
 def run_export(args) -> None:
-    """Read-only export of a finished run or a time range (see research.marketdata.export)."""
+    """Read-only export of a run or a time range (see research.marketdata.export)."""
     ranged = args.start is not None or args.end is not None
     if args.run is not None and ranged:
         raise SystemExit("use --run N, or --start and --end, not both")
@@ -363,6 +389,9 @@ def run_export(args) -> None:
           f"{summary.trade_rows:,} trades -> {summary.out_dir} ({size:.1f} MB)")
     for run_id in summary.unclosed_run_ids:
         print(f"run {run_id} was not closed; end derived from its last stored row")
+    if summary.cutoff_ms is not None:
+        print(f"run {summary.live_run_id} is still collecting: a snapshot of the rows up to "
+              f"{_utc(summary.cutoff_ms)} UTC (export again later for more)")
     if summary.zip_path is not None:
         print(f"zip: {summary.zip_path} ({summary.zip_path.stat().st_size / 2**20:.1f} MB)")
 
@@ -380,7 +409,7 @@ def _readme(scope: RangeScope, window: tuple[int, int] | None, s: ExportSummary)
     if window is None:
         run = runs[0]
         title = f"run {run.id}"
-        run_end = scope.run_end[run.id]
+        run_end = s.cutoff_ms if s.cutoff_ms is not None else scope.run_end[run.id]
         span = (f"from {_utc(run.init_time)} to {_utc(run_end)} UTC "
                 f"({(run_end - run.init_time) / 3_600_000:.2f} h)")
         reconnects = max(0, len(conns) - 1)
@@ -400,6 +429,10 @@ def _readme(scope: RangeScope, window: tuple[int, int] | None, s: ExportSummary)
     for run_id in (i for i in scope.runs if i in scope.derived):
         notes += (f"\n\nRun {run_id} was not closed (the collector process ended abruptly); its end "
                   f"({_utc(scope.run_end[run_id])} UTC) is derived from its last stored row.")
+    if s.cutoff_ms is not None:
+        notes += (f"\n\nThis export is a snapshot: run {s.live_run_id} was still collecting, so the rows of every "
+                  f"run end at {_utc(s.cutoff_ms)} UTC, a minute before that run's newest stored row (every earlier "
+                  "row had been written). `coverage.csv` ends there too; a later export has more.")
     if window is not None:
         notes += ("\n\nThe range can start in the middle of a connection: such a connection has no starting-book "
                   "(`is_snapshot`) row, because its snapshot was taken before the range began."
