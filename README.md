@@ -1,4 +1,4 @@
-# hyperliquid_general
+# Hyperliquid_general
 
 Market-making research on Hyperliquid. A collector records the exchange's block-level best bid/offer (BBO) and
 trades for native and HIP-3 perps into PostgreSQL/TimescaleDB; research code reads them back as pandas frames,
@@ -75,7 +75,7 @@ trades = with_mid_before(load_trades("BTC", "2026-11-13", "2026-11-14"), bbo)
 Every example starts with `python -m research.cli`.
 
 | Command | What it does | Flags people use | Example |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `collect` | Records BBO and trades into the database | `--coins` or `--by-volume N`; `--hours` or `--until`; `--selection-file`; `--min-free-gb`; `--channels`; `--no-dashboard` | `collect --coins BTC,ETH,SOL --hours 24` |
 | `watch` | Live dashboard of a running collector, drawn from its status file | `--status-file` | `watch` |
 | `inventory` | Per coin: rows, first/last time, gaps, hourly timeline | none | `inventory` |
@@ -112,7 +112,7 @@ python -m research.cli run --idea simple_quoter --dex para --ticker BIRD --start
 `source="export/run_17"` (an unzipped export folder; same frames):
 
 | Function | Returns |
-|---|---|
+| --- | --- |
 | `load_bbo(coins, start, end)` | Every best bid/offer change: `time`, `coin`, `bid_px`, `bid_sz`, `ask_px`, `ask_sz`, `mid`, `spread`, `seed`, ... |
 | `load_trades(coins, start, end)` | Every trade: `time`, `coin`, `tid`, `side`, `px`, `sz`, `replay`, ... |
 | `load_coverage(coins, start, end)` | When each coin and channel was being collected |
@@ -192,7 +192,6 @@ already set in the shell, even an empty one, wins over `.env`: see what it point
 
 **`invalid choice: 'backup'` (or `export`, `watch`, ...).** The checkout is older than the command. `python -m research.cli -h`
 lists what it has; update with `git pull`. On the collector server do not update during a campaign (runbook, Rule 7).
-
 
 **Ctrl+C seems to hang.** On Windows it can take up to 60 s. Press it once and wait; a second press aborts a shutdown step
 and the run ends `error`.
