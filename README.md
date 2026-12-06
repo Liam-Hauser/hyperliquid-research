@@ -84,7 +84,7 @@ Every example starts with `python -m research.cli`.
 | `export` | Writes a run, or a time range across runs, to Parquet + CSV | `--run N` or `--start`/`--end`; `--coins`; `--zip`; `--out` | `export --run 17 --zip` |
 | `backup` | Dumps the whole database to one file (works while a collector runs) | `--out DIR` (default `backups/`) | `backup --out E:\backups` |
 | `restore` | Loads a dump into an empty database | `--from FILE`; `--replace <database name>` | `restore --from E:\backups\hl_general_2026-11-22T1830Z.dump` |
-| `backfill` | Downloads funding and candles of one market into the reference database | `--dex`, `--ticker`, `--start`, `--end` | `backfill --dex para --ticker BIRD --start 2026-01-01 --end 2026-03-01` |
+| `backfill` | Downloads candles of one market into the reference database (funding: `backfill-funding`) | `--dex`, `--ticker`, `--start`, `--end` | `backfill --dex para --ticker BIRD --start 2026-01-01 --end 2026-03-01` |
 | `run` | Simulates one idea over a window, writes a report to `run_output/` | all quoter flags are required, see `run -h` | `run -h` |
 | `sweep` | Simulates one idea once per funding-skew weight, writes a comparison CSV | `--funding-skew-weights 0,0.5,1` | `sweep -h` |
 | `screen` | Cross-venue basis screener around the weekly US closure ([spec](docs/superpowers/specs/2026-09-25-basis-screener-design.md)) | `--start`, `--end`, `--universe`, `--source` | `screen --start 2026-01-01 --end 2026-09-26 --universe all` |
@@ -100,7 +100,8 @@ Every example starts with `python -m research.cli`.
   `restore` goes into an empty database (`createdb` it first); `--replace <name>` wipes a database that already has
   the schema and is refused while anything else, such as a collector, is connected.
 - `backfill`, `run`, `sweep` and `screen --source db` use `REFERENCE_DATABASE_URL`, the older research database
-  ([design](docs/superpowers/specs/2026-09-10-research-platform-design.md)); `screen --source db` writes to it and
+  ([design](docs/superpowers/specs/2026-09-10-research-platform-design.md)); it holds candles only: `run` and `sweep`
+  read funding from the market-data database (`load_funding`; fill it with `backfill-funding`); `screen --source db` writes to it and
   needs `--confirm-db-write`.
 
 ```

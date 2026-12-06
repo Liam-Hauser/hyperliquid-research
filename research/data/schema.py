@@ -1,4 +1,4 @@
-"""New tables (FundingRateHistory, Candle) plus a read/write ORM model for
+"""The research chain's own table (Candle) plus a read/write ORM model for
 `assets`, a table this package does NOT own or migrate -- it is created
 and managed by the reference database's own, separate Alembic chain
 (market_making_hyperliquid's). `Asset` exists here so `research/` code can
@@ -7,7 +7,7 @@ multi-leg ideas that will need to look up multiple assets' metadata at
 once) -- it is a mapping onto an existing table, not a migration target.
 See docs/superpowers/specs/2026-09-10-research-platform-design.md §10.1,
 and alembic_research/env.py's include_object filter (an ALLOWLIST of the
-two tables this chain owns), which is what actually keeps this chain from
+table this chain owns), which is what actually keeps this chain from
 ever creating/altering/dropping `assets`, its `asset_type` enum type, or
 any other table in the shared reference database, during autogenerate --
 and the fact that no migration file in this chain writes an `op.` call
@@ -62,39 +62,14 @@ class Asset(Base):
     )
 
 
-class FundingRateHistory(Base):
-    __tablename__ = "funding_rate_history"
-
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
-    # deferrable=True + an explicit name must match the live migration's FK
-    # constraint exactly (Task 4) -- otherwise Alembic's connection-vs-metadata
-    # comparison disagrees on every future autogenerate and proposes a
-    # spurious drop/recreate of a constraint that hasn't actually changed.
-    # deferrable=True itself is a convention-matching choice, not a
-    # behavior-changing one: it matches the convention already used by every
-    # other FK to assets.id in the reference database (verified live across
-    # 14+ existing tables during this plan's design), and without an explicit
-    # initially="DEFERRED" it behaves identically to a non-deferrable
-    # constraint unless a caller issues SET CONSTRAINTS ... DEFERRED.
-    coin_id: Mapped[int] = mapped_column(
-        ForeignKey("assets.id", name="funding_rate_history_coin_id_fkey", deferrable=True),
-        nullable=False,
-    )
-    server_time: Mapped[int] = mapped_column(BigInteger, nullable=False)  # epoch ms
-    funding_rate: Mapped[float] = mapped_column(Float, nullable=False)
-
-    __table_args__ = (UniqueConstraint("coin_id", "server_time"),)
-
-
 class Candle(Base):
     __tablename__ = "candles"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
-    # See the matching coin_id comment on FundingRateHistory above:
-    # deferrable=True here matches the convention used by every other FK to
-    # assets.id in the reference database, and is not behavior-changing on
-    # its own without an explicit initially="DEFERRED" or a caller issuing
-    # SET CONSTRAINTS ... DEFERRED.
+    # deferrable=True + an explicit name must match the live migration's FK constraint exactly --
+    # otherwise Alembic's connection-vs-metadata comparison proposes a spurious drop/recreate on every
+    # autogenerate. deferrable=True matches the convention of every other FK to assets.id in the
+    # reference database and changes no behaviour without SET CONSTRAINTS ... DEFERRED.
     coin_id: Mapped[int] = mapped_column(
         ForeignKey("assets.id", name="candles_coin_id_fkey", deferrable=True),
         nullable=False,

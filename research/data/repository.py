@@ -12,8 +12,10 @@ from sqlalchemy import and_, select
 from sqlalchemy.orm import Session, aliased
 
 from research.data.hl_market_client import HyperliquidMarketClient
-from research.data.schema import Asset, Candle, FundingRateHistory
+from research.data.schema import Asset, Candle
 from research.domain.market_state import Bar
+from research.marketdata.coins import wire_coin
+from research.marketdata.data import load_funding
 
 
 def resolve_asset_id(session: Session, dex: str, ticker: str, asset_type: str = "hip3") -> int | None:
@@ -73,17 +75,6 @@ def ensure_asset(session: Session, client: HyperliquidMarketClient, dex: str, ti
     return asset.id
 
 
-def funding_series(session: Session, coin_id: int, start_ms: int, end_ms: int) -> list[tuple[int, float]]:
-    rows = session.execute(
-        select(FundingRateHistory.server_time, FundingRateHistory.funding_rate)
-        .where(FundingRateHistory.coin_id == coin_id)
-        .where(FundingRateHistory.server_time >= start_ms)
-        .where(FundingRateHistory.server_time < end_ms)
-        .order_by(FundingRateHistory.server_time)
-    ).all()
-    return [(t, rate) for t, rate in rows]
-
-
 def candle_series(session: Session, coin_id: int, start_ms: int, end_ms: int,
                    interval: str) -> list[dict]:
     rows = session.execute(
@@ -137,9 +128,11 @@ def bar_series(session: Session, dex: str, ticker: str, coin_id: int, start_ms: 
     """Only correct for interval="1h" -- see spec §10.7."""
     candles = candle_series(session, coin_id, start_ms, end_ms, interval)
     interval_ms = INTERVAL_MS[interval]
-    raw_funding = funding_series(session, coin_id, start_ms - interval_ms, end_ms)
+    # Funding lives in the market-data database, matched by coin name (the two databases' asset ids differ).
+    funding = load_funding(wire_coin(dex, ticker), start_ms - interval_ms, end_ms)
     funding_by_floored_time = {
-        _floor_to_interval(t_ms, interval): rate for t_ms, rate in raw_funding
+        _floor_to_interval(t_ms, interval): rate
+        for t_ms, rate in zip(funding["time"].dt.as_unit("ms").astype("int64"), funding["funding_rate"])
     }
     return [
         Bar(dex=dex, ticker=ticker, t_ms=c["server_time"], open=c["open"],

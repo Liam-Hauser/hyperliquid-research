@@ -1,10 +1,10 @@
 from unittest.mock import MagicMock
 
+import pandas as pd
 import pytest
 
-from research.data.repository import (bar_series, candle_series, ensure_asset,
-                                       funding_series, resolve_asset_id)
-from research.data.schema import Asset, Candle, FundingRateHistory
+from research.data.repository import bar_series, candle_series, ensure_asset, resolve_asset_id
+from research.data.schema import Asset, Candle
 
 
 def _fake_client():
@@ -48,17 +48,6 @@ def test_ensure_asset_rejects_unsupported_asset_type(db_session):
         ensure_asset(db_session, client, "main", "BTC", asset_type="perpetual")
 
 
-def test_funding_series_returns_rows_in_range(db_session):
-    client = _fake_client()
-    coin_id = ensure_asset(db_session, client, "para", "BIRD")
-    db_session.add(FundingRateHistory(coin_id=coin_id, server_time=1000, funding_rate=0.0001))
-    db_session.add(FundingRateHistory(coin_id=coin_id, server_time=2000, funding_rate=0.0002))
-    db_session.commit()
-
-    rows = funding_series(db_session, coin_id, start_ms=0, end_ms=1500)
-    assert rows == [(1000, 0.0001)]
-
-
 def test_candle_series_returns_rows_for_interval(db_session):
     client = _fake_client()
     coin_id = ensure_asset(db_session, client, "para", "BIRD")
@@ -73,23 +62,24 @@ def test_candle_series_returns_rows_for_interval(db_session):
     assert rows[0]["close"] == 1.05
 
 
-def test_bar_series_joins_candles_and_funding(db_session):
+def test_bar_series_uses_load_funding(monkeypatch):
     HOUR_MS = 3_600_000
-    client = _fake_client()
-    coin_id = ensure_asset(db_session, client, "para", "BIRD")
-    db_session.add(Candle(coin_id=coin_id, server_time=HOUR_MS, interval="1h",
-                           open=1.0, high=1.1, low=0.9, close=1.05, volume=10.0))
-    db_session.add(Candle(coin_id=coin_id, server_time=2 * HOUR_MS, interval="1h",
-                           open=1.05, high=1.15, low=0.95, close=1.1, volume=12.0))
-    # Jittered a few tens of ms past the hour boundary, as real Hyperliquid
-    # funding prints do -- this is exactly the case flooring exists for.
-    db_session.add(FundingRateHistory(coin_id=coin_id, server_time=HOUR_MS + 58,
-                                       funding_rate=0.0001))
-    # No funding row for the second hour -- funding_rate should be None there.
-    db_session.commit()
+    candles = [{"server_time": HOUR_MS, "open": 1.0, "high": 1.1, "low": 0.9, "close": 1.05, "volume": 10.0},
+               {"server_time": 2 * HOUR_MS, "open": 1.05, "high": 1.15, "low": 0.95, "close": 1.1, "volume": 12.0}]
+    calls = []
 
-    bars = bar_series(db_session, "para", "BIRD", coin_id, start_ms=0,
-                       end_ms=3 * HOUR_MS, interval="1h")
+    def fake_load_funding(coins, start, end):
+        calls.append((coins, start, end))
+        # Jittered a few tens of ms past the hour boundary, as real Hyperliquid funding prints are:
+        # exactly the case flooring exists for. No print for the second hour -> funding_rate None.
+        return pd.DataFrame({"time": pd.to_datetime([HOUR_MS + 58], unit="ms", utc=True),
+                             "coin": ["para:BIRD"], "funding_rate": [0.0001], "premium": [0.0]})
+
+    monkeypatch.setattr("research.data.repository.candle_series", lambda *args: candles)
+    monkeypatch.setattr("research.data.repository.load_funding", fake_load_funding)
+
+    bars = bar_series(None, "para", "BIRD", 1, start_ms=0, end_ms=3 * HOUR_MS, interval="1h")
+    assert calls == [("para:BIRD", -HOUR_MS, 3 * HOUR_MS)]
     assert len(bars) == 2
     assert bars[0].t_ms == HOUR_MS and bars[0].funding_rate == 0.0001
     assert bars[1].t_ms == 2 * HOUR_MS and bars[1].funding_rate is None

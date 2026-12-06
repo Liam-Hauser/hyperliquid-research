@@ -2,8 +2,8 @@ from unittest.mock import MagicMock
 
 from sqlalchemy import select
 
-from research.data.backfill import backfill_candles, backfill_funding
-from research.data.schema import Candle, FundingRateHistory
+from research.data.backfill import backfill_candles
+from research.data.schema import Candle
 
 
 def _fake_client():
@@ -22,32 +22,6 @@ def _fake_client():
     client.get_perp_dex_index.return_value = 8
     client.get_index_in_meta.return_value = 63
     return client
-
-
-def test_backfill_funding_inserts_rows(db_session):
-    client = _fake_client()
-    client.fetch_funding_history.return_value = [
-        {"time": 1000, "fundingRate": "0.0001"},
-        {"time": 2000, "fundingRate": "0.0002"},
-    ]
-    rows_written = backfill_funding(db_session, client, "para", "BIRD", 0, 3000)
-    db_session.commit()
-
-    assert rows_written == 2
-    stored = db_session.execute(select(FundingRateHistory)).scalars().all()
-    assert len(stored) == 2
-
-
-def test_backfill_funding_is_idempotent_over_overlapping_range(db_session):
-    client = _fake_client()
-    client.fetch_funding_history.return_value = [{"time": 1000, "fundingRate": "0.0001"}]
-    backfill_funding(db_session, client, "para", "BIRD", 0, 3000)
-    db_session.commit()
-    backfill_funding(db_session, client, "para", "BIRD", 0, 3000)
-    db_session.commit()
-
-    stored = db_session.execute(select(FundingRateHistory)).scalars().all()
-    assert len(stored) == 1
 
 
 def test_backfill_candles_inserts_rows_with_interval(db_session):

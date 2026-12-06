@@ -1,8 +1,10 @@
 # tests/research/test_golden_path.py
 from unittest.mock import MagicMock
 
+import pandas as pd
+
 from research.config import SimpleQuoterConfig
-from research.data.backfill import backfill_candles, backfill_funding
+from research.data.backfill import backfill_candles
 from research.data.repository import bar_series, resolve_asset_id
 from research.engine.execution_models import TouchFillExecutionModel
 from research.engine.ledger import PortfolioLedger
@@ -13,15 +15,12 @@ from research.ideas.simple_quoter import SimpleQuoterIdea
 
 def _fake_client_with_history():
     # See Task 13's _fake_client for why get_perp_dex_index/get_index_in_meta
-    # must be set here too -- ensure_asset (called via backfill_funding/
-    # backfill_candles below) needs both to compute asset_index.
+    # must be set here too -- ensure_asset (called via backfill_candles
+    # below) needs both to compute asset_index.
     client = MagicMock()
     client.get_universe_asset.return_value = {"name": "para:BIRD", "szDecimals": 1}
     client.get_perp_dex_index.return_value = 8
     client.get_index_in_meta.return_value = 63
-    client.fetch_funding_history.return_value = [
-        {"time": t, "fundingRate": "0.0001"} for t in range(0, 5 * 3_600_000, 3_600_000)
-    ]
     client.fetch_candles.return_value = [
         {"t": t, "o": "100", "h": "101", "l": "99", "c": "100.5", "v": "10"}
         for t in range(0, 5 * 3_600_000, 3_600_000)
@@ -29,9 +28,15 @@ def _fake_client_with_history():
     return client
 
 
-def test_golden_path_end_to_end_pnl_invariant(db_session):
+def _fake_load_funding(coins, start, end):
+    times = list(range(0, 5 * 3_600_000, 3_600_000))
+    return pd.DataFrame({"time": pd.to_datetime(times, unit="ms", utc=True), "coin": "para:BIRD",
+                         "funding_rate": 0.0001, "premium": 0.0})
+
+
+def test_golden_path_end_to_end_pnl_invariant(db_session, monkeypatch):
+    monkeypatch.setattr("research.data.repository.load_funding", _fake_load_funding)
     client = _fake_client_with_history()
-    backfill_funding(db_session, client, "para", "BIRD", 0, 5 * 3_600_000)
     backfill_candles(db_session, client, "para", "BIRD", 0, 5 * 3_600_000)
     db_session.commit()
 

@@ -1,18 +1,10 @@
-from research.data.schema import Asset, Base, Candle, FundingRateHistory
-
-
-def test_funding_rate_history_columns():
-    table = Base.metadata.tables["funding_rate_history"]
-    assert set(table.columns.keys()) == {"id", "coin_id", "server_time", "funding_rate"}
-    assert not table.columns["funding_rate"].nullable
-    assert not table.columns["coin_id"].nullable
-    assert not table.columns["server_time"].nullable
+from research.data.schema import Asset, Base, Candle
 
 
 def test_tables_registered_on_metadata():
     table_names = set(Base.metadata.tables.keys())
-    assert "funding_rate_history" in table_names
     assert "candles" in table_names
+    assert "funding_rate_history" not in table_names
 
 
 def test_candle_unique_constraint_includes_interval():
@@ -20,13 +12,6 @@ def test_candle_unique_constraint_includes_interval():
     unique_cols = {tuple(c.name for c in uc.columns) for uc in candle_table.constraints
                    if uc.__class__.__name__ == "UniqueConstraint"}
     assert ("coin_id", "interval", "server_time") in unique_cols
-
-
-def test_funding_rate_history_unique_constraint():
-    table = Base.metadata.tables["funding_rate_history"]
-    unique_cols = {tuple(c.name for c in uc.columns) for uc in table.constraints
-                   if uc.__class__.__name__ == "UniqueConstraint"}
-    assert ("coin_id", "server_time") in unique_cols
 
 
 def test_asset_registered_on_metadata():
@@ -77,12 +62,8 @@ def test_coin_id_fk_declarations_are_deferrable_and_named():
     # Must match the live migration's actual FK constraints exactly (Task 4)
     # -- a mismatch here makes every future `alembic revision --autogenerate`
     # propose a spurious drop/recreate of the constraint.
-    for table_name, expected_fk_name in [
-        ("funding_rate_history", "funding_rate_history_coin_id_fkey"),
-        ("candles", "candles_coin_id_fkey"),
-    ]:
-        table = Base.metadata.tables[table_name]
-        fks = list(table.columns["coin_id"].foreign_keys)
-        assert len(fks) == 1
-        assert fks[0].constraint.deferrable is True
-        assert fks[0].constraint.name == expected_fk_name
+    table = Base.metadata.tables["candles"]
+    fks = list(table.columns["coin_id"].foreign_keys)
+    assert len(fks) == 1
+    assert fks[0].constraint.deferrable is True
+    assert fks[0].constraint.name == "candles_coin_id_fkey"

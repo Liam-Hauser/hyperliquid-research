@@ -86,9 +86,7 @@ def test_main_dispatches_backfill_command_to_the_right_functions(monkeypatch, ca
     fake_session = MagicMock()
     monkeypatch.setattr(cli_module, "make_session_factory", lambda: (lambda: fake_session))
     monkeypatch.setattr(cli_module, "HyperliquidMarketClient", MagicMock())
-    fake_backfill_funding = MagicMock(return_value=3)
     fake_backfill_candles = MagicMock(return_value=5)
-    monkeypatch.setattr(cli_module, "backfill_funding", fake_backfill_funding)
     monkeypatch.setattr(cli_module, "backfill_candles", fake_backfill_candles)
 
     cli_module.main([
@@ -96,12 +94,11 @@ def test_main_dispatches_backfill_command_to_the_right_functions(monkeypatch, ca
         "--start", "2026-01-01", "--end", "2026-03-01",
     ])
 
-    assert fake_backfill_funding.call_count == 1
-    assert fake_backfill_funding.call_args.args[2:4] == ("para", "BIRD")
     assert fake_backfill_candles.call_count == 1
+    assert fake_backfill_candles.call_args.args[2:4] == ("para", "BIRD")
     fake_session.commit.assert_called_once()
     captured = capsys.readouterr()
-    assert "backfilled 3 funding rows, 5 candle rows" in captured.out
+    assert "backfilled 5 candle rows" in captured.out
 
 
 def test_backfill_funding_parses_and_dispatches_to_sync_funding(monkeypatch, capsys):

@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from research.basis.screen_cli import add_screen_parser
 from research.config import SimpleQuoterConfig
-from research.data.backfill import backfill_candles, backfill_funding
+from research.data.backfill import backfill_candles
 from research.data.hl_market_client import HyperliquidMarketClient
 from research.data.reference_db import make_session_factory
 from research.data.repository import bar_series, resolve_asset_id
@@ -75,7 +75,7 @@ def _add_quoter_flags(parser: argparse.ArgumentParser) -> None:
 
 
 def add_backfill_parser(subparsers) -> None:
-    p = subparsers.add_parser("backfill", help="download funding and candles of one market into the reference DB")
+    p = subparsers.add_parser("backfill", help="download candles of one market into the reference DB (funding: backfill-funding)")
     _add_window_flags(p)
     p.set_defaults(func=run_backfill)
 
@@ -143,10 +143,9 @@ def run_backfill(args) -> None:
     try:
         client = HyperliquidMarketClient()
         start_ms, end_ms = parse_date_ms(args.start), parse_date_ms(args.end)
-        funding_rows = backfill_funding(session, client, args.dex, args.ticker, start_ms, end_ms)
         candle_rows = backfill_candles(session, client, args.dex, args.ticker, start_ms, end_ms, INTERVAL)
         session.commit()
-        print(f"backfilled {funding_rows} funding rows, {candle_rows} candle rows")
+        print(f"backfilled {candle_rows} candle rows")
     finally:
         session.close()
 
