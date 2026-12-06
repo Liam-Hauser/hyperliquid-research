@@ -35,8 +35,15 @@ class FakeClient:
 
 
 def test_funding_rows_exact():
-    assert funding_rows([record()], coin_id=7) == [
+    assert funding_rows([record()], "BTC", 7) == [
         {"coin_id": 7, "server_time": 1764118800048, "funding_rate": 12_500_000, "premium": -300_000_000}]
+
+
+def test_funding_rows_snap_float_noise_and_reject_beyond_it():
+    [row] = funding_rows([record(rate="0.0000125000000000001", premium="-0.00029999999999999997")], "BTC", 7)
+    assert (row["funding_rate"], row["premium"]) == (12_500_000, -300_000_000)
+    with pytest.raises(ValueError):
+        funding_rows([record(rate="0.0000125000005")], "BTC", 7)
 
 
 def test_fetch_funding_rows_hip3_uses_dex_and_ticker():
@@ -48,9 +55,9 @@ def test_fetch_funding_rows_hip3_uses_dex_and_ticker():
 
 def test_insert_funding_rows_counts_only_new_rows(md_session, md_session_factory):
     coin_id = _asset_id(md_session, "BTC")
-    rows = funding_rows([record(hour=h) for h in range(3)], coin_id)
+    rows = funding_rows([record(hour=h) for h in range(3)], "BTC", coin_id)
     assert insert_funding_rows(md_session_factory, rows) == 3
-    assert insert_funding_rows(md_session_factory, rows + funding_rows([record(hour=3)], coin_id)) == 1
+    assert insert_funding_rows(md_session_factory, rows + funding_rows([record(hour=3)], "BTC", coin_id)) == 1
     assert insert_funding_rows(md_session_factory, []) == 0
 
 

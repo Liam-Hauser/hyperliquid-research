@@ -15,7 +15,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow
-from typing import Literal
 
 import numpy as np
 
@@ -45,8 +44,9 @@ _CTX = Context(prec=28, Emax=18, traps=[Inexact, InvalidOperation, DivisionByZer
 
 
 def to_fixed(value: str | int, scale: int = PX_SCALE) -> int:
-    """Convert a wire value (decimal string or int) to an exact integer at ``scale``.
-    Raises ValueError if it is not exactly representable (NaN, infinity and overflow included)."""
+    """Convert a decimal string or int to an exact integer at ``scale``, strictly: raises ValueError if it is not
+    exactly representable (NaN, infinity and overflow included). For CLI and other user-supplied values.
+    Numbers the exchange prints go through ``on_grid`` instead, which also accepts their float noise."""
     if scale == 10**8 and type(value) is str:   # plain "123.45" (the wire form): no Decimal needed
         whole, _, frac = value.partition(".")
         # under 11 whole digits the result is under 1e18, inside int64; a larger value takes the checked path below
@@ -87,8 +87,10 @@ def _snap(exact: Decimal, step: int) -> int | None:
     return point if abs(exact - point) <= abs(exact) * FLOAT_NOISE_REL else None
 
 
-def on_grid(value: str, scale: int, grid: Grid | None, kind: Literal["px", "sz"]) -> tuple[int, str]:
-    """``(fixed, verdict)`` for a wire price (``kind`` "px") or size ("sz") against the coin's grid.
+def on_grid(value: str, scale: int, grid: Grid | None, kind: str) -> tuple[int, str]:
+    """``(fixed, verdict)`` for any exchange-printed decimal against the coin's grid: a price (``kind`` "px"),
+    a size ("sz"), or, with ``grid=None``, any other number (oracle price, rate, open interest) against the
+    storage grid of ``scale`` alone (``kind`` is then unused).
 
     "exact": on the grid. "snapped": within float noise of a grid point (the exchange prints sums such as
     "1289066.8999999999" for 1289066.9), stored as that point. "off_grid": not on the grid but exact at

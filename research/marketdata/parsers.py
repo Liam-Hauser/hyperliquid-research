@@ -9,9 +9,9 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
-from research.marketdata.units import PX_SCALE, RATE_SCALE, SCALES, SZ_SCALE, Grid, from_fixed, on_grid, to_fixed
+from research.marketdata.units import SCALES, Grid, from_fixed, on_grid
 
 logger = logging.getLogger(__name__)
 
@@ -78,9 +78,10 @@ def _integer(value: Any, what: str) -> int:
 _warned: set[tuple[str, str, str]] = set()   # (coin, field, verdict) already reported
 
 
-def _fixed(value: str, coin: str, grid: Grid | None, kind: Literal["px", "sz"], field: str) -> int:
-    """A wire price/size as fixed point, checked against the coin's grid; anything but an exact
-    match is reported once per coin+field (and stored, see ``on_grid``)."""
+def exchange_fixed(value: str, coin: str, grid: Grid | None, kind: str, field: str) -> int:
+    """Any exchange-printed decimal as fixed point at ``SCALES[kind]``, the one rule for all of them: checked
+    against the coin's grid (``grid=None``: the storage grid only); anything but an exact match is reported
+    once per coin+field (and stored, see ``on_grid``)."""
     fixed, verdict = on_grid(value, SCALES[kind], grid, kind)
     if verdict != "exact" and (key := (coin, field, verdict)) not in _warned:
         _warned.add(key)
@@ -100,8 +101,8 @@ def _parse_level(level: dict[str, Any] | None, coin: str, grid: Grid | None) -> 
     """Return (px, sz, n) for one bbo side; a null side yields all None."""
     if level is None:
         return _NO_LEVEL
-    px = _fixed(level["px"], coin, grid, "px", "px")
-    sz = _fixed(level["sz"], coin, grid, "sz", "sz")
+    px = exchange_fixed(level["px"], coin, grid, "px", "px")
+    sz = exchange_fixed(level["sz"], coin, grid, "sz", "sz")
     n = _integer(level["n"], "n")
     if px < 0 or sz < 0 or n < 0:   # never negative on the wire; reject garbage
         raise ValueError(f"negative px, sz or n in {level!r}")
@@ -119,8 +120,8 @@ def _bbo_record(data: dict[str, Any], bid: dict[str, Any] | None, ask: dict[str,
 def _parse_trade(trade: dict[str, Any], grids: Mapping[str, Grid]) -> TradeRecord:
     coin = trade["coin"]
     grid = grids.get(coin)
-    px = _fixed(trade["px"], coin, grid, "px", "trade px")
-    sz = _fixed(trade["sz"], coin, grid, "sz", "trade sz")
+    px = exchange_fixed(trade["px"], coin, grid, "px", "trade px")
+    sz = exchange_fixed(trade["sz"], coin, grid, "sz", "trade sz")
     if px < 0 or sz < 0:
         raise ValueError(f"negative px or sz in {trade!r}")
     users = trade.get("users") or []
@@ -137,31 +138,32 @@ def _parse_trade(trade: dict[str, Any], grids: Mapping[str, Grid]) -> TradeRecor
     )
 
 
-def _non_negative(value: str | None, scale: int, what: str) -> int | None:
-    """A wire decimal as exact fixed point (None stays None); no tick-grid check, as oracle and impact
-    prices need not sit on the tick grid. Negative prices and open interest are rejected."""
+def _ctx_fixed(value: str | None, coin: str, kind: str, *, grid: Grid | None = None, signed: bool = False) -> int | None:
+    """One ``ctx`` field (``kind`` a SCALES key; None stays None) through ``exchange_fixed``. Oracle and impact
+    prices need not sit on the tick grid, so only open interest (a sum of sizes) gets the coin's grid.
+    Prices and open interest must not be negative; rates (``signed``) may be."""
     if value is None:
         return None
-    fixed = to_fixed(value, scale)
-    if fixed < 0:
-        raise ValueError(f"negative {what}: {value!r}")
+    fixed = exchange_fixed(value, coin, grid, kind, kind)
+    if fixed < 0 and not signed:
+        raise ValueError(f"negative {kind}: {value!r}")
     return fixed
 
 
-def _parse_asset_ctx(data: dict[str, Any]) -> AssetCtxRecord:
+def _parse_asset_ctx(data: dict[str, Any], grids: Mapping[str, Grid]) -> AssetCtxRecord:
     ctx = data["ctx"]
+    coin = data["coin"]
     impact_bid, impact_ask = ctx.get("impactPxs") or (None, None)
-    premium = ctx.get("premium")
     return AssetCtxRecord(
-        coin=data["coin"],
-        oracle_px=_non_negative(ctx["oraclePx"], PX_SCALE, "oraclePx"),
-        mark_px=_non_negative(ctx["markPx"], PX_SCALE, "markPx"),
-        mid_px=_non_negative(ctx.get("midPx"), PX_SCALE, "midPx"),
-        impact_bid_px=_non_negative(impact_bid, PX_SCALE, "impact bid px"),
-        impact_ask_px=_non_negative(impact_ask, PX_SCALE, "impact ask px"),
-        premium=None if premium is None else to_fixed(premium, RATE_SCALE),
-        funding=to_fixed(ctx["funding"], RATE_SCALE),
-        open_interest=_non_negative(ctx["openInterest"], SZ_SCALE, "openInterest"),
+        coin=coin,
+        oracle_px=_ctx_fixed(ctx["oraclePx"], coin, "oracle_px"),
+        mark_px=_ctx_fixed(ctx["markPx"], coin, "mark_px"),
+        mid_px=_ctx_fixed(ctx.get("midPx"), coin, "mid_px"),
+        impact_bid_px=_ctx_fixed(impact_bid, coin, "impact_bid_px"),
+        impact_ask_px=_ctx_fixed(impact_ask, coin, "impact_ask_px"),
+        premium=_ctx_fixed(ctx.get("premium"), coin, "premium", signed=True),
+        funding=_ctx_fixed(ctx["funding"], coin, "funding", signed=True),
+        open_interest=_ctx_fixed(ctx["openInterest"], coin, "open_interest", grid=grids.get(coin)),
     )
 
 
@@ -179,7 +181,7 @@ def parse_message(msg: dict[str, Any], grids: Mapping[str, Grid]) -> list[BboRec
     (a coin missing from it is checked against the 1e-8 storage grid only).
 
     bbo -> one BboRecord; trades -> one TradeRecord per element; activeAssetCtx -> one AssetCtxRecord
-    (premium, midPx and impactPxs may be null or absent); error ->
+    (premium, midPx and impactPxs may be null or absent; open interest follows the size float-noise rule); error ->
     raises HyperliquidWsError; any other channel (subscriptionResponse, pong,
     l2Book -- see ``parse_book_top`` -- ...) -> [].
     """
@@ -191,7 +193,7 @@ def parse_message(msg: dict[str, Any], grids: Mapping[str, Grid]) -> list[BboRec
     if channel == "trades":
         return [_parse_trade(t, grids) for t in msg["data"]]
     if channel == ASSET_CTX_CHANNEL:
-        return [_parse_asset_ctx(msg["data"])]
+        return [_parse_asset_ctx(msg["data"], grids)]
     if channel == "error":
         raise HyperliquidWsError(str(msg.get("data")))
     return []

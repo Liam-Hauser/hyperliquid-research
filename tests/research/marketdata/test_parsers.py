@@ -425,3 +425,22 @@ def test_parse_asset_ctx_rejects_float_noise_beyond_scale():
 def test_parse_asset_ctx_rejects_negative(field):
     with pytest.raises(ValueError):
         parse_message(asset_ctx_msg(**{field: "-1.0"}), NO_GRIDS)
+
+
+def test_parse_asset_ctx_open_interest_float_noise():
+    [rec] = parse_message(asset_ctx_msg(openInterest="4393528.5400000019"), NO_GRIDS)
+    assert rec.open_interest == 439_352_854_000_000
+
+
+def test_parse_asset_ctx_snaps_float_noise_in_prices_and_rates():
+    [rec] = parse_message(asset_ctx_msg(oraclePx="60483.600000000006", markPx="60445.99999999999",
+                                        funding="0.0000031476000000000001", premium="-0.000638189499999999"), NO_GRIDS)
+    assert (rec.oracle_px, rec.mark_px, rec.funding, rec.premium) == (6_048_360_000_000, 6_044_600_000_000,
+                                                                      3_147_600, -638_189_500)
+
+
+@pytest.mark.parametrize("field, value", [("openInterest", "1.000000015"), ("oraclePx", "1.000000015"),
+                                          ("funding", "0.0000031476005")])
+def test_parse_asset_ctx_rejects_values_beyond_float_noise(field, value):
+    with pytest.raises(ValueError):
+        parse_message(asset_ctx_msg(**{field: value}), NO_GRIDS)

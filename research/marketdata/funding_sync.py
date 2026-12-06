@@ -13,9 +13,9 @@ from research.data.funding_fetch import fetch_funding_paged
 from research.data.hl_market_client import HyperliquidMarketClient
 from research.marketdata.assets import sync_perp_assets
 from research.marketdata.coins import dex_of, is_spot, ticker_of
+from research.marketdata.parsers import exchange_fixed
 from research.marketdata.schema import FundingRate
 from research.marketdata.selection import read_selection
-from research.marketdata.units import RATE_SCALE, to_fixed
 from research.timeutil import now_ms, parse_time
 
 INSERT_CHUNK_ROWS = 1000   # 4 bind parameters per row: far below PostgreSQL's 65535 per statement
@@ -26,16 +26,16 @@ def funding_client() -> HyperliquidMarketClient:
     return HyperliquidMarketClient(max_retries=5, max_weight_per_min=600, timeout_s=90)
 
 
-def funding_rows(records: list[dict], coin_id: int) -> list[dict]:
-    """API funding records to `funding_rate` rows (rate and premium exact at RATE_SCALE)."""
+def funding_rows(records: list[dict], coin: str, coin_id: int) -> list[dict]:
+    """API funding records to `funding_rate` rows (rate and premium at RATE_SCALE, float noise snapped)."""
     return [{"coin_id": coin_id, "server_time": int(r["time"]),
-             "funding_rate": to_fixed(r["fundingRate"], RATE_SCALE),
-             "premium": to_fixed(r["premium"], RATE_SCALE)} for r in records]
+             "funding_rate": exchange_fixed(r["fundingRate"], coin, None, "funding_rate", "fundingRate"),
+             "premium": exchange_fixed(r["premium"], coin, None, "premium", "premium")} for r in records]
 
 
 def fetch_funding_rows(client, coin: str, coin_id: int, start_ms: int, end_ms: int) -> list[dict]:
     """`funding_rate` rows of one perp for [start_ms, end_ms] (inclusive), oldest first."""
-    return funding_rows(fetch_funding_paged(client, dex_of(coin), ticker_of(coin), start_ms, end_ms), coin_id)
+    return funding_rows(fetch_funding_paged(client, dex_of(coin), ticker_of(coin), start_ms, end_ms), coin, coin_id)
 
 
 def insert_funding_rows(session_factory, rows: list[dict]) -> int:
