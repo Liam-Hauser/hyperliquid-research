@@ -1507,7 +1507,7 @@ def _funding_run(client, fetches_wanted, *, coins=("BTC",), clock=None, **kwargs
 
     def wait_then_stop(ws):
         client.wait_for_calls(fetches_wanted)
-        wait_until(lambda: holder["collector"].funding_cycles_done >= 1)
+        wait_until(lambda: holder["collector"]._funding_cycles_done >= 1)
         stop_run(ws)
 
     collector, _, _, writer, _ = make_collector([wait_then_stop], coins=coins, duration_s=60, funding_client=client,
@@ -1558,4 +1558,25 @@ def test_funding_sync_runs_every_hour_at_the_offset_past_the_hour():
 def test_no_funding_thread_without_a_funding_client():
     collector, *_ = make_collector([lambda ws: None])
     collector.run()
-    assert collector.funding_cycles_done == 0
+    assert not [t for t in threading.enumerate() if t.name == "marketdata-funding"]
+    assert collector._funding_cycles_done == 0
+
+
+def test_funding_rows_are_not_submitted_once_stop_is_set(caplog):
+    holder = {}
+
+    class StoppingClient(FakeFundingClient):
+        def fetch_funding_history(self, dex, ticker, start_ms, end_ms):
+            records = super().fetch_funding_history(dex, ticker, start_ms, end_ms)
+            holder["collector"].stop()   # the run ends while the request is in flight
+            return records
+
+    client = StoppingClient({"BTC": [funding_record(1_000)], "ETH": [funding_record(2_000)]})
+    collector, _, _, writer, _ = make_collector([lambda ws: client.wait_for_calls(1)], coins=("BTC", "ETH"),
+                                                duration_s=60, funding_client=client, asset_sync=numbered_sync)
+    holder["collector"] = collector
+    with caplog.at_level(logging.INFO):
+        collector.run()
+    assert writer.of(FundingRate.__table__) == []
+    assert collector.funding_sync_errors == 1 and [c[0] for c in client.calls] == ["BTC"]
+    assert any("funding sync" in r.getMessage() and "BTC" in r.getMessage() for r in caplog.records)

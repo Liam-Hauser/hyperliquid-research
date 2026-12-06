@@ -115,7 +115,8 @@ class MarketDataCollector:
     With a ``funding_client`` (its own REST client: it is used from the funding thread only), every perp
     of the run (the coins above, whatever ``ctx_coins`` says) gets its hourly funding history fetched at
     start and then FUNDING_SYNC_OFFSET_S past each UTC hour. A failing coin is counted in
-    ``funding_sync_errors`` and logged once per cycle; it never ends the run. Without one, no funding sync.
+    ``funding_sync_errors`` and logged once per cycle (so is a coin whose rows were skipped because stop came
+    first); it never ends the run. ``funding_client=None`` disables the funding sync.
     """
 
     def __init__(
@@ -168,7 +169,7 @@ class MarketDataCollector:
         self._market_client = market_client
         self._funding_client = funding_client
         self.funding_sync_errors = 0       # coin fetches that failed this run (funding thread writes, anyone reads)
-        self.funding_cycles_done = 0
+        self._funding_cycles_done = 0
         self._duration_s = duration_s
         self._ws_client_factory = ws_client_factory
         self._tracker = tracker if tracker is not None else CollectionTracker(session_factory)
@@ -358,12 +359,19 @@ class MarketDataCollector:
         failed: list[str] = []
         first_exc: Exception | None = None
         rows = 0
+        interrupted = False
         for coin in self._perps:
             if self._stop.is_set():
-                return
+                interrupted = True
+                break
             try:
                 coin_rows = fetch_funding_rows(self._funding_client, coin, self._coin_ids[coin],
                                                now_ms - FUNDING_SYNC_LOOKBACK_MS, now_ms)
+                if self._stop.is_set():   # the writer is about to stop: a row queued now could be lost silently
+                    interrupted = True
+                    self.funding_sync_errors += 1
+                    failed.append(coin)
+                    break
                 for row in coin_rows:
                     self._writer.submit(_FUNDING_TABLE, row)
                 rows += len(coin_rows)
@@ -372,10 +380,13 @@ class MarketDataCollector:
                 failed.append(coin)
                 first_exc = first_exc or exc
         if failed:
-            logger.warning("funding sync: %d of %d coins failed (%s); retried next hour",
-                           len(failed), len(self._perps), ", ".join(failed[:5]), exc_info=first_exc)
+            logger.warning("funding sync: %d of %d coins failed (%s)%s", len(failed), len(self._perps),
+                           ", ".join(failed[:5]), "" if interrupted else "; retried next hour", exc_info=first_exc)
+        if interrupted:
+            logger.info("funding sync interrupted by stop after %d rows", rows)
+            return
         logger.info("funding sync: %d rows from %d coins", rows, len(self._perps) - len(failed))
-        self.funding_cycles_done += 1
+        self._funding_cycles_done += 1
 
     def snapshot(self) -> CollectorSnapshot:
         """A display snapshot; reads plain counters without locks (any thread, any time)."""
@@ -530,10 +541,11 @@ class MarketDataCollector:
         cpu_pct = self._cpu.percent()
         mem = rss_mb()
         logger.info(
-            "status: %s ctx_skipped=%d funding_errors=%d queued=%d quarantined=%d dropped_unattributed=%d "
+            "status: %s ctx_skipped=%d funding_cycles=%d funding_errors=%d queued=%d quarantined=%d dropped_unattributed=%d "
             "reconnects=%d connection_id=%s cpu=%.1f%% mem=%s",
             rates,
             self._ctx_skipped,
+            self._funding_cycles_done,
             self.funding_sync_errors,
             stats["queued"],
             stats["quarantined"],
@@ -651,6 +663,8 @@ class MarketDataCollector:
 
     @staticmethod
     def _join_funding(funding_thread: threading.Thread) -> None:
+        # shortcut: the client's pacing sleep and 90 s HTTP timeout cannot be interrupted, so a stop during a
+        # request costs this join plus a warning; upgrade (an interruptible client) when shutdown latency matters.
         funding_thread.join(FUNDING_JOIN_TIMEOUT_S)
         if funding_thread.is_alive():   # stuck in a REST call; it is a daemon and its late submit is refused
             logger.warning("funding thread did not exit within %g s", FUNDING_JOIN_TIMEOUT_S)
