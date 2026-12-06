@@ -16,14 +16,17 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 from sqlalchemy import select
 
 from research.marketdata.assets import NoAvailableCoins, sync_perp_assets
+from research.marketdata.coins import is_spot
 from research.marketdata.diskguard import STOP_GB
 from research.marketdata.parsers import (
+    ASSET_CTX_CHANNEL,
+    AssetCtxRecord,
     BboRecord,
     HyperliquidWsError,
     TradeRecord,
@@ -31,7 +34,7 @@ from research.marketdata.parsers import (
     parse_message,
 )
 from research.marketdata.procstats import CpuMeter, rss_mb
-from research.marketdata.schema import Asset, Bbo, Trade
+from research.marketdata.schema import Asset, AssetCtx, Bbo, Trade
 from research.marketdata.status_file import CoinSnapshot, CollectorSnapshot
 from research.marketdata.tracker import CollectionTracker, git_hash
 from research.marketdata.units import Grid
@@ -52,6 +55,9 @@ UNATTRIBUTED_LOG_INTERVAL_S = 60.0
 
 _BBO_TABLE = Bbo.__table__
 _TRADE_TABLE = Trade.__table__
+_CTX_TABLE = AssetCtx.__table__
+# The channel each parsed record type belongs to (an unknown type fails loudly instead of being taken for a trade).
+_RECORD_CHANNEL = {BboRecord: "bbo", TradeRecord: "trades", AssetCtxRecord: ASSET_CTX_CHANNEL}
 
 _PendingClose = tuple[int, DisconnectInfo, int, int, int]
 
@@ -86,6 +92,10 @@ class MarketDataCollector:
     (nor on an unrequested channel). Closing a connection takes ownership of its id atomically (cleared
     before the DB call), so a hung ws-thread close and the shutdown fallback can never both close one
     row; a failed close is queued with its original ended_ms and retried.
+
+    ``activeAssetCtx`` is subscribed for perps only (never spot pairs or ``bbo_only`` coins), and only for
+    ``ctx_coins`` when given (None: every perp). A ctx record is stored when any field differs from the
+    last stored one of its coin on the same connection; the first one per connection is always stored.
     """
 
     def __init__(
@@ -104,6 +114,7 @@ class MarketDataCollector:
         clock_ms: Callable[[], int] = now_ms,
         notes_prefix: str = "",
         bbo_only: Any = (),
+        ctx_coins: Collection[str] | None = None,
         ui: Any = None,
         ui_interval_s: float = 1.0,
         disk_guard: Any = None,
@@ -118,8 +129,13 @@ class MarketDataCollector:
         self._channels = list(channels)
         # coin -> the channels collected for it (stablecoin/USDC pairs in ``bbo_only`` get the book only)
         bbo_only = set(bbo_only)
-        self._allowed: dict[str, frozenset[str]] = {
-            c: frozenset(["bbo"] if c in bbo_only and "bbo" in channels else channels) for c in self._coins}
+        ctx_coins = None if ctx_coins is None else set(ctx_coins)
+        self._allowed: dict[str, frozenset[str]] = {}
+        for c in self._coins:
+            allowed = ["bbo"] if c in bbo_only and "bbo" in channels else channels
+            if is_spot(c) or c in bbo_only or (ctx_coins is not None and c not in ctx_coins):
+                allowed = [ch for ch in allowed if ch != ASSET_CTX_CHANNEL]
+            self._allowed[c] = frozenset(allowed)
         total = sum(len(a) + ("bbo" in a) for a in self._allowed.values())   # + the l2Book seed per bbo coin
         if total > MAX_WS_SUBSCRIPTIONS:
             raise ValueError(
@@ -174,6 +190,9 @@ class MarketDataCollector:
         self._malformed = 0                       # unparseable messages dropped (shown on the dashboard)
         self._malformed_logged: set[Any] = set()
         self._latest_bbo: dict[str, BboRecord] = {}
+        self._last_ctx: dict[str, AssetCtxRecord] = {}   # last STORED ctx per coin on this connection
+        self._ctx_rows = 0                        # ctx rows submitted this run
+        self._ctx_skipped = 0                     # unchanged ctx messages not stored
         self._last_msg_ms: dict[tuple[str, str], int] = {}  # read by the status tick
         # Main thread only (the status tick): (channel, coin) pairs currently reported stale, mapped
         # to the last-message time seen when the spell was logged (so a later message is detectable).
@@ -309,7 +328,7 @@ class MarketDataCollector:
             reconnects=ws.reconnect_count if ws is not None else 0, outages=self._outages,
             outage_ms=self._outage_ms, writer=self._writer.stats(),
             dropped_unattributed=self._dropped_unattributed, coins=coins, malformed=self._malformed,
-            disk_free_gb=self._disk_free_gb, disk_stop_gb=self._disk_stop_gb,
+            ctx_rows=self._ctx_rows, disk_free_gb=self._disk_free_gb, disk_stop_gb=self._disk_stop_gb,
         )
 
     def _tick_ui(self) -> None:
@@ -435,14 +454,15 @@ class MarketDataCollector:
         elapsed = max(now - then, 1e-9)
         rates = " ".join(
             f"{table}={(written.get(table, 0) - written_before.get(table, 0)) / elapsed:.1f}/s"
-            for table in (_BBO_TABLE.name, _TRADE_TABLE.name)
+            for table in (_BBO_TABLE.name, _TRADE_TABLE.name, _CTX_TABLE.name)
         )
         cpu_pct = self._cpu.percent()
         mem = rss_mb()
         logger.info(
-            "status: %s queued=%d quarantined=%d dropped_unattributed=%d "
+            "status: %s ctx_skipped=%d queued=%d quarantined=%d dropped_unattributed=%d "
             "reconnects=%d connection_id=%s cpu=%.1f%% mem=%s",
             rates,
+            self._ctx_skipped,
             stats["queued"],
             stats["quarantined"],
             self._dropped_unattributed,
@@ -602,6 +622,7 @@ class MarketDataCollector:
             self._trades_seen.clear()
             self._book_seeded.clear()
             self._latest_bbo.clear()
+            self._last_ctx.clear()   # a connection's first ctx message is always stored: never compare across connections
         self._retry_pending_closes()
         connection_id = self._retry_db(
             "open_connection", lambda: self._tracker.open_connection(self._run_id, ms)
@@ -650,7 +671,7 @@ class MarketDataCollector:
                     self._unknown_coins_logged.add(record.coin)
                     logger.warning("dropping messages for unrequested coin %s", record.coin)
                 continue
-            channel = "bbo" if isinstance(record, BboRecord) else "trades"
+            channel = _RECORD_CHANNEL[type(record)]
             if channel not in self._allowed[record.coin]:
                 # Never store data outside coverage(): no subscription row backs it.
                 if (channel, record.coin) not in self._unrequested_logged:
@@ -663,13 +684,15 @@ class MarketDataCollector:
                 self._drop_unattributed()
                 continue
             self._last_msg_ms[(channel, record.coin)] = recv_ms
-            if channel == "bbo":
+            if channel == ASSET_CTX_CHANNEL:
+                self._store_ctx(record, coin_id, connection_id, recv_ms)
+            elif channel == "bbo":
                 self._coin_bbo[record.coin] = self._coin_bbo.get(record.coin, 0) + 1
                 self._latest_bbo[record.coin] = record
                 self._writer.submit(
                     _BBO_TABLE, self._bbo_row(record, coin_id, connection_id, recv_ms)
                 )
-            else:
+            elif channel == "trades":
                 self._num_trades += 1
                 # The first trades message per (connection, coin) is the subscribe snapshot.
                 if record.coin not in self._trades_seen:
@@ -681,6 +704,14 @@ class MarketDataCollector:
                     record, coin_id, connection_id, recv_ms, record.coin in snapshot_coins
                 )
                 self._writer.submit(_TRADE_TABLE, row)
+
+    def _store_ctx(self, rec: AssetCtxRecord, coin_id: int, connection_id: int, recv_ms: int) -> None:
+        if self._last_ctx.get(rec.coin) == rec:
+            self._ctx_skipped += 1
+            return
+        self._last_ctx[rec.coin] = rec
+        self._ctx_rows += 1
+        self._writer.submit(_CTX_TABLE, self._ctx_row(rec, coin_id, connection_id, recv_ms))
 
     def _on_book_snapshot(self, msg: dict, recv_ms: int) -> None:
         """Store the first l2Book per (connection, coin) as a bbo row (the starting book state),
@@ -785,6 +816,22 @@ class MarketDataCollector:
             "ask_px": rec.ask_px,
             "ask_sz": rec.ask_sz,
             "ask_n": rec.ask_n,
+        }
+
+    @staticmethod
+    def _ctx_row(rec: AssetCtxRecord, coin_id: int, connection_id: int, recv_ms: int) -> dict[str, Any]:
+        return {
+            "coin_id": coin_id,
+            "connection_id": connection_id,
+            "local_recv_time": recv_ms,
+            "oracle_px": rec.oracle_px,
+            "mark_px": rec.mark_px,
+            "mid_px": rec.mid_px,
+            "impact_bid_px": rec.impact_bid_px,
+            "impact_ask_px": rec.impact_ask_px,
+            "premium": rec.premium,
+            "funding": rec.funding,
+            "open_interest": rec.open_interest,
         }
 
     def _trade_row(

@@ -36,7 +36,7 @@ def through_json(snap, quotes=NO_QUOTES):
 
 
 def test_round_trip_is_exact_through_real_json():
-    snap = make_snap(3, disk_stop_gb=25.0)
+    snap = make_snap(3, disk_stop_gb=25.0, ctx_rows=42)
     doc = json.loads(json.dumps(snapshot_to_json(snap, quotes_to_json(QUOTES))))
     assert through_json(snap, QUOTES) == (snap, QUOTES, Extras())
     assert doc["version"] == 2
@@ -45,7 +45,7 @@ def test_round_trip_is_exact_through_real_json():
     assert doc["quotes"]["stable_of"] == {"xyz:NVDA": "USDH"}          # USDC coins are not written
     back = through_json(snap, QUOTES)[0]
     assert back.coins[1].bid_px is None and back.coins[2].ask_px is None and back.coins[1].last_msg_ms is None
-    assert (back.malformed, back.disk_free_gb, back.disk_stop_gb) == (7, 123.456, 25.0)
+    assert (back.malformed, back.disk_free_gb, back.disk_stop_gb, back.ctx_rows) == (7, 123.456, 25.0, 42)
     assert type(back.coins[0].bid_px) is int and type(back.started_ms) is int
 
 

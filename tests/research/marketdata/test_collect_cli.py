@@ -516,3 +516,30 @@ def test_min_free_gb_must_be_a_positive_number(db_url, value, capsys):
     with pytest.raises(SystemExit):
         main(["collect", "--coins", "BTC", "--hours", "1", "--min-free-gb", value])
     assert "--min-free-gb" in capsys.readouterr().err
+
+
+# -- --ctx-coins ----------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("argv, expected", [
+    ([], None),
+    (["--ctx-coins", "all"], None),
+    (["--ctx-coins", "BTC"], ["BTC"]),
+    (["--ctx-coins", " ETH , BTC,ETH"], ["ETH", "BTC"]),
+])
+def test_ctx_coins_reaches_the_collector(patched, argv, expected):
+    main(["collect", "--coins", "BTC,ETH,SOL", "--hours", "1", *argv])
+    assert patched.call_args[1]["ctx_coins"] == expected
+
+
+@pytest.mark.parametrize("ctx_coins, named", [("DOGE", "DOGE"), ("BTC,DOGE", "DOGE"), ("@142", "@142")])
+def test_ctx_coins_unknown_fails(patched, ctx_coins, named):
+    """A listed coin that is not a perp of the run (absent, or a spot pair) ends the start naming it."""
+    with pytest.raises(SystemExit, match=named):
+        main(["collect", "--coins", "BTC,ETH,@142", "--hours", "1", "--ctx-coins", ctx_coins])
+    patched.assert_not_called()
+
+
+def test_ctx_coins_needs_the_ctx_channel(patched):
+    with pytest.raises(SystemExit, match="activeAssetCtx"):
+        main(["collect", "--coins", "BTC", "--hours", "1", "--channels", "bbo,trades", "--ctx-coins", "BTC"])
+    patched.assert_not_called()

@@ -71,6 +71,11 @@ def test_narrow_and_short_terminals_are_cut_not_wrapped():
     assert any("coins 1-" in line and "of 50" in line for line in lines)
 
 
+def test_ctx_row_count_is_shown_once_there_are_ctx_rows():
+    shown = lambda **kw: any("ctx rows 1,234" in line for line in plain(render(snap(**kw), Extras(), width=110, color=False)))  # noqa: E731
+    assert shown(ctx_rows=1234) and not shown()
+
+
 def test_events_box_and_frame_before_first_bbo():
     s = snap(coins=[CoinSnapshot("BTC", None, None, 0, 0, None)], started_ms=None, run_id=None)
     events = (("11:02:17", logging.WARNING, "websocket dropped"),)

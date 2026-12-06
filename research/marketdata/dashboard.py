@@ -164,6 +164,8 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
             f"mem {extras.rss_mb:.0f} MB" if extras.rss_mb is not None else "mem -"]
     if snap.dropped_unattributed:
         proc.append(f"dropped {snap.dropped_unattributed:,}")
+    if snap.ctx_rows:
+        proc.append(f"ctx rows {snap.ctx_rows:,}")
     if snap.malformed:
         proc.append(f"unparseable messages {snap.malformed:,}")
     proc_line = [(" " + "   ".join(proc), DIM)]   # always present: the layout stays fixed

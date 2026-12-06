@@ -23,7 +23,7 @@ from sqlalchemy.exc import ArgumentError
 from research import db
 from research.cli_types import csv_list, number, utc_time
 from research.data.hl_market_client import default_client
-from research.marketdata.coins import kind_of
+from research.marketdata.coins import is_spot, kind_of
 from research.marketdata.collector import MarketDataCollector
 from research.marketdata.dashboard import EventBuffer, TerminalDashboard, dashboard_supported
 from research.marketdata.diskguard import STOP_GB, DiskGuard
@@ -31,7 +31,7 @@ from research.marketdata.inventory import InventoryView, make_loader
 from research.marketdata.keepawake import keep_awake
 from research.marketdata.stablecoins import NO_QUOTES, resolve_quotes
 from research.marketdata.status_file import DEFAULT_PATH as DEFAULT_STATUS_FILE, StatusFileWriter
-from research.marketdata.parsers import DATA_CHANNELS
+from research.marketdata.parsers import ASSET_CTX_CHANNEL, DATA_CHANNELS
 from research.marketdata.assets import NoAvailableCoins, describe_unavailable, find_unavailable, sync_perp_assets
 from research.marketdata.selection import SelectionRow, read_selection, write_selection
 from research.marketdata.universe import UNIVERSES, CoinVolume, list_perp_volumes, select_volume_ladder
@@ -150,6 +150,12 @@ class DailyFileHandler(logging.FileHandler):
 
 
 SELECTION_FLAGS = ("universe", "min_volume", "max_volume", "exclude")
+_COIN_LIST = csv_list(what="coins")
+
+
+def _ctx_coins(value: str) -> list[str] | None:
+    """--ctx-coins: ``all`` is None (every perp of the run), otherwise a coin list."""
+    return None if value.strip() == "all" else _COIN_LIST(value)
 
 
 def add_collect_parser(subparsers) -> None:
@@ -182,6 +188,9 @@ def add_collect_parser(subparsers) -> None:
                         "warns below four times this): raise it on a disk shared with other programs")
     p.add_argument("--channels", type=csv_list(DATA_CHANNELS, "channels"), default=list(DATA_CHANNELS),
                    help=f"subset of {','.join(DATA_CHANNELS)} (default all)")
+    p.add_argument("--ctx-coins", type=_ctx_coins, metavar="COIN,...|all",
+                   help="perps whose oracle/mark/funding context (activeAssetCtx) is stored; each must be a perp "
+                        "of this run (default all)")
     p.add_argument("--selection-file", type=Path, metavar="PATH",
                    help="keep a campaign's coins across restarts: an existing file's coins are collected "
                         "(--coins/--by-volume ignored), otherwise the selection is written there")
@@ -230,6 +239,16 @@ def _check_selection_flags(args) -> None:
             raise SystemExit(f"{', '.join(used)} only apply with --by-volume")
     elif args.min_volume is not None and args.max_volume is not None and args.min_volume > args.max_volume:
         raise SystemExit(f"--min-volume {args.min_volume:g} is above --max-volume {args.max_volume:g}")
+
+
+def _check_ctx_coins(args, coins: list[str]) -> None:
+    if args.ctx_coins is None:
+        return
+    if ASSET_CTX_CHANNEL not in args.channels:
+        raise SystemExit(f"--ctx-coins needs the {ASSET_CTX_CHANNEL} channel in --channels")
+    not_perps = [c for c in args.ctx_coins if c not in coins or is_spot(c)]
+    if not_perps:
+        raise SystemExit(f"--ctx-coins names coins that are not perps of this run: {', '.join(not_perps)}")
 
 
 def _select_by_volume(args, client) -> tuple[list[CoinVolume], str]:
@@ -340,6 +359,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             logger.info("collecting until %s UTC (%.1f h)", f"{args.until:%Y-%m-%d %H:%M}", duration_s / 3600)
         client = default_client(max_retries=5)
         coins, notes_prefix, from_file = _resolve_coins(args, client)
+        _check_ctx_coins(args, coins)
         quotes, extra = NO_QUOTES, []
         if "bbo" in args.channels:
             # Coins priced in another stablecoin also need that stablecoin's USDC spot pair, so the
@@ -382,6 +402,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             ui=ui,
             ui_interval_s=0.2,   # key polling; the dashboard still redraws once a second
             bbo_only=extra,      # stablecoin pairs: the conversion needs their book only
+            ctx_coins=args.ctx_coins,
             disk_guard=disk_guard,
             status_writer=status_writer,
             asset_sync=asset_sync,

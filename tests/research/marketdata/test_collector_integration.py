@@ -9,9 +9,10 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
-from _fakes import PX, FakeMarketClient, ScriptedWs, bbo_msg, trades_msg
+from _fakes import PX, FakeMarketClient, ScriptedWs, asset_ctx_msg, bbo_msg, trades_msg
 from research.marketdata.collector import MarketDataCollector
 from research.marketdata.schema import (
+    AssetCtx,
     Bbo,
     Connection,
     ConnectionSubscription,
@@ -86,6 +87,35 @@ def test_collector_end_to_end(md_session, md_session_factory):
             4: (second, 200 * PX, 20_050_000_000),  # live on connection 2
         }
         assert s.scalar(select(func.count()).select_from(Bbo)) == 2
+
+
+def test_asset_ctx_is_stored_change_only_with_exact_integers(md_session, md_session_factory):
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(asset_ctx_msg(), 1_010),
+        lambda ws: ws.message(asset_ctx_msg(), 1_020),                       # unchanged: skipped
+        lambda ws: ws.message(asset_ctx_msg(funding="-0.0000012345", impactPxs=None), 1_030),
+    ]
+    collector = MarketDataCollector(
+        ["BTC"], ["activeAssetCtx"], md_session_factory, FakeMarketClient(),
+        duration_s=0.3,
+        ws_client_factory=lambda **kw: ScriptedWs(script, **kw),
+        writer=BatchWriter(md_session_factory),
+        clock_ms=lambda: 5_000,
+    )
+    collector.run()
+
+    with md_session_factory() as s:
+        (conn_id,) = s.scalars(select(Connection.id)).all()
+        first, second = s.scalars(select(AssetCtx).order_by(AssetCtx.local_recv_time)).all()
+        assert (first.connection_id, first.local_recv_time) == (conn_id, 1_010)
+        assert (first.oracle_px, first.mark_px, first.mid_px) == (6_048_360_000_000, 6_044_600_000_000, 6_044_450_000_000)
+        assert (first.impact_bid_px, first.impact_ask_px) == (6_044_400_000_000, 6_044_500_000_000)
+        assert (first.premium, first.funding, first.open_interest) == (-638_189_500, 3_147_600, 3_619_867_150_000)
+        assert (second.local_recv_time, second.funding) == (1_030, -1_234_500)
+        assert (second.impact_bid_px, second.impact_ask_px) == (None, None)
+        subs = s.scalars(select(ConnectionSubscription.channel)).all()
+        assert subs == ["activeAssetCtx"]
 
 
 class OutageFactory:

@@ -68,6 +68,7 @@ class CollectorSnapshot:
     dropped_unattributed: int
     coins: list[CoinSnapshot]
     malformed: int = 0           # unparseable messages dropped
+    ctx_rows: int = 0            # activeAssetCtx rows stored this run (change-only)
     disk_free_gb: float | None = None   # lowest free space over the guarded paths (None: no guard/reading)
     disk_stop_gb: float = STOP_GB       # the disk guard's stop level (the viewers colour disk_free_gb by it)
 

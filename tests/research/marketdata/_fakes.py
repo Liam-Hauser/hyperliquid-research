@@ -42,6 +42,14 @@ def trade_msg(coin, time, tid=1, **kw):
     return trades_msg(coin, (tid, time), **kw)
 
 
+def asset_ctx_msg(coin="BTC", **ctx_overrides):
+    ctx = {"funding": "0.0000031476", "openInterest": "36198.6715", "prevDayPx": "58919.0",
+           "dayNtlVlm": "4280514107.823559761", "premium": "-0.0006381895", "oraclePx": "60483.6",
+           "markPx": "60446.0", "midPx": "60444.5", "impactPxs": ["60444.0", "60445.0"],
+           "dayBaseVlm": "72182.3572500001", **ctx_overrides}
+    return {"channel": "activeAssetCtx", "data": {"coin": coin, "ctx": ctx}}
+
+
 # -- clock, tracker, writer, session ------------------------------------------------------------
 
 class FakeClock:

@@ -50,6 +50,12 @@ def test_allowed_bind_refuses_everything_else(host):
 
 # -- render_status_html ----------------------------------------------------------------------------
 
+def test_html_shows_the_ctx_row_count_once_there_are_ctx_rows():
+    assert "ctx rows" not in page_html(make_doc())
+    html = page_html(make_doc(make_snap(2, ctx_rows=1234)))
+    assert "ctx rows" in html and "1,234" in html
+
+
 def test_html_shows_state_numbers_and_coin_rows():
     html = page_html(make_doc(), 2.0)
     assert '<meta http-equiv="refresh" content="10">' in html

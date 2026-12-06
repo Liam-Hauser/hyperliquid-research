@@ -76,7 +76,7 @@ Every example starts with `python -m research.cli`.
 
 | Command | What it does | Flags people use | Example |
 | --- | --- | --- | --- |
-| `collect` | Records BBO and trades into the database | `--coins` or `--by-volume N`; `--hours` or `--until`; `--selection-file`; `--min-free-gb`; `--channels`; `--no-dashboard` | `collect --coins BTC,ETH,SOL --hours 24` |
+| `collect` | Records BBO and trades into the database | `--coins` or `--by-volume N`; `--hours` or `--until`; `--selection-file`; `--min-free-gb`; `--channels`; `--ctx-coins`; `--no-dashboard` | `collect --coins BTC,ETH,SOL --hours 24` |
 | `watch` | Live dashboard of a running collector, drawn from its status file | `--status-file` | `watch` |
 | `inventory` | Per coin: rows, first/last time, gaps, hourly timeline | none | `inventory` |
 | `status-page` | Read-only web page of the same status file, for a phone (loopback or Tailscale address only) | `--host`, `--port` | `status-page --host 100.64.0.1` |

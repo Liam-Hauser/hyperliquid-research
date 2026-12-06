@@ -170,6 +170,8 @@ def render_status_html(snap: CollectorSnapshot, quotes: QuoteInfo, extras: Extra
                            "" if (disk := disk_level(snap.disk_free_gb, snap.disk_stop_gb)) == "g" else disk))
     if snap.dropped_unattributed:
         cards.append(_card("dropped", f"{snap.dropped_unattributed:,}", "y"))
+    if snap.ctx_rows:
+        cards.append(_card("ctx rows", f"{snap.ctx_rows:,}"))
     if snap.malformed:
         cards.append(_card("unparseable msgs", f"{snap.malformed:,}", "y"))
     out.append('<div class="grid">' + "".join(cards) + "</div>")

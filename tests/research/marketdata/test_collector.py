@@ -16,6 +16,7 @@ from _fakes import (
     FakeWriter,
     ScriptSocket,
     SocketFactory,
+    asset_ctx_msg,
     bbo_msg,
     make_collector,
     real_ws_factory,
@@ -24,7 +25,7 @@ from _fakes import (
     trade_msg,
 )
 from research.marketdata.collector import MarketDataCollector
-from research.marketdata.schema import Bbo, Trade
+from research.marketdata.schema import AssetCtx, Bbo, Trade
 
 CLOSED = websocket.WebSocketConnectionClosedException
 FAST_BACKOFF = {"backoff_initial_s": 0.001, "backoff_max_s": 0.001}
@@ -1381,3 +1382,107 @@ def test_a_long_freeze_logs_one_sleep_line_and_no_status_burst(monkeypatch, capl
                             "data in that window may be missing")
     assert caplog.records[at].levelno == logging.WARNING
     assert sum(m.startswith("status:") for m in messages[at:]) <= 1
+
+
+# -- activeAssetCtx -------------------------------------------------------------------------------
+
+ALL_CHANNELS = ("bbo", "trades", "activeAssetCtx")
+
+
+def numbered_sync(session, client, coins, now_ms):
+    return {c: i for i, c in enumerate(coins, 1)}
+
+
+def test_ctx_change_only():
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(asset_ctx_msg(), 1_010),
+        lambda ws: ws.message(asset_ctx_msg(), 1_020),
+        lambda ws: ws.message(asset_ctx_msg(), 1_030),
+        lambda ws: ws.message(asset_ctx_msg(oraclePx="60484.0"), 1_040),
+    ]
+    collector, _, tracker, writer, _ = make_collector(script, channels=ALL_CHANNELS)
+    collector.run()
+
+    (conn_id,) = tracker.opened_ids()
+    first, second = writer.of(AssetCtx.__table__)
+    assert first == {
+        "coin_id": 11, "connection_id": conn_id, "local_recv_time": 1_010,
+        "oracle_px": 6_048_360_000_000, "mark_px": 6_044_600_000_000, "mid_px": 6_044_450_000_000,
+        "impact_bid_px": 6_044_400_000_000, "impact_ask_px": 6_044_500_000_000,
+        "premium": -638_189_500, "funding": 3_147_600, "open_interest": 3_619_867_150_000,
+    }
+    assert (second["local_recv_time"], second["oracle_px"]) == (1_040, 6_048_400_000_000)
+    assert collector.snapshot().ctx_rows == 2 and collector._ctx_skipped == 2
+    assert collector._malformed == 0
+
+
+def test_ctx_first_message_after_reconnect_is_stored():
+    script = [
+        lambda ws: ws.connect(1_000),
+        lambda ws: ws.message(asset_ctx_msg(), 1_010),
+        lambda ws: ws.disconnect(),
+        lambda ws: ws.connect(2_000),
+        lambda ws: ws.message(asset_ctx_msg(), 2_010),
+    ]
+    collector, _, tracker, writer, _ = make_collector(script, channels=ALL_CHANNELS)
+    collector.run()
+
+    first_conn, second_conn = tracker.opened_ids()
+    rows = writer.of(AssetCtx.__table__)
+    assert [(r["connection_id"], r["local_recv_time"]) for r in rows] == [(first_conn, 1_010), (second_conn, 2_010)]
+
+
+def test_ctx_staleness_clock_runs_for_stored_and_skipped_messages():
+    script = [lambda ws: ws.connect(1_000), lambda ws: ws.message(asset_ctx_msg(), 1_010),
+              lambda ws: ws.message(asset_ctx_msg(), 1_020)]
+    collector, *_ = make_collector(script, channels=ALL_CHANNELS)
+    collector.run()
+    assert collector._last_msg_ms[("activeAssetCtx", "BTC")] == 1_020
+
+
+def test_ctx_not_subscribed_for_spot_or_bbo_only(monkeypatch):
+    coins = ["BTC", "@107", "@166"]
+    collector, built, *_ = make_collector([lambda ws: ws.connect(1_000)], coins=coins, channels=ALL_CHANNELS,
+                                          bbo_only=["@166"], asset_sync=numbered_sync)
+    collector.run()
+    assert built[0].subscriptions == [
+        ("bbo", "BTC"), ("bbo", "@107"), ("bbo", "@166"),
+        ("trades", "BTC"), ("trades", "@107"),
+        ("activeAssetCtx", "BTC"),
+    ]
+    # the limit counts 6 channel subscriptions plus the l2Book seed of each of the 3 bbo coins: 9
+    monkeypatch.setattr("research.marketdata.collector.MAX_WS_SUBSCRIPTIONS", 9)
+    make_collector([], coins=coins, channels=ALL_CHANNELS, bbo_only=["@166"])
+    monkeypatch.setattr("research.marketdata.collector.MAX_WS_SUBSCRIPTIONS", 8)
+    with pytest.raises(ValueError, match="subscriptions"):
+        make_collector([], coins=coins, channels=ALL_CHANNELS, bbo_only=["@166"])
+
+
+def test_ctx_unrequested_channel_dropped(caplog):
+    script = [lambda ws: ws.connect(1_000), lambda ws: ws.message(asset_ctx_msg("@107"), 1_010)]
+    collector, _, _, writer, _ = make_collector(script, coins=["BTC", "@107"], channels=ALL_CHANNELS,
+                                                asset_sync=numbered_sync)
+    with caplog.at_level(logging.WARNING):
+        collector.run()
+    assert writer.of(AssetCtx.__table__) == []
+    assert ("activeAssetCtx", "@107") not in collector._last_msg_ms
+    assert any("unrequested channel" in r.getMessage() for r in caplog.records)
+
+
+def test_ctx_coins_limits_subscription():
+    coins = ["BTC", "ETH", "@142"]
+    script = [lambda ws: ws.connect(1_000), lambda ws: ws.message(asset_ctx_msg("ETH"), 1_010),
+              lambda ws: ws.message(asset_ctx_msg("BTC"), 1_020)]
+    collector, built, _, writer, _ = make_collector(script, coins=coins, channels=ALL_CHANNELS,
+                                                    asset_sync=numbered_sync, ctx_coins=["BTC"])
+    collector.run()
+    assert [s for s in built[0].subscriptions if s[0] == "activeAssetCtx"] == [("activeAssetCtx", "BTC")]
+    assert [r["coin_id"] for r in writer.of(AssetCtx.__table__)] == [1]      # ETH's ctx is unrequested
+
+
+def test_ctx_record_without_a_connection_is_dropped_and_counted():
+    script = [lambda ws: ws.message(asset_ctx_msg(), 1_010)]       # no on_connect: no connection row
+    collector, _, _, writer, _ = make_collector(script, channels=ALL_CHANNELS)
+    collector.run()
+    assert writer.of(AssetCtx.__table__) == [] and collector._dropped_unattributed == 1
