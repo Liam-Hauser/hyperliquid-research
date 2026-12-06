@@ -23,9 +23,11 @@ REQUIRED_TABLES = {
     "bbo",
     "trades",
     "asset_ctx",
+    "funding_rate",
 }
 # FK dependents first, FK targets last.
 _DELETE_ORDER = [
+    "funding_rate",
     "asset_ctx",
     "trades",
     "bbo",

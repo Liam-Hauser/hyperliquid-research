@@ -77,6 +77,7 @@ Every example starts with `python -m research.cli`.
 | Command | What it does | Flags people use | Example |
 | --- | --- | --- | --- |
 | `collect` | Records BBO and trades into the database | `--coins` or `--by-volume N`; `--hours` or `--until`; `--selection-file`; `--min-free-gb`; `--channels`; `--ctx-coins`; `--no-dashboard` | `collect --coins BTC,ETH,SOL --hours 24` |
+| `backfill-funding` | Downloads hourly funding history of perps into the market-data database (safe to repeat) | `--coins` or `--selection-file`; `--start`, `--end` (exclusive) | `backfill-funding --coins BTC,xyz:NVDA --start 2026-11-01 --end 2026-11-26` |
 | `watch` | Live dashboard of a running collector, drawn from its status file | `--status-file` | `watch` |
 | `inventory` | Per coin: rows, first/last time, gaps, hourly timeline | none | `inventory` |
 | `status-page` | Read-only web page of the same status file, for a phone (loopback or Tailscale address only) | `--host`, `--port` | `status-page --host 100.64.0.1` |

@@ -20,6 +20,7 @@ from research.ideas.simple_quoter import SimpleQuoterIdea
 from research.marketdata.backup import add_backup_parser, add_restore_parser
 from research.marketdata.collect_cli import add_collect_parser
 from research.marketdata.export import add_export_parser
+from research.marketdata.funding_sync import add_backfill_funding_parser
 from research.marketdata.viewer_cli import add_inventory_parser, add_status_page_parser, add_watch_parser
 from research.reporting.report import write_report
 from research.timeutil import parse_date_ms
@@ -35,6 +36,8 @@ QUICK_HELP = r"""research.cli: record and read Hyperliquid block-level market da
 
 Collect
   python -m research.cli collect --coins BTC,ETH,SOL --hours 24
+Funding
+  python -m research.cli backfill-funding --coins BTC,xyz:NVDA --start 2026-11-01 --end 2026-11-26
 Monitor
   python -m research.cli watch
   python -m research.cli inventory
@@ -96,8 +99,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="research.cli")
     subparsers = parser.add_subparsers(dest="command", required=True)
     for add_parser in (add_backfill_parser, add_run_parser, add_sweep_parser, add_screen_parser, add_collect_parser,
-                       add_export_parser, add_inventory_parser, add_watch_parser, add_status_page_parser,
-                       add_backup_parser, add_restore_parser):
+                       add_backfill_funding_parser, add_export_parser, add_inventory_parser, add_watch_parser,
+                       add_status_page_parser, add_backup_parser, add_restore_parser):
         add_parser(subparsers)
     return parser
 

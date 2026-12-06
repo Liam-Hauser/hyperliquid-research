@@ -6,7 +6,8 @@ import os
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session, sessionmaker
 
 load_dotenv()  # at import, so a test that unsets a variable it needs stays unset
@@ -36,6 +37,20 @@ def refuse_denied_database(database: str | None, action: str) -> None:
     if database in DENIED_DATABASES:
         raise SystemExit(f"refusing to {action} database {database!r}: it is on the deny-list "
                          f"{sorted(DENIED_DATABASES)}")
+
+
+def market_database_url(action: str) -> str:
+    """The market-data database URL for a command that writes to it (``action``: "collect into"), or
+    SystemExit if it is malformed, names no database or names a denied one."""
+    url = database_url()
+    try:
+        database = make_url(url).database
+    except ArgumentError:
+        raise SystemExit(f"{MARKET_DB_ENV} is not a valid database URL") from None
+    if not database:
+        raise SystemExit(f"{MARKET_DB_ENV} names no database; it must end in /hl_general (see README)")
+    refuse_denied_database(database, action)
+    return url
 
 
 def make_engine(url: str, **kw) -> Engine:

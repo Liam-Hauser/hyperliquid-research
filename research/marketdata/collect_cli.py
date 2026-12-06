@@ -18,7 +18,6 @@ from typing import Callable
 
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import ArgumentError
 
 from research import db
 from research.cli_types import csv_list, number, utc_time
@@ -197,18 +196,6 @@ def add_collect_parser(subparsers) -> None:
     p.set_defaults(func=run_collect)
 
 
-def _database_url() -> str:
-    url = db.database_url()
-    try:
-        database = make_url(url).database
-    except ArgumentError:
-        raise SystemExit(f"{db.MARKET_DB_ENV} is not a valid database URL") from None
-    if not database:
-        raise SystemExit(f"{db.MARKET_DB_ENV} names no database; it must end in /hl_general (see README)")
-    db.refuse_denied_database(database, "collect into")
-    return url
-
-
 def _stderr_is_terminal() -> bool:
     try:
         return sys.stderr is not None and sys.stderr.isatty()
@@ -311,7 +298,7 @@ def _resolve_coins(args, client) -> tuple[list[str], str, bool]:
 
 def run_collect(args, log_dir: str | Path = "logs", lock_path: str | Path | None = None) -> None:
     _check_selection_flags(args)
-    url = _database_url()   # fail before creating any file, engine or connection
+    url = db.market_database_url("collect into")   # fail before creating any file, engine or connection
     now = datetime.now(timezone.utc)
     duration_s = _duration_s(args, now)
     stamp = now.strftime("%Y%m%dT%H%M%S")

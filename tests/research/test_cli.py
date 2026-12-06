@@ -6,7 +6,7 @@ import pytest
 
 import research.cli as cli
 from research.cli import IDEA_REGISTRY, build_arg_parser, main
-from research.marketdata import viewer_cli
+from research.marketdata import funding_sync, viewer_cli
 from research.ideas.simple_quoter import SimpleQuoterIdea
 
 
@@ -56,8 +56,8 @@ def test_backfill_subcommand_parses_dates():
 
 def test_main_dispatches_every_command_via_func():
     subcommands = next(a for a in build_arg_parser()._actions if isinstance(a, argparse._SubParsersAction))
-    assert set(subcommands.choices) == {"backfill", "run", "sweep", "screen", "collect", "export", "inventory",
-                                        "watch", "status-page", "backup", "restore"}
+    assert set(subcommands.choices) == {"backfill", "run", "sweep", "screen", "collect", "backfill-funding",
+                                        "export", "inventory", "watch", "status-page", "backup", "restore"}
     for name, sub in subcommands.choices.items():
         assert callable(sub.get_default("func")), name
 
@@ -102,6 +102,46 @@ def test_main_dispatches_backfill_command_to_the_right_functions(monkeypatch, ca
     fake_session.commit.assert_called_once()
     captured = capsys.readouterr()
     assert "backfilled 3 funding rows, 5 candle rows" in captured.out
+
+
+def test_backfill_funding_parses_and_dispatches_to_sync_funding(monkeypatch, capsys):
+    synced = []
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", "postgresql://u:p@localhost:5432/hl_general")
+    monkeypatch.setattr(funding_sync.db, "session_factory", lambda url, **kw: "session_factory")
+    monkeypatch.setattr(funding_sync, "sync_funding", lambda *args: synced.append(args) or 4)
+
+    main(["backfill-funding", "--coins", "BTC,xyz:NVDA", "--start", "2026-11-01", "--end", "2026-11-02"])
+
+    (session_factory, _client, coins, start_ms, end_ms), = synced
+    assert (session_factory, coins) == ("session_factory", ["BTC", "xyz:NVDA"])
+    assert (start_ms, end_ms) == (1_793_491_200_000, 1_793_577_600_000 - 1)   # [start, end) -> inclusive end
+    assert "stored 4 new funding rows for 2 coins" in capsys.readouterr().out
+
+
+def test_backfill_funding_selection_file_skips_spot_pairs(monkeypatch, tmp_path):
+    synced = []
+    selection = tmp_path / "selection.csv"
+    selection.write_text("coin,universe,day_volume_usd,selected_at_utc\n"
+                         "BTC,native,,2026-11-01T00:00:00Z\n"
+                         "@7,spot,,2026-11-01T00:00:00Z\n", encoding="utf-8")
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", "postgresql://u:p@localhost:5432/hl_general")
+    monkeypatch.setattr(funding_sync.db, "session_factory", lambda url, **kw: None)
+    monkeypatch.setattr(funding_sync, "sync_funding", lambda *args: synced.append(args[2]) or 0)
+
+    main(["backfill-funding", "--selection-file", str(selection), "--start", "2026-11-01", "--end", "2026-11-02"])
+
+    assert synced == [["BTC"]]
+
+
+@pytest.mark.parametrize("flags, message", [
+    (["--coins", "@7"], "spot pairs have no funding: @7"),
+    (["--coins", "BTC", "--start", "2026-11-02", "--end", "2026-11-01"], "--start must be before --end"),
+])
+def test_backfill_funding_refuses_bad_input(monkeypatch, flags, message):
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", "postgresql://u:p@localhost:5432/hl_general")
+    argv = ["backfill-funding", "--start", "2026-11-01", "--end", "2026-11-02", *flags]
+    with pytest.raises(SystemExit, match=message):
+        main(argv)
 
 
 README = Path(__file__).resolve().parents[2] / "README.md"
