@@ -1,6 +1,6 @@
 # Random-maturity arbitrage backtester (perp vs Hyperliquid spot): design
 
-Status: draft for owner approval, 2026-12-06.
+Status: approved by the owner, 2026-12-06.
 Data prerequisite: `2026-11-26-oracle-and-funding-collection-design.md` (approved; executed first).
 
 ## Why
