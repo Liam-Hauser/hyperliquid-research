@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from typing import Any
 
 import websocket
@@ -393,3 +394,43 @@ def big_snap(n):
     coins = [CoinSnapshot(f"COIN{i}", (100 + i) * PX, (101 + i) * PX, 10_000 + i, 500 + i, 4_599_000)
              for i in range(n)]
     return make_snap(0, coins=coins)
+
+
+# -- funding sync ---------------------------------------------------------------------------------
+
+class FakeFundingClient:
+    """fundingHistory per ticker: ``records`` maps a ticker to its API records, ``fail`` to an exception.
+    ``calls`` holds (ticker, start_ms, end_ms); ``wait_for_calls(n)`` returns once n fetches happened."""
+
+    def __init__(self, records=None, fail=None) -> None:
+        self.records = records or {}
+        self.fail = fail or {}
+        self.calls: list[tuple[str, int, int]] = []
+        self._lock = threading.Lock()
+        self._called = threading.Condition(self._lock)
+
+    def fetch_funding_history(self, dex, ticker, start_ms, end_ms):
+        with self._called:
+            self.calls.append((ticker, start_ms, end_ms))
+            self._called.notify_all()
+        if ticker in self.fail:
+            raise self.fail[ticker]
+        return self.records.get(ticker, [])
+
+    def wait_for_calls(self, n, timeout_s=10):
+        with self._called:
+            if not self._called.wait_for(lambda: len(self.calls) >= n, timeout_s):
+                raise AssertionError(f"only {len(self.calls)} of {n} funding fetches happened")
+
+
+def funding_record(time_ms, rate="0.0000125", premium="0.0004"):
+    return {"coin": "BTC", "fundingRate": rate, "premium": premium, "time": time_ms}
+
+
+def wait_until(predicate, timeout_s=10):
+    """Poll ``predicate`` until true (for work on another thread); fails after ``timeout_s``."""
+    deadline = time.monotonic() + timeout_s
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not reached")
+        time.sleep(0.001)

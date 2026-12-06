@@ -8,7 +8,8 @@ the duration elapses, ``stop()`` is called, or Ctrl+C arrives.
 
 Threads: ``run()`` blocks the calling (main) thread, which only waits and logs
 status. Every websocket callback (``_on_connect`` / ``_on_subscribed`` /
-``_on_message`` / ``_on_disconnect``) runs on the websocket thread.
+``_on_message`` / ``_on_disconnect``) runs on the websocket thread. A third thread (``marketdata-funding``) fetches the
+hourly funding history over REST and hands the rows to the writer; it never touches websocket state.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from sqlalchemy import select
 from research.marketdata.assets import NoAvailableCoins, sync_perp_assets
 from research.marketdata.coins import is_spot
 from research.marketdata.diskguard import STOP_GB
+from research.marketdata.funding_sync import fetch_funding_rows
 from research.marketdata.parsers import (
     ASSET_CTX_CHANNEL,
     AssetCtxRecord,
@@ -34,7 +36,7 @@ from research.marketdata.parsers import (
     parse_message,
 )
 from research.marketdata.procstats import CpuMeter, rss_mb
-from research.marketdata.schema import Asset, AssetCtx, Bbo, Trade
+from research.marketdata.schema import Asset, AssetCtx, Bbo, FundingRate, Trade
 from research.marketdata.status_file import CoinSnapshot, CollectorSnapshot
 from research.marketdata.tracker import CollectionTracker, git_hash
 from research.marketdata.units import Grid
@@ -52,10 +54,17 @@ SLEEP_GAP_S = 30.0
 # Bookkeeping-write retry delays; the last one repeats until success or stop.
 DB_RETRY_DELAYS_S = (1, 2, 5, 10, 30)
 UNATTRIBUTED_LOG_INTERVAL_S = 60.0
+FUNDING_JOIN_TIMEOUT_S = 5.0
+# The exchange publishes an hour's funding shortly after the hour; the offset leaves it time to appear.
+# Each fetch re-sends the last hours (the writer skips rows it has), so a missed cycle or a restart heals itself.
+FUNDING_SYNC_OFFSET_S = 120
+_HOUR_MS = 3_600_000
+FUNDING_SYNC_LOOKBACK_MS = 6 * _HOUR_MS
 
 _BBO_TABLE = Bbo.__table__
 _TRADE_TABLE = Trade.__table__
 _CTX_TABLE = AssetCtx.__table__
+_FUNDING_TABLE = FundingRate.__table__
 # The channel each parsed record type belongs to (an unknown type fails loudly instead of being taken for a trade).
 _RECORD_CHANNEL = {BboRecord: "bbo", TradeRecord: "trades", AssetCtxRecord: ASSET_CTX_CHANNEL}
 
@@ -70,6 +79,12 @@ def _message_coin(msg: dict) -> Any:
     if isinstance(data, list) and data and isinstance(data[0], dict):
         return data[0].get("coin", "?")
     return "?"
+
+
+def next_funding_sync_ms(now_ms: int) -> int:
+    """The first moment strictly after ``now_ms`` that is FUNDING_SYNC_OFFSET_S past a UTC hour."""
+    offset_ms = FUNDING_SYNC_OFFSET_S * 1000
+    return (now_ms - offset_ms) // _HOUR_MS * _HOUR_MS + _HOUR_MS + offset_ms
 
 
 # Hyperliquid's documented per-IP websocket subscription limit. Subscriptions over it would be
@@ -96,6 +111,11 @@ class MarketDataCollector:
     ``activeAssetCtx`` is subscribed for perps only (never spot pairs or ``bbo_only`` coins), and only for
     ``ctx_coins`` when given (None: every perp). A ctx record is stored when any field differs from the
     last stored one of its coin on the same connection; the first one per connection is always stored.
+
+    With a ``funding_client`` (its own REST client: it is used from the funding thread only), every perp
+    of the run (the coins above, whatever ``ctx_coins`` says) gets its hourly funding history fetched at
+    start and then FUNDING_SYNC_OFFSET_S past each UTC hour. A failing coin is counted in
+    ``funding_sync_errors`` and logged once per cycle; it never ends the run. Without one, no funding sync.
     """
 
     def __init__(
@@ -115,6 +135,7 @@ class MarketDataCollector:
         notes_prefix: str = "",
         bbo_only: Any = (),
         ctx_coins: Collection[str] | None = None,
+        funding_client: Any = None,
         ui: Any = None,
         ui_interval_s: float = 1.0,
         disk_guard: Any = None,
@@ -131,9 +152,10 @@ class MarketDataCollector:
         bbo_only = set(bbo_only)
         ctx_coins = None if ctx_coins is None else set(ctx_coins)
         self._allowed: dict[str, frozenset[str]] = {}
+        self._perps = [c for c in self._coins if not is_spot(c) and c not in bbo_only]
         for c in self._coins:
             allowed = ["bbo"] if c in bbo_only and "bbo" in channels else channels
-            if is_spot(c) or c in bbo_only or (ctx_coins is not None and c not in ctx_coins):
+            if c not in self._perps or (ctx_coins is not None and c not in ctx_coins):
                 allowed = [ch for ch in allowed if ch != ASSET_CTX_CHANNEL]
             self._allowed[c] = frozenset(allowed)
         total = sum(len(a) + ("bbo" in a) for a in self._allowed.values())   # + the l2Book seed per bbo coin
@@ -144,6 +166,9 @@ class MarketDataCollector:
             )
         self._session_factory = session_factory
         self._market_client = market_client
+        self._funding_client = funding_client
+        self.funding_sync_errors = 0       # coin fetches that failed this run (funding thread writes, anyone reads)
+        self.funding_cycles_done = 0
         self._duration_s = duration_s
         self._ws_client_factory = ws_client_factory
         self._tracker = tracker if tracker is not None else CollectionTracker(session_factory)
@@ -232,6 +257,7 @@ class MarketDataCollector:
             logger.warning("dropping %d coin(s) the asset sync did not return: %s",
                            len(missing), ", ".join(missing))
             self._coins = [c for c in self._coins if c in self._coin_ids]
+            self._perps = [c for c in self._perps if c in self._coin_ids]
             if not self._coins:
                 raise NoAvailableCoins(f"no coins left to collect: {', '.join(missing)}")
 
@@ -246,6 +272,7 @@ class MarketDataCollector:
         failed = False
         writer_started = False
         ws_thread: threading.Thread | None = None
+        funding_thread: threading.Thread | None = None
         try:
             run_id = self._tracker.start_run(now, notes, git_hash())
             self._run_id = run_id
@@ -280,6 +307,9 @@ class MarketDataCollector:
                         self._ws.subscribe_snapshot("l2Book", coin)
                 ws_thread = threading.Thread(target=self._ws_main, name="marketdata-ws", daemon=True)
                 ws_thread.start()
+                if self._funding_client is not None:
+                    funding_thread = threading.Thread(target=self._funding_main, name="marketdata-funding", daemon=True)
+                    funding_thread.start()
             self._wait()
             if self._ws_exc is not None:
                 raise self._ws_exc
@@ -292,7 +322,7 @@ class MarketDataCollector:
             raise
         finally:
             if run_id is not None:
-                self._shutdown(run_id, failed, writer_started, ws_thread)
+                self._shutdown(run_id, failed, writer_started, ws_thread, funding_thread)
         return run_id
 
     # -- main thread ---------------------------------------------------------
@@ -305,6 +335,47 @@ class MarketDataCollector:
             self._ws_exc = exc
         finally:
             self._stop.set()
+
+    # -- funding thread ------------------------------------------------------------
+
+    def _funding_main(self) -> None:
+        """Sync at start, then every hour, until stop. Never raises: a cycle's failures are counted."""
+        due_ms = self._clock_ms()
+        while not self._stop.is_set():
+            now = self._clock_ms()
+            if now >= due_ms:
+                try:
+                    self._sync_funding_once(now)
+                except Exception:  # noqa: BLE001 - the thread must outlive any bug in a cycle
+                    logger.exception("funding sync cycle failed; retrying next hour")
+                due_ms = next_funding_sync_ms(now)
+            if self._stop.wait(max(0.0, (due_ms - self._clock_ms()) / 1000)):
+                return
+
+    def _sync_funding_once(self, now_ms: int) -> None:
+        """Fetch the last FUNDING_SYNC_LOOKBACK_MS of every perp and submit the rows (re-sent rows are
+        skipped by the unique (coin_id, server_time)). One log line for the cycle's failures."""
+        failed: list[str] = []
+        first_exc: Exception | None = None
+        rows = 0
+        for coin in self._perps:
+            if self._stop.is_set():
+                return
+            try:
+                coin_rows = fetch_funding_rows(self._funding_client, coin, self._coin_ids[coin],
+                                               now_ms - FUNDING_SYNC_LOOKBACK_MS, now_ms)
+                for row in coin_rows:
+                    self._writer.submit(_FUNDING_TABLE, row)
+                rows += len(coin_rows)
+            except Exception as exc:  # noqa: BLE001 - funding is a side channel: never end the run
+                self.funding_sync_errors += 1
+                failed.append(coin)
+                first_exc = first_exc or exc
+        if failed:
+            logger.warning("funding sync: %d of %d coins failed (%s); retried next hour",
+                           len(failed), len(self._perps), ", ".join(failed[:5]), exc_info=first_exc)
+        logger.info("funding sync: %d rows from %d coins", rows, len(self._perps) - len(failed))
+        self.funding_cycles_done += 1
 
     def snapshot(self) -> CollectorSnapshot:
         """A display snapshot; reads plain counters without locks (any thread, any time)."""
@@ -459,10 +530,11 @@ class MarketDataCollector:
         cpu_pct = self._cpu.percent()
         mem = rss_mb()
         logger.info(
-            "status: %s ctx_skipped=%d queued=%d quarantined=%d dropped_unattributed=%d "
+            "status: %s ctx_skipped=%d funding_errors=%d queued=%d quarantined=%d dropped_unattributed=%d "
             "reconnects=%d connection_id=%s cpu=%.1f%% mem=%s",
             rates,
             self._ctx_skipped,
+            self.funding_sync_errors,
             stats["queued"],
             stats["quarantined"],
             self._dropped_unattributed,
@@ -523,6 +595,7 @@ class MarketDataCollector:
         failed: bool,
         writer_started: bool,
         ws_thread: threading.Thread | None,
+        funding_thread: threading.Thread | None,
     ) -> None:
         """Close innermost to outermost; every step runs exactly once.
 
@@ -544,6 +617,8 @@ class MarketDataCollector:
                 reason = "error"
                 first_exc = first_exc or exc
 
+        if funding_thread is not None:
+            step("join funding thread", lambda: self._join_funding(funding_thread))
         if ws_thread is not None:
             step("join websocket thread", lambda: self._join_ws(ws_thread))
         # The ws thread may have failed after run() stopped waiting on it.
@@ -573,6 +648,12 @@ class MarketDataCollector:
         ws_thread.join(WS_JOIN_TIMEOUT_S)
         if ws_thread.is_alive():
             logger.error("websocket thread did not exit within %g s", WS_JOIN_TIMEOUT_S)
+
+    @staticmethod
+    def _join_funding(funding_thread: threading.Thread) -> None:
+        funding_thread.join(FUNDING_JOIN_TIMEOUT_S)
+        if funding_thread.is_alive():   # stuck in a REST call; it is a daemon and its late submit is refused
+            logger.warning("funding thread did not exit within %g s", FUNDING_JOIN_TIMEOUT_S)
 
     def _close_remaining_connections(self) -> bool:
         """Last retry of failed closes, then close a connection the ws thread left open.

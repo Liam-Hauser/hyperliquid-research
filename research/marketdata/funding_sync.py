@@ -21,6 +21,11 @@ from research.timeutil import now_ms, parse_time
 INSERT_CHUNK_ROWS = 1000   # 4 bind parameters per row: far below PostgreSQL's 65535 per statement
 
 
+def funding_client() -> HyperliquidMarketClient:
+    """A REST client for funding history: weight-paced to half the info limit, so it shares the IP with the collector."""
+    return HyperliquidMarketClient(max_retries=5, max_weight_per_min=600, timeout_s=90)
+
+
 def funding_rows(records: list[dict], coin_id: int) -> list[dict]:
     """API funding records to `funding_rate` rows (rate and premium exact at RATE_SCALE)."""
     return [{"coin_id": coin_id, "server_time": int(r["time"]),
@@ -87,9 +92,8 @@ def run_backfill_funding(args) -> None:
         raise SystemExit("--start must be before --end")
     coins = _perps_to_sync(args)
     url = db.market_database_url("backfill funding into")
-    client = HyperliquidMarketClient(max_retries=5, max_weight_per_min=600, timeout_s=90)
     try:
-        inserted = sync_funding(db.session_factory(url, connect_args=db.DB_CONNECT_ARGS), client, coins,
+        inserted = sync_funding(db.session_factory(url, connect_args=db.DB_CONNECT_ARGS), funding_client(), coins,
                                 start_ms, end_ms - 1)
     except ValueError as exc:   # unknown or delisted coins
         raise SystemExit(str(exc)) from None

@@ -26,6 +26,7 @@ from research.marketdata.coins import is_spot, kind_of
 from research.marketdata.collector import MarketDataCollector
 from research.marketdata.dashboard import EventBuffer, TerminalDashboard, dashboard_supported
 from research.marketdata.diskguard import STOP_GB, DiskGuard
+from research.marketdata.funding_sync import funding_client
 from research.marketdata.inventory import InventoryView, make_loader
 from research.marketdata.keepawake import keep_awake
 from research.marketdata.stablecoins import NO_QUOTES, resolve_quotes
@@ -390,6 +391,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             ui_interval_s=0.2,   # key polling; the dashboard still redraws once a second
             bbo_only=extra,      # stablecoin pairs: the conversion needs their book only
             ctx_coins=args.ctx_coins,
+            funding_client=funding_client(),
             disk_guard=disk_guard,
             status_writer=status_writer,
             asset_sync=asset_sync,

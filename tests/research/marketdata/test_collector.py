@@ -4,6 +4,7 @@ import threading
 import time
 
 import pytest
+import requests
 import websocket
 
 from _fakes import (
@@ -11,6 +12,7 @@ from _fakes import (
     PX,
     TIMEOUT,
     FakeClock,
+    FakeFundingClient,
     FakeSession,
     FakeTracker,
     FakeWriter,
@@ -18,14 +20,20 @@ from _fakes import (
     SocketFactory,
     asset_ctx_msg,
     bbo_msg,
+    funding_record,
     make_collector,
     real_ws_factory,
     run_with_safety,
     stop_run,
     trade_msg,
+    wait_until,
 )
-from research.marketdata.collector import MarketDataCollector
-from research.marketdata.schema import AssetCtx, Bbo, Trade
+from research.marketdata.collector import (
+    FUNDING_SYNC_OFFSET_S,
+    MarketDataCollector,
+    next_funding_sync_ms,
+)
+from research.marketdata.schema import AssetCtx, Bbo, FundingRate, Trade
 
 CLOSED = websocket.WebSocketConnectionClosedException
 FAST_BACKOFF = {"backoff_initial_s": 0.001, "backoff_max_s": 0.001}
@@ -1486,3 +1494,68 @@ def test_ctx_record_without_a_connection_is_dropped_and_counted():
     collector, _, _, writer, _ = make_collector(script, channels=ALL_CHANNELS)
     collector.run()
     assert writer.of(AssetCtx.__table__) == [] and collector._dropped_unattributed == 1
+
+
+# -- hourly funding sync --------------------------------------------------------------------------------
+
+HOUR_MS = 3_600_000
+
+
+def _funding_run(client, fetches_wanted, *, coins=("BTC",), clock=None, **kwargs):
+    """Run a collector until the funding thread made ``fetches_wanted`` fetches and its rows reached the writer."""
+    holder = {}
+
+    def wait_then_stop(ws):
+        client.wait_for_calls(fetches_wanted)
+        wait_until(lambda: holder["collector"].funding_cycles_done >= 1)
+        stop_run(ws)
+
+    collector, _, _, writer, _ = make_collector([wait_then_stop], coins=coins, duration_s=60, funding_client=client,
+                                                asset_sync=numbered_sync, clock=clock, **kwargs)
+    holder["collector"] = collector
+    collector.run()
+    return collector, writer
+
+
+def test_funding_sync_submits_rows():
+    client = FakeFundingClient({"BTC": [funding_record(t) for t in (1_000, 2_000, 3_000)]})
+    now = 10 * HOUR_MS + 5_000
+    collector, writer = _funding_run(client, 1, clock=FakeClock(now))
+
+    assert writer.of(FundingRate.__table__) == [
+        {"coin_id": 1, "server_time": t, "funding_rate": 12_500_000, "premium": 400_000_000}
+        for t in (1_000, 2_000, 3_000)
+    ]
+    assert client.calls == [("BTC", now - 6 * HOUR_MS, now)]
+    assert collector.funding_sync_errors == 0
+
+
+def test_funding_sync_failure_is_counted_not_raised(caplog):
+    client = FakeFundingClient({"ETH": [funding_record(1_000)], "kPEPE": [funding_record(2_000)]},
+                               fail={"BTC": requests.HTTPError("500")})
+    with caplog.at_level(logging.WARNING):
+        collector, writer = _funding_run(client, 3, coins=("BTC", "ETH", "kPEPE"))
+
+    assert sorted(r["coin_id"] for r in writer.of(FundingRate.__table__)) == [2, 3]
+    assert collector.funding_sync_errors == 1
+    assert sum("funding sync" in r.getMessage() and "BTC" in r.getMessage() for r in caplog.records) == 1
+    assert writer.stop_calls == 1   # the run ended normally
+
+
+def test_funding_sync_skips_spot_and_bbo_only():
+    client = FakeFundingClient()
+    _funding_run(client, 2, coins=("BTC", "@107", "@166", "xyz:BIRD"), channels=ALL_CHANNELS, bbo_only=["@166"])
+    assert sorted(t for t, *_ in client.calls) == ["BIRD", "BTC"]
+
+
+def test_funding_sync_runs_every_hour_at_the_offset_past_the_hour():
+    offset_ms = FUNDING_SYNC_OFFSET_S * 1000
+    assert next_funding_sync_ms(10 * HOUR_MS + 5_000) == 10 * HOUR_MS + offset_ms
+    assert next_funding_sync_ms(10 * HOUR_MS + offset_ms) == 11 * HOUR_MS + offset_ms   # strictly after now
+    assert next_funding_sync_ms(10 * HOUR_MS + offset_ms + 1) == 11 * HOUR_MS + offset_ms
+
+
+def test_no_funding_thread_without_a_funding_client():
+    collector, *_ = make_collector([lambda ws: None])
+    collector.run()
+    assert collector.funding_cycles_done == 0
