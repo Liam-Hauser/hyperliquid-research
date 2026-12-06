@@ -4,6 +4,8 @@ database.
     export/run_<id>/     (or export/<start>_<end>/ for a range)
       bbo.parquet       every stored best-bid/offer change of the run (+ is_snapshot flag)
       trades.parquet    every trade received on the run's connections (+ replay flag)
+      asset_ctx.parquet every oracle/mark/funding context change of the run, on our receive time (+ is_snapshot flag)
+      funding.parquet   the settled hourly funding rates inside the run's (or range's) time span
       coverage.csv      when each (coin, channel) was actually being collected -> gaps
       coins.csv         per coin: type, stablecoin, size decimals, row counts, 24 h volume at selection
       README.md         what the columns mean and how to read the data correctly
@@ -39,8 +41,8 @@ from research.cli_types import csv_list, utc_time
 from research.data.hl_market_client import default_client
 from research.marketdata.coins import dex_of, is_spot, kind_of
 from research.marketdata.coverage import RangeScope, gaps, merge_intervals, scope_range, scope_run, subscription_spans
-from research.marketdata.data import ARROW_TYPES, CHUNK_ROWS, column_chunks, database_replay, first_bbo_ids
-from research.marketdata.schema import Asset, Bbo, Trade
+from research.marketdata.data import ARROW_TYPES, CHUNK_ROWS, column_chunks, database_replay, first_row_ids
+from research.marketdata.schema import Asset, AssetCtx, Bbo, FundingRate, Trade
 from research.marketdata.stablecoins import StableMap, load_stablecoins
 from research.marketdata.units import SCALES
 from research.timeutil import format_utc, now_ms, parse_time
@@ -57,9 +59,11 @@ class ExportSummary:
     coins: int
     bbo_rows: int
     trade_rows: int
+    ctx_rows: int = 0
+    funding_rows: int = 0
     zip_path: Path | None = None
     unclosed_run_ids: list[int] = field(default_factory=list)   # end derived from the run's last row
-    cutoff_ms: int | None = None    # a snapshot: rows end before this server_time, because run
+    cutoff_ms: int | None = None    # a snapshot: rows end before this time, because run
     live_run_id: int | None = None  # this run was still collecting
 
 
@@ -95,9 +99,10 @@ class _Table:
     name: str                    # the file stem
     model: type
     columns: tuple[str, ...]     # written after ``coin``, in file order
-    flag: str                    # the computed bool column, written last
+    flag: str | None             # the computed bool column, written last
     order: tuple[str, ...]       # row order, coin first
     extra: tuple[str, ...] = ()  # read but not written
+    time: str = "server_time"    # the column the export range and snapshot cutoff cut by
 
 
 _TABLES = (
@@ -106,16 +111,23 @@ _TABLES = (
     _Table("trades", Trade, ("tid", "server_time", "local_recv_time", "connection_id", "side", "px", "sz", "hash",
                              "buyer", "seller", "mid_at_recv", "best_bid_at_recv", "best_ask_at_recv"),
            "replay", ("coin_id", "server_time", "tid")),
+    # no exchange time on the ctx stream: it is windowed on our receive time
+    _Table("asset_ctx", AssetCtx, ("local_recv_time", "connection_id", "oracle_px", "mark_px", "mid_px",
+                                   "impact_bid_px", "impact_ask_px", "premium", "funding", "open_interest"),
+           "is_snapshot", ("coin_id", "local_recv_time", "id"), extra=("id",), time="local_recv_time"),
+    # an exchange record, tied to no connection: cut by the span of the run or range, not by its connections
+    _Table("funding", FundingRate, ("server_time", "funding_rate", "premium"), None, ("coin_id", "server_time")),
 )
 
 
 def _schema(table: _Table) -> pa.Schema:
     return pa.schema([("coin", pa.string()),
                       *((c, pa.float64() if c in SCALES else ARROW_TYPES[c]) for c in table.columns),
-                      (table.flag, pa.bool_())])
+                      *([(table.flag, pa.bool_())] if table.flag else [])])
 
 
-EXPORT_FILES = ("bbo.parquet", "trades.parquet", "coverage.csv", "coins.csv", "README.md")
+EXPORT_FILES = ("bbo.parquet", "trades.parquet", "asset_ctx.parquet", "funding.parquet", "coverage.csv", "coins.csv",
+                "README.md")
 
 
 # One thread receives and one writer commits in receive order, in batches at most ~2 s old, so once a row is stored
@@ -251,8 +263,10 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
     conn_ids = list(conns)
     name_of = {k: v[0] for k, v in assets.items()}
 
-    def in_range(col) -> list:
-        return [*([col >= lo_ms] if lo_ms is not None else []), *([col < hi_ms] if hi_ms is not None else [])]
+    def in_range(col, lo, hi) -> list:
+        return [*([col >= lo] if lo is not None else []), *([col < hi] if hi is not None else [])]
+    first_run = next(iter(runs.values()))
+    funding_span = clip or (first_run.init_time, scope.run_end[first_run.id])
     quote_ids, quote_spans = [], []
     if lo_ms is not None:
         with session_factory() as session:
@@ -273,16 +287,22 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
     ids = np.array(sorted(name_of), dtype="int64")
     names = pa.array([name_of[i] for i in ids.tolist()], pa.string())
     with session_factory() as session:
-        # The first row of each (connection, coin) is the starting book snapshot, not a change.
-        snapshot_ids = first_bbo_ids(session, conn_ids, coin_ids, hi_ms)
-        snapshots = np.fromiter(snapshot_ids, "int64", len(snapshot_ids))
-        flags = {"is_snapshot": lambda chunk: np.isin(chunk["id"].to_numpy(), snapshots),
-                 "replay": lambda chunk: database_replay(session, chunk)}
         for table in _TABLES:
             read = ["coin_id", *table.extra, *table.columns]
             model = table.model
-            wanted_rows = and_(model.connection_id.in_(conn_ids or [-1]), model.coin_id.in_(coin_ids or [-1]),
-                               *in_range(model.server_time))
+            observed = "connection_id" in table.columns         # received by the collector, so it has gaps
+            if observed:
+                wanted_rows = and_(model.connection_id.in_(conn_ids or [-1]), model.coin_id.in_(coin_ids or [-1]),
+                                   *in_range(getattr(model, table.time), lo_ms, hi_ms))
+            else:
+                wanted_rows = and_(model.coin_id.in_(coin_ids or [-1]),
+                                   *in_range(getattr(model, table.time), *funding_span))
+            if table.flag == "is_snapshot":     # the first row of each (connection, coin) is its starting state
+                seed_ids = first_row_ids(session, table.name, conn_ids, coin_ids, hi_ms)
+                seeds = np.fromiter(seed_ids, "int64", len(seed_ids))
+                flag = lambda chunk: np.isin(chunk["id"].to_numpy(), seeds)       # noqa: E731
+            elif table.flag == "replay":
+                flag = lambda chunk: database_replay(session, chunk)              # noqa: E731
             if table.name == "bbo" and quote_ids:      # rows before the range, whatever their connection
                 wanted_rows = or_(wanted_rows, Bbo.id.in_(quote_ids))
             query = (select(*(getattr(model, c) for c in read)).where(wanted_rows)
@@ -293,18 +313,19 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
                 n = 0
                 for chunk in column_chunks(session, query, read, chunk_rows):
                     coin_id = chunk["coin_id"].to_numpy()
-                    server = chunk["server_time"].to_numpy()
+                    at = chunk[table.time].to_numpy()
                     # sorted by coin, then time: each coin is one run of rows, first and last time at its ends
                     present, start, count = np.unique(coin_id, return_index=True, return_counts=True)
                     for cid, i, k in zip(present.tolist(), start.tolist(), count.tolist()):
                         name = name_of[cid]
                         counts[table.name][name] = counts[table.name].get(name, 0) + k
-                        seen = bounds.setdefault(name, [int(server[i]), int(server[i + k - 1])])
-                        seen[0], seen[1] = min(seen[0], int(server[i])), max(seen[1], int(server[i + k - 1]))
+                        if observed:
+                            seen = bounds.setdefault(name, [int(at[i]), int(at[i + k - 1])])
+                            seen[0], seen[1] = min(seen[0], int(at[i])), max(seen[1], int(at[i + k - 1]))
                     writer.write_table(pa.table({
                         "coin": names.take(np.searchsorted(ids, coin_id)),
                         **{c: chunk[c] for c in table.columns},
-                        table.flag: pa.array(flags[table.flag](chunk)),
+                        **({table.flag: pa.array(flag(chunk))} if table.flag else {}),
                     }, schema=schema))
                     n += len(coin_id)
                     progress(f"{table.name}: {n:,} rows")
@@ -315,20 +336,22 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
     picked = _selection_volumes(scope, selection_file, log_dir)
     with open(out / "coins.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["coin", "type", "stablecoin", "sz_decimals", "bbo_rows", "trade_rows", "first_utc",
-                    "last_utc", "covered_minutes", "gaps", "day_volume_usd_at_selection"])
+        w.writerow(["coin", "type", "stablecoin", "sz_decimals", "bbo_rows", "trade_rows", "ctx_rows",
+                    "funding_rows", "first_utc", "last_utc", "covered_minutes", "gaps", "day_volume_usd_at_selection"])
         for coin_id, (name, szd) in sorted(assets.items(), key=lambda kv: (is_spot(kv[1][0]), kv[1][0].lower())):
             merged = merge_intervals((begin, end) for *_, begin, end in by_coin[coin_id])
             lo, hi = bounds.get(name, [None, None])
             w.writerow([name, kind_of(name),
                         _stablecoin_cell(name, stablecoins), szd,
-                        counts["bbo"].get(name, 0), counts["trades"].get(name, 0), _utc(lo), _utc(hi),
+                        counts["bbo"].get(name, 0), counts["trades"].get(name, 0), counts["asset_ctx"].get(name, 0),
+                        counts["funding"].get(name, 0), _utc(lo), _utc(hi),
                         round(sum(e - s for s, e in merged) / 60_000, 1),
                         len(gaps(merged, *(window or (merged[0][0], merged[-1][1])))) if merged else 0,
                         "" if name not in picked else f"{picked[name]:.0f}"])
 
     summary = ExportSummary(list(runs), out, len(assets), sum(counts["bbo"].values()),
-                            sum(counts["trades"].values()), unclosed_run_ids=[i for i in runs if i in scope.derived],
+                            sum(counts["trades"].values()), sum(counts["asset_ctx"].values()),
+                            sum(counts["funding"].values()), unclosed_run_ids=[i for i in runs if i in scope.derived],
                             cutoff_ms=cutoff_ms, live_run_id=None if cutoff_ms is None else next(iter(scope.live)))
     (out / "README.md").write_text(_readme(scope, window, summary), encoding="utf-8")
     if make_zip:
@@ -385,8 +408,8 @@ def run_export(args) -> None:
     print(file=sys.stderr)
     size = sum(f.stat().st_size for f in summary.out_dir.iterdir()) / 2**20
     label = f"runs {', '.join(map(str, summary.run_ids))}" if ranged else f"run {summary.run_ids[0]}"
-    print(f"{label}: {summary.coins} coins, {summary.bbo_rows:,} bbo rows, "
-          f"{summary.trade_rows:,} trades -> {summary.out_dir} ({size:.1f} MB)")
+    print(f"{label}: {summary.coins} coins, {summary.bbo_rows:,} bbo rows, {summary.trade_rows:,} trades, "
+          f"{summary.ctx_rows:,} ctx rows, {summary.funding_rows:,} funding rates -> {summary.out_dir} ({size:.1f} MB)")
     for run_id in summary.unclosed_run_ids:
         print(f"run {run_id} was not closed; end derived from its last stored row")
     if summary.cutoff_ms is not None:
@@ -442,8 +465,9 @@ def _readme(scope: RangeScope, window: tuple[int, int] | None, s: ExportSummary)
                   "known from its first row. That row counts in `bbo_rows` and `first_utc` of the pair.")
     return f"""# Hyperliquid market data — {title}
 
-Collected from Hyperliquid's public websocket (`bbo` and `trades` channels) {span},
-{s.coins} coins, {s.bbo_rows:,} best-bid/offer rows, {s.trade_rows:,} trades, {reconnects} reconnect(s).
+Collected from Hyperliquid's public websocket (`bbo`, `trades` and `activeAssetCtx` channels) {span},
+{s.coins} coins, {s.bbo_rows:,} best-bid/offer rows, {s.trade_rows:,} trades,
+{s.ctx_rows:,} asset-context rows, {s.funding_rows:,} funding rates, {reconnects} reconnect(s).
 {notes}
 
 ## Files
@@ -452,8 +476,10 @@ Collected from Hyperliquid's public websocket (`bbo` and `trades` channels) {spa
 |---|---|
 | `bbo.parquet` | every change of the best bid/offer, per coin |
 | `trades.parquet` | every trade |
+| `asset_ctx.parquet` | every change of a perp's oracle/mark/funding context (empty for spot pairs) |
+| `funding.parquet` | the settled hourly funding rates inside the span above (from the exchange's history) |
 | `coverage.csv` | when each (coin, channel) was being collected — anything outside is a **gap**, not a quiet market |
-| `coins.csv` | per coin: type (`native`, `hip3`, `spot`), stablecoin, size decimals, row counts, first/last row, minutes covered, gaps, 24 h volume when selected |
+| `coins.csv` | per coin: type (`native`, `hip3`, `spot`), stablecoin, size decimals, row counts per file, first/last row, minutes covered, gaps, 24 h volume when selected |
 
 `first_utc` can be earlier than the collection start: on (re)subscribe Hyperliquid re-sends a coin's
 last trades, which may be minutes or hours old on quiet coins. They are real trades, kept as received.
@@ -462,6 +488,8 @@ last trades, which may be minutes or hours old on quiet coins. They are real tra
 import pandas as pd
 bbo = pd.read_parquet("bbo.parquet")          # or polars.read_parquet / duckdb: SELECT * FROM 'bbo.parquet'
 trades = pd.read_parquet("trades.parquet")
+ctx = pd.read_parquet("asset_ctx.parquet")
+funding = pd.read_parquet("funding.parquet")
 ```
 
 ## Columns
@@ -480,6 +508,16 @@ mid_at_recv, best_bid_at_recv, best_ask_at_recv, replay`. `side` is the aggresso
 Hyperliquid re-sent on (re)subscribe (not live): they can predate the connection by hours, so leave them out
 of any live-flow statistic.
 
+**asset_ctx**: `coin, local_recv_time, connection_id, oracle_px, mark_px, mid_px, impact_bid_px, impact_ask_px,
+premium, funding, open_interest, is_snapshot`. The stream has no exchange time: `local_recv_time` is the
+collecting laptop's clock at receipt, so it includes network latency, the exchange's ~1 s push batching and the
+clock offset. Prices are in the coin's stablecoin; `premium` and `funding` (the current predicted rate) are
+fractions per hour; `mid_px`, the impact prices and `premium` are empty when the exchange sent none.
+
+**funding**: `coin, server_time, funding_rate, premium`. One row per settled hour, `server_time` the exchange's
+settlement time, rates as fractions per hour (exact decimals in the database, float64 here). It is the
+exchange's record, not something the collector observed: gaps in `coverage.csv` do not apply to it.
+
 ## Read it correctly
 
 - **BBO rows are changes only.** A row is stored only when the best bid/offer changed; to get the book at
@@ -487,6 +525,8 @@ of any live-flow statistic.
   `bbo.drop_duplicates(["coin", "server_time"], keep="last")`, then forward-fill per coin.
 - **`is_snapshot` rows are starting states, not changes.** On every (re)connect the collector records the
   current book once; drop these when counting changes or measuring update rates.
+- **`asset_ctx` rows are changes only**, per connection and coin; `is_snapshot` marks the starting state taken
+  on (re)connect. Align them with `bbo`/`trades` on `local_recv_time`, never on `server_time` (ctx has none).
 - **Gaps:** use `coverage.csv`. Between a disconnect and the reconnect nothing was received; carrying the
   BBO forward across such a gap is wrong.
 - **`*_at_recv` on trades** is the collector's latest BBO when the trade arrived. It can already reflect the

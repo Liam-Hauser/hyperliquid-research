@@ -116,7 +116,9 @@ python -m research.cli run --idea simple_quoter --dex para --ticker BIRD --start
 | --- | --- |
 | `load_bbo(coins, start, end)` | Every best bid/offer change: `time`, `coin`, `bid_px`, `bid_sz`, `ask_px`, `ask_sz`, `mid`, `spread`, `seed`, ... |
 | `load_trades(coins, start, end)` | Every trade: `time`, `coin`, `tid`, `side`, `px`, `sz`, `replay`, ... |
-| `load_coverage(coins, start, end)` | When each coin and channel was being collected |
+| `load_asset_ctx(coins, start, end)` | Perps' oracle/mark/funding context changes: `recv_time` (our receive time; the stream has no exchange time), `coin`, `oracle_px`, `mark_px`, `premium`, `funding`, `open_interest`, `seed`, ... |
+| `load_funding(coins, start, end)` | Settled hourly funding rates: `time` (exchange settlement), `coin`, `funding_rate`, `premium` |
+| `load_coverage(coins, start, end)` | When each coin and channel (`bbo`, `trades`, `activeAssetCtx`) was being collected |
 | `load_gaps(coins, start, end)` | The complement: when nothing was collected |
 | `with_mid_before(trades, bbo)` | `trades` plus `mid_before` and `dist = px - mid_before` (pre-trade mid, same connection) |
 

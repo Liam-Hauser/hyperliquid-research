@@ -9,7 +9,9 @@ import pytest
 from sqlalchemy import select
 
 from research.marketdata.export import export_range, export_run, selection_from_logs
-from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run, Trade
+from research.marketdata.schema import (
+    Asset, AssetCtx, Bbo, Connection, ConnectionSubscription, FundingRate, Run, Trade,
+)
 from research.marketdata.stablecoins import StableMap
 
 PX = 10**8
@@ -99,9 +101,91 @@ def test_export_writes_exact_values_flags_coverage_and_coins(md_session, md_sess
     assert coins["xyz:NVDA"]["day_volume_usd_at_selection"] == "1264874007"
     readme = (tmp_path / "out" / "README.md").read_text(encoding="utf-8")
     assert summary.run_ids == [run_id]
-    assert f"run {run_id}" in readme and "4 best-bid/offer rows, 2 trades, 1 reconnect" in readme
+    assert f"run {run_id}" in readme
+    assert "4 best-bid/offer rows, 2 trades, 0 asset-context rows, 0 funding rates, 1 reconnect" in " ".join(
+        readme.split())
     assert sorted(n for n in zipfile.ZipFile(summary.zip_path).namelist() if not n.endswith("/")) == sorted(
-        f"out/{n}" for n in ("README.md", "bbo.parquet", "coins.csv", "coverage.csv", "trades.parquet"))
+        f"out/{n}" for n in ("README.md", "asset_ctx.parquet", "bbo.parquet", "coins.csv", "coverage.csv",
+                             "funding.parquet", "trades.parquet"))
+
+
+def _add_ctx_and_funding(s, run_id):
+    """On top of ``_seed``: W's ctx on both connections (the first row of each is its starting state) and funding
+    settled before the run, inside it (twice, one in the gap between connections) and exactly at its end."""
+    w = s.scalar(select(Asset.id).where(Asset.name == "W"))
+    c1, c2 = s.scalars(select(Connection.id).where(Connection.run_id == run_id).order_by(Connection.init_time)).all()
+
+    def ctx(conn, recv, oracle, mid=None):
+        return AssetCtx(coin_id=w, connection_id=conn, local_recv_time=recv, oracle_px=round(oracle * PX),
+                        mark_px=round(60485.5 * PX), mid_px=mid, impact_bid_px=None, impact_ask_px=None,
+                        premium=-638_189_500, funding=12_500_000, open_interest=25 * PX // 10)
+
+    s.add_all([ctx(c1, T0 + 100, 60483.6, 60484 * PX), ctx(c1, T0 + 200, 60490.0), ctx(c2, T0 + 270_500, 60500.5),
+               FundingRate(coin_id=w, server_time=T0 - 1, funding_rate=1, premium=1),
+               FundingRate(coin_id=w, server_time=T0 + 230_000, funding_rate=12_500_000, premium=-638_189_500),
+               FundingRate(coin_id=w, server_time=T0 + 599_999, funding_rate=-3_147_600, premium=2),
+               FundingRate(coin_id=w, server_time=T0 + 600_000, funding_rate=3, premium=3)])
+    s.commit()
+
+
+def test_export_writes_asset_ctx_and_funding(md_session, md_session_factory, tmp_path):
+    run_id = _seed(md_session)
+    _add_ctx_and_funding(md_session, run_id)
+    summary = export_run(md_session_factory, run_id, tmp_path / "out", log_dir=tmp_path, chunk_rows=2, make_zip=True)
+    assert (summary.ctx_rows, summary.funding_rows) == (3, 2)
+
+    ctx = pq.read_table(tmp_path / "out" / "asset_ctx.parquet")
+    assert ctx.column_names == ["coin", "local_recv_time", "connection_id", "oracle_px", "mark_px", "mid_px",
+                                "impact_bid_px", "impact_ask_px", "premium", "funding", "open_interest",
+                                "is_snapshot"]
+    rows = ctx.to_pylist()
+    assert [(r["coin"], r["local_recv_time"], r["is_snapshot"]) for r in rows] == [
+        ("W", T0 + 100, True), ("W", T0 + 200, False), ("W", T0 + 270_500, True)]
+    assert rows[0]["oracle_px"] == 60483.6 and rows[0]["premium"] == -0.0006381895 and rows[0]["funding"] == 1.25e-05
+    assert rows[0]["mid_px"] == 60484.0 and rows[1]["mid_px"] is None and rows[0]["open_interest"] == 2.5
+
+    funding = pq.read_table(tmp_path / "out" / "funding.parquet")
+    assert funding.column_names == ["coin", "server_time", "funding_rate", "premium"]      # no flag column
+    assert [(r["server_time"], r["funding_rate"]) for r in funding.to_pylist()] == [
+        (T0 + 230_000, 1.25e-05), (T0 + 599_999, -3.1476e-06)]           # the run's span, [init, end)
+
+    with open(tmp_path / "out" / "coins.csv", encoding="utf-8") as f:
+        coins = {r["coin"]: r for r in csv.DictReader(f)}
+    assert (coins["W"]["ctx_rows"], coins["W"]["funding_rows"], coins["xyz:NVDA"]["ctx_rows"]) == ("3", "2", "0")
+    assert coins["W"]["bbo_rows"] == "3"
+    readme = (tmp_path / "out" / "README.md").read_text(encoding="utf-8")
+    assert "`asset_ctx.parquet`" in readme and "`funding.parquet`" in readme and "3 asset-context rows" in readme
+    assert "has no exchange time" in readme
+    zipped = {n.split("/")[-1] for n in zipfile.ZipFile(summary.zip_path).namelist()}
+    assert {"asset_ctx.parquet", "funding.parquet"} <= zipped
+
+
+def test_export_without_ctx_or_funding_still_writes_both_files(md_session, md_session_factory, tmp_path):
+    run_id = _seed(md_session)
+    summary = export_run(md_session_factory, run_id, tmp_path / "out", log_dir=tmp_path)
+    assert (summary.ctx_rows, summary.funding_rows) == (0, 0)
+    assert pq.read_table(tmp_path / "out" / "asset_ctx.parquet").num_rows == 0
+    assert pq.read_table(tmp_path / "out" / "funding.parquet").num_rows == 0
+
+
+def test_a_snapshot_cuts_ctx_on_receive_time_and_a_range_filters_it_and_funding(md_session, md_session_factory,
+                                                                               tmp_path):
+    run_id = _seed(md_session, ended=False)
+    _add_ctx_and_funding(md_session, run_id)
+    cutoff = T0 + 600_000 - 60_000
+    w = md_session.scalar(select(Asset.id).where(Asset.name == "W"))
+    c2 = md_session.scalar(select(Connection.id).where(Connection.run_id == run_id, Connection.init_time > T0))
+    md_session.add(AssetCtx(coin_id=w, connection_id=c2, local_recv_time=cutoff, oracle_px=PX, mark_px=PX,
+                            funding=0, open_interest=0))                                    # at the cutoff: excluded
+    md_session.commit()
+    snap = export_run(md_session_factory, run_id, tmp_path / "s", log_dir=tmp_path, now_ms=T0 + 660_000)
+    assert snap.cutoff_ms == cutoff and snap.ctx_rows == 3 and snap.funding_rows == 1
+
+    part = export_range(md_session_factory, T0 + 150, T0 + 270_501, tmp_path / "p", log_dir=tmp_path,
+                        now_ms=T0 + 660_000)
+    assert [r["local_recv_time"] for r in pq.read_table(tmp_path / "p" / "asset_ctx.parquet").to_pylist()] == [
+        T0 + 200, T0 + 270_500]
+    assert part.funding_rows == 1 and part.ctx_rows == 2
 
 
 def test_export_writes_replay_column(md_session, md_session_factory, tmp_path):
@@ -295,7 +379,7 @@ def test_range_takes_rows_from_both_runs_clipped_to_the_range(md_session, md_ses
     readme = (tmp_path / "r" / "README.md").read_text(encoding="utf-8")
     assert _utc_text(START) in readme and _utc_text(END) in readme
     assert f"runs {ra}, {rb}" in readme and f"run {rc}" not in readme
-    assert "gap" in readme and "5 best-bid/offer rows, 3 trades" in readme
+    assert "gap" in readme and "5 best-bid/offer rows, 3 trades, 0 asset-context rows" in " ".join(readme.split())
 
 
 def test_range_inside_one_run_selects_only_that_run(md_session, md_session_factory, tmp_path):

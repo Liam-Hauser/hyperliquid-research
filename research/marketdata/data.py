@@ -5,8 +5,12 @@
     trades = with_mid_before(load_trades("BTC", "2026-11-13", "2026-11-14"), bbo)
     gaps = load_gaps("BTC", "2026-11-13", "2026-11-14")      # never carry the book across these
 
+``load_asset_ctx`` (oracle/mark/funding context of perps) and ``load_funding`` (settled hourly funding rates) read
+the other two stored channels the same way.
+
 ``coins`` is one wire name ("BTC", "xyz:NVDA", a stablecoin pair "@230") or a list; ``start``/``end`` are
-anything ``parse_time`` accepts (naive times are UTC), and the range is ``[start, end)`` on exchange time.
+anything ``parse_time`` accepts (naive times are UTC), and the range is ``[start, end)`` on exchange time (for
+``load_asset_ctx``, which has none, on our receive time).
 ``source`` is None (the database in MARKET_DATA_DATABASE_URL), a path to an export folder (see
 ``research.marketdata.export``; zip archives must be unzipped first) or a SQLAlchemy session factory; all
 three give the same frames for the same data, with one exception: an old export folder (``trades.parquet``
@@ -42,7 +46,8 @@ from sqlalchemy.orm import sessionmaker
 from research.marketdata.coverage import (
     ACTIVITY_LOOKBACK_MS, gaps, merge_intervals, scope_range, subscription_intervals,
 )
-from research.marketdata.schema import Asset, Bbo, Trade
+from research.marketdata.parsers import DATA_CHANNELS
+from research.marketdata.schema import Asset, AssetCtx, Bbo, FundingRate, Trade
 from research.marketdata.stablecoins import USDC, StableMap, load_stablecoins
 from research.marketdata.units import SCALES, to_float_array
 from research.timeutil import now_ms, parse_time
@@ -50,13 +55,16 @@ from research.timeutil import now_ms, parse_time
 logger = logging.getLogger(__name__)
 
 CHUNK_ROWS = 200_000
-CHANNELS = ("bbo", "trades")
+CHANNELS = DATA_CHANNELS
 AT_RECV = ("mid_at_recv", "best_bid_at_recv", "best_ask_at_recv")
 # The exchange clock (server_time) and ours (local_recv_time, init_time) agree to well within this.
 CLOCK_SLACK_MS = ACTIVITY_LOOKBACK_MS["bbo"]
 
 BBO_COLUMNS = ["time", "recv_time", "coin", "stable", "bid_px", "bid_sz", "bid_n", "ask_px", "ask_sz", "ask_n",
                "mid", "spread", "seed", "connection_id"]
+CTX_VALUES = ["oracle_px", "mark_px", "mid_px", "impact_bid_px", "impact_ask_px", "premium", "funding", "open_interest"]
+CTX_COLUMNS = ["recv_time", "coin", *CTX_VALUES, "seed", "connection_id"]
+FUNDING_COLUMNS = ["time", "coin", "funding_rate", "premium"]
 TRADE_COLUMNS = ["time", "recv_time", "coin", "stable", "tid", "side", "px", "sz", "replay", "connection_id",
                  "hash", "buyer", "seller"]
 
@@ -81,22 +89,28 @@ def column_chunks(session, query, columns: list[str], chunk_rows: int = CHUNK_RO
                for name, values in zip(columns, zip(*rows))}
 
 
-def first_bbo_ids(session, conn_ids: Iterable[int], coin_ids: Iterable[int], hi_ms: int | None = None) -> set[int]:
-    """Ids of the ``seed`` rows: the first bbo row (by ``server_time``, then ``id``) of each (connection, coin)
-    over the connection's whole data. ``hi_ms``: an exclusive ``server_time`` bound the caller knows those
-    first rows lie under (e.g. the end of a window they were seen in).
+# The time column each connection-tagged table is ordered, windowed and seeded by.
+TIME_COLUMN = {"bbo": "server_time", "asset_ctx": "local_recv_time"}
+
+
+def first_row_ids(session, table: str, conn_ids: Iterable[int], coin_ids: Iterable[int],
+                  hi_ms: int | None = None) -> set[int]:
+    """Ids of the ``seed`` rows of ``table`` ("bbo" or "asset_ctx"): the first row (by its ``TIME_COLUMN``, then
+    ``id``) of each (connection, coin) over the connection's whole data. ``hi_ms``: an exclusive time bound
+    the caller knows those first rows lie under (e.g. the end of a window they were seen in).
 
     Each lookup is a short forward index scan from the connection's start to its end: a bbo row is never
     older than its connection (the bbo channel sends nothing on subscribe; the starting book is taken live),
-    give or take the clock slack between the exchange's clock and ours."""
+    nor is a ctx row (stamped on receipt), give or take the clock slack between the exchange's clock and ours."""
     conn_ids, coin_ids = list(conn_ids), list(coin_ids)
     if not conn_ids or not coin_ids:
         return set()
+    at = TIME_COLUMN[table]
     query = text(
-        "SELECT f.id FROM connections c CROSS JOIN unnest(:coins) AS k(coin_id) CROSS JOIN LATERAL ("
-        " SELECT b.id FROM bbo b WHERE b.coin_id = k.coin_id AND b.connection_id = c.id"
-        " AND b.server_time >= c.init_time - :slack AND b.server_time < LEAST(c.ended_time + :slack, :hi)"
-        " ORDER BY b.server_time, b.id LIMIT 1) f "
+        f"SELECT f.id FROM connections c CROSS JOIN unnest(:coins) AS k(coin_id) CROSS JOIN LATERAL ("
+        f" SELECT b.id FROM {table} b WHERE b.coin_id = k.coin_id AND b.connection_id = c.id"
+        f" AND b.{at} >= c.init_time - :slack AND b.{at} < LEAST(c.ended_time + :slack, :hi)"
+        f" ORDER BY b.{at}, b.id LIMIT 1) f "
         "WHERE c.id = ANY(:conns)")
     return set(session.execute(query, {"coins": coin_ids, "conns": conn_ids, "slack": CLOCK_SLACK_MS,
                                        "hi": 2**62 if hi_ms is None else hi_ms}).scalars())
@@ -225,7 +239,7 @@ class _Database:
                     .where(Bbo.coin_id.in_(list(ids.values())), Bbo.server_time >= lo, Bbo.server_time < hi)
                     .order_by(Bbo.coin_id, Bbo.server_time, Bbo.id), cols)
         conn = _nullable_ints(got["connection_id"])
-        seeds = first_bbo_ids(self.session, {int(c) for c in conn.dropna()}, ids.values(), hi)
+        seeds = first_row_ids(self.session, "bbo", {int(c) for c in conn.dropna()}, ids.values(), hi)
         return {**got, "ms": _ints(got["server_time"]), "recv": _ints(got["local_recv_time"]),
                 "coin": _lookup(_ints(got["coin_id"]), {i: n for n, i in ids.items()}),
                 "seed": np.isin(_ints(got["id"]), np.fromiter(seeds, "int64", len(seeds)))}
@@ -240,6 +254,29 @@ class _Database:
         return {**got, "ms": _ints(got["server_time"]), "recv": _ints(got["local_recv_time"]),
                 "coin": _lookup(_ints(got["coin_id"]), {i: n for n, i in ids.items()}),
                 "replay": database_replay(self.session, got)}
+
+    def asset_ctx(self, names: list[str], lo: int, hi: int) -> dict:
+        cols = ["id", "coin_id", "local_recv_time", "connection_id", *CTX_VALUES]
+        ids = _coin_ids(self.session, names)
+        got = _read(self.session, select(*(getattr(AssetCtx, c) for c in cols))
+                    .where(AssetCtx.coin_id.in_(list(ids.values())), AssetCtx.local_recv_time >= lo,
+                           AssetCtx.local_recv_time < hi)
+                    .order_by(AssetCtx.coin_id, AssetCtx.local_recv_time, AssetCtx.id), cols)
+        conn = _nullable_ints(got["connection_id"])
+        seeds = first_row_ids(self.session, "asset_ctx", {int(c) for c in conn.dropna()}, ids.values(), hi)
+        return {**got, "recv": _ints(got["local_recv_time"]),
+                "coin": _lookup(_ints(got["coin_id"]), {i: n for n, i in ids.items()}),
+                "seed": np.isin(_ints(got["id"]), np.fromiter(seeds, "int64", len(seeds)))}
+
+    def funding(self, names: list[str], lo: int, hi: int) -> dict:
+        cols = ["coin_id", "server_time", "funding_rate", "premium"]
+        ids = _coin_ids(self.session, names)
+        got = _read(self.session, select(*(getattr(FundingRate, c) for c in cols))
+                    .where(FundingRate.coin_id.in_(list(ids.values())), FundingRate.server_time >= lo,
+                           FundingRate.server_time < hi)
+                    .order_by(FundingRate.coin_id, FundingRate.server_time), cols)
+        return {**got, "ms": _ints(got["server_time"]),
+                "coin": _lookup(_ints(got["coin_id"]), {i: n for n, i in ids.items()})}
 
     def stables(self, names: list[str]) -> tuple[dict[str, str], dict[str, str]]:
         """(coin -> the stablecoin it is priced in, non-USDC stablecoin -> its spot pair vs USDC)."""
@@ -276,7 +313,8 @@ class _Database:
 
 
 class _Folder:
-    """An export folder: bbo.parquet, trades.parquet, coverage.csv, coins.csv (old folders have no ``replay``)."""
+    """An export folder: bbo.parquet, trades.parquet, asset_ctx.parquet, funding.parquet, coverage.csv, coins.csv
+    (older folders have no ``replay`` column, nor the ctx and funding files)."""
 
     def __init__(self, path: Path):
         if not (path / "coins.csv").is_file():
@@ -291,12 +329,15 @@ class _Folder:
     def __exit__(self, *exc):
         pass
 
-    def _table(self, file: str, names: list[str], lo: int | None = None, hi: int | None = None, columns=None):
-        """The rows of ``names`` (and, with ``lo``/``hi``, with ``lo <= server_time < hi``) as a dict of arrays."""
+    def _table(self, file: str, names: list[str], lo: int | None = None, hi: int | None = None, columns=None,
+               time: str = "server_time"):
+        """The rows of ``names`` (and, with ``lo``/``hi``, with ``lo <= time < hi``) as a dict of arrays."""
         _unknown(names, self.coins)
+        if not (self.path / file).is_file():
+            raise ValueError(f"{self.path} has no {file}: it was exported before that channel was stored; re-export it")
         filters = [("coin", "in", names)]
         if lo is not None:
-            filters += [("server_time", ">=", lo), ("server_time", "<", hi)]
+            filters += [(time, ">=", lo), (time, "<", hi)]
         table = pq.read_table(self.path / file, columns=columns, filters=filters)
         return {name: table[name].combine_chunks() for name in table.column_names}
 
@@ -304,6 +345,14 @@ class _Folder:
         got = self._table("bbo.parquet", names, lo, hi)
         return {**got, "ms": _ints(got["server_time"]), "recv": _ints(got["local_recv_time"]),
                 "coin": got["coin"], "seed": _numpy(got["is_snapshot"])}
+
+    def asset_ctx(self, names: list[str], lo: int, hi: int) -> dict:
+        got = self._table("asset_ctx.parquet", names, lo, hi, time="local_recv_time")
+        return {**got, "recv": _ints(got["local_recv_time"]), "seed": _numpy(got["is_snapshot"])}
+
+    def funding(self, names: list[str], lo: int, hi: int) -> dict:
+        got = self._table("funding.parquet", names, lo, hi)
+        return {**got, "ms": _ints(got["server_time"])}
 
     def trades(self, names: list[str], lo: int, hi: int) -> dict:
         # shortcut: an old folder (no replay column) is read whole before windowing, upgrade by re-exporting it
@@ -451,10 +500,15 @@ def _with_usdc_rate(src, df: pd.DataFrame, ms: np.ndarray, stables: set[str], pa
     return df.assign(usdc_rate=rate)
 
 
+def _coin_order(coins: pd.Series) -> np.ndarray:
+    """The order that sorts rows by coin, stable: rows arrive in time order per coin."""
+    return np.argsort(coins.to_numpy().astype(str), kind="stable")
+
+
 def _finish(src, df: pd.DataFrame, ms: np.ndarray, names: list[str], lo: int, hi: int,
             columns: list[str]) -> pd.DataFrame:
     """Sort by coin (stable: rows arrive in time order per coin), add ``stable`` and ``usdc_rate``."""
-    order = np.argsort(df["coin"].to_numpy().astype(str), kind="stable")
+    order = _coin_order(df["coin"])
     df, ms = df.iloc[order].reset_index(drop=True), ms[order]
     stable_of, pair_of = src.stables(names)
     df["stable"] = _lookup(df["coin"].to_numpy(), stable_of)
@@ -522,6 +576,47 @@ def load_trades(coins: str | Sequence[str], start, end, *, source=None) -> pd.Da
         return _finish(src, df, got["ms"], names, lo, hi, TRADE_COLUMNS)
 
 
+def load_asset_ctx(coins: str | Sequence[str], start, end, *, source=None) -> pd.DataFrame:
+    """The stored oracle/mark/funding context (``activeAssetCtx``, perps only) of ``coins`` with
+    ``start <= recv_time < end``, sorted by coin, recv_time, stored id. Columns: recv_time, coin, oracle_px,
+    mark_px, mid_px, impact_bid_px, impact_ask_px, premium, funding, open_interest, seed, connection_id.
+
+    ``recv_time`` is OUR receive time: the stream has no exchange time, so it includes network latency, the
+    exchange's ~1 s push batching and our clock offset. Align it with ``load_bbo``/``load_trades`` on their
+    ``recv_time``, not their exchange ``time``. Prices (``*_px``) are in the coin's stablecoin as for
+    ``load_bbo``; ``premium`` and ``funding`` (the rate predicted for the current hour) are fractions per hour;
+    ``mid_px``, the impact prices and ``premium`` are NaN when the exchange sent none.
+
+    Rows are change-only: one is stored when any field differs from the last stored row on its connection.
+    ``seed``: the starting state, the first row of its (connection_id, coin) over the connection's whole data
+    (not a change; a window that starts after a connection's first row has no seed row for it). Check
+    ``load_coverage(..., channel="activeAssetCtx")`` before carrying a row forward: never across a gap."""
+    lo, hi = _range(start, end)
+    names = _names(coins)
+    with _source(source) as src:
+        got = src.asset_ctx(names, lo, hi)
+    df = pd.DataFrame({
+        "recv_time": _times(got["recv"]), "coin": _objects(got["coin"]), **{c: _numpy(got[c]) for c in CTX_VALUES},
+        "seed": got["seed"], "connection_id": _nullable_ints(got["connection_id"]),
+    })
+    return df.iloc[_coin_order(df["coin"])].reset_index(drop=True)[CTX_COLUMNS]
+
+
+def load_funding(coins: str | Sequence[str], start, end, *, source=None) -> pd.DataFrame:
+    """The settled hourly funding rates of ``coins`` with ``start <= time < end``, sorted by coin, time.
+    Columns: time (the exchange's settlement time, UTC), coin, funding_rate, premium (fractions per hour).
+
+    Exchange records, not something we observed: a settled hour is present or missing whatever the collector's
+    gaps were (a missing hour was never synced or not yet published)."""
+    lo, hi = _range(start, end)
+    names = _names(coins)
+    with _source(source) as src:
+        got = src.funding(names, lo, hi)
+    df = pd.DataFrame({"time": _times(got["ms"]), "coin": _objects(got["coin"]),
+                       "funding_rate": _numpy(got["funding_rate"]), "premium": _numpy(got["premium"])})
+    return df.iloc[_coin_order(df["coin"])].reset_index(drop=True)[FUNDING_COLUMNS]
+
+
 def _spans(coins, start, end, channel: str | None, source, complement: bool) -> pd.DataFrame:
     lo, hi = _range(start, end)
     names = _names(coins)
@@ -542,9 +637,10 @@ def _spans(coins, start, end, channel: str | None, source, complement: bool) -> 
 def load_coverage(coins: str | Sequence[str], start, end, *, channel: str | None = None,
                   source=None) -> pd.DataFrame:
     """When each coin was being collected inside ``[start, min(end, now))``: one row per interval (coin,
-    channel, start, end), merged per coin and channel across connections and runs, sorted by coin, channel,
-    start. ``channel``: "bbo" or "trades" (default both). A subscription still open counts as covered up to
-    now."""
+    channel, start, end), merged per coin and channel across connections and runs, sorted by coin, channel
+    (bbo, trades, activeAssetCtx), start. ``channel``: one of those (default all; a spot pair never has
+    activeAssetCtx coverage, so its default gaps include the whole range for that channel). A subscription
+    still open counts as covered up to now."""
     return _spans(coins, start, end, channel, source, complement=False)
 
 

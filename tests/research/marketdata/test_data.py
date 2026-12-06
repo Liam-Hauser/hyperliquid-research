@@ -6,9 +6,12 @@ import types
 import numpy as np
 import pandas as pd
 import pytest
+from sqlalchemy import select
 
 from research.marketdata import data
-from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run, Trade
+from research.marketdata.schema import (
+    Asset, AssetCtx, Bbo, Connection, ConnectionSubscription, FundingRate, Run, Trade,
+)
 from research.marketdata.stablecoins import StableMap
 from research.timeutil import parse_time
 
@@ -27,6 +30,12 @@ TRADE_DTYPES = {
     "tid": "int64", "side": "object", "px": "float64", "sz": "float64", "replay": "bool",
     "connection_id": "Int64", "hash": "object", "buyer": "object", "seller": "object",
 }
+CTX_DTYPES = {
+    "recv_time": "datetime64[ns, UTC]", "coin": "object", "oracle_px": "float64", "mark_px": "float64",
+    "mid_px": "float64", "impact_bid_px": "float64", "impact_ask_px": "float64", "premium": "float64",
+    "funding": "float64", "open_interest": "float64", "seed": "bool", "connection_id": "Int64",
+}
+FUNDING_DTYPES = {"time": "datetime64[ns, UTC]", "coin": "object", "funding_rate": "float64", "premium": "float64"}
 SPAN_DTYPES = {"coin": "object", "channel": "object", "start": "datetime64[ns, UTC]", "end": "datetime64[ns, UTC]"}
 
 
@@ -88,6 +97,17 @@ def _trade(coin, conn, tid, t, recv, px=100.0, *, book=True, side="B"):
                  px=round(px * PX), sz=PX // 4, hash=f"0x{tid}", buyer="0xb", seller="0xs", **at_recv)
 
 
+def _ctx(coin, conn, recv, oracle=60483.6, *, mid=60484.1):
+    return AssetCtx(coin_id=coin, connection_id=conn, local_recv_time=recv, oracle_px=round(oracle * PX),
+                    mark_px=round(60485.5 * PX), mid_px=None if mid is None else round(mid * PX),
+                    impact_bid_px=60480 * PX, impact_ask_px=60490 * PX, premium=-638_189_500, funding=12_500_000,
+                    open_interest=25 * PX // 10)
+
+
+def _funding(coin, t, rate=12_500_000, premium=-638_189_500):
+    return FundingRate(coin_id=coin, server_time=t, funding_rate=rate, premium=premium)
+
+
 def test_load_bbo_columns_and_dtypes(md_session, md_session_factory):
     btc = _asset(md_session, "BTC")
     c = _conn(md_session, DAY, DAY + H)
@@ -124,6 +144,71 @@ def test_seed_is_first_row_per_connection_even_outside_window(md_session, md_ses
     whole = data.load_bbo("BTC", DAY, DAY + 4 * H, source=md_session_factory)
     assert whole["seed"].tolist() == [True, False, False, False, True, False, False]
     assert pd.isna(whole["connection_id"].iloc[3])                             # a row without a connection
+
+
+def test_load_asset_ctx_exact_floats_seeds_window_and_order(md_session, md_session_factory):
+    btc = _asset(md_session, "BTC")
+    eth = _asset(md_session, "ETH", index=1)
+    c1 = _conn(md_session, DAY, DAY + H)
+    c2 = _conn(md_session, DAY + 2 * H, DAY + 3 * H)
+    md_session.add_all([_ctx(eth, c1, DAY + 5), _ctx(btc, c1, DAY + 20, 60490.0, mid=None), _ctx(btc, c1, DAY + 10),
+                        _ctx(btc, c2, DAY + 2 * H + 1), _ctx(btc, None, DAY + 30)])
+    md_session.commit()
+
+    df = data.load_asset_ctx("BTC", DAY, DAY + H, source=md_session_factory)
+
+    assert _dtypes(df) == CTX_DTYPES and list(df.columns) == list(CTX_DTYPES)
+    assert df["recv_time"].tolist() == [_ts(DAY + 10), _ts(DAY + 20), _ts(DAY + 30)]
+    first = df.iloc[0]
+    assert first["oracle_px"] == 60483.6 and first["premium"] == -0.0006381895 and first["funding"] == 1.25e-05
+    assert (first["mark_px"], first["mid_px"], first["impact_bid_px"], first["open_interest"]) == (
+        60485.5, 60484.1, 60480.0, 2.5)
+    assert np.isnan(df["mid_px"].iloc[1]) and df["oracle_px"].iloc[1] == 60490.0
+    assert df["seed"].tolist() == [True, False, False] and df["connection_id"].iloc[0] == c1
+    assert pd.isna(df["connection_id"].iloc[2])
+    both = data.load_asset_ctx(["ETH", "BTC"], DAY, DAY + 3 * H, source=md_session_factory)
+    assert both["coin"].tolist() == ["BTC"] * 4 + ["ETH"] and both["seed"].tolist() == [True, False, False, True, True]
+    late = data.load_asset_ctx("BTC", DAY + 15, DAY + 3 * H, source=md_session_factory)    # c1's seed is before it
+    assert late["seed"].tolist() == [False, False, True]
+    assert len(data.load_asset_ctx("BTC", DAY + 40, DAY + H, source=md_session_factory)) == 0
+    with pytest.raises(ValueError, match="NOPE"):
+        data.load_asset_ctx(["BTC", "NOPE"], DAY, DAY + H, source=md_session_factory)
+
+
+def test_load_funding_exact_rates_window_and_order(md_session, md_session_factory):
+    btc = _asset(md_session, "BTC")
+    eth = _asset(md_session, "ETH", index=1)
+    md_session.add_all([_funding(eth, DAY + H), _funding(btc, DAY + 2 * H, -3_147_600), _funding(btc, DAY + H),
+                        _funding(btc, DAY + 3 * H)])
+    md_session.commit()
+
+    df = data.load_funding(["ETH", "BTC"], DAY + H, DAY + 3 * H, source=md_session_factory)
+
+    assert _dtypes(df) == FUNDING_DTYPES and list(df.columns) == list(FUNDING_DTYPES)
+    assert df[["coin", "time"]].values.tolist() == [["BTC", _ts(DAY + H)], ["BTC", _ts(DAY + 2 * H)],
+                                                    ["ETH", _ts(DAY + H)]]            # [start, end), coin then time
+    assert df["funding_rate"].tolist() == [1.25e-05, -3.1476e-06, 1.25e-05]
+    assert df["premium"].tolist() == [-0.0006381895] * 3
+    empty = data.load_funding("BTC", DAY + 10 * H, DAY + 11 * H, source=md_session_factory)
+    assert len(empty) == 0 and _dtypes(empty) == FUNDING_DTYPES
+    with pytest.raises(ValueError, match="NOPE"):
+        data.load_funding(["BTC", "NOPE"], DAY, DAY + H, source=md_session_factory)
+
+
+def test_ctx_coverage_is_a_channel(md_session, md_session_factory):
+    btc = _asset(md_session, "BTC")
+    c = _conn(md_session, DAY, DAY + H)
+    _sub(md_session, c, btc, DAY + 5 * M, unsub=DAY + 30 * M, channels=("activeAssetCtx",))
+    _sub(md_session, c, btc, DAY)
+    md_session.commit()
+
+    cov = data.load_coverage("BTC", DAY, DAY + H, channel="activeAssetCtx", source=md_session_factory)
+    assert cov.values.tolist() == [["BTC", "activeAssetCtx", _ts(DAY + 5 * M), _ts(DAY + 30 * M)]]
+    gaps = data.load_gaps("BTC", DAY, DAY + H, channel="activeAssetCtx", source=md_session_factory)
+    assert gaps.values.tolist() == [["BTC", "activeAssetCtx", _ts(DAY), _ts(DAY + 5 * M)],
+                                    ["BTC", "activeAssetCtx", _ts(DAY + 30 * M), _ts(DAY + H)]]
+    assert set(data.load_coverage("BTC", DAY, DAY + H, source=md_session_factory)["channel"]) == {
+        "bbo", "trades", "activeAssetCtx"}
 
 
 def test_replay_rule(md_session, md_session_factory):
@@ -206,7 +291,8 @@ def test_coverage_and_gaps_across_two_runs(md_session, md_session_factory):
     assert _dtypes(gaps) == SPAN_DTYPES
     assert gaps.values.tolist() == [
         ["BTC", "bbo", _ts(DAY + 10 * M), _ts(DAY + 20 * M)], ["BTC", "trades", _ts(DAY + 10 * M), _ts(hi)],
-        ["ETH", "bbo", _ts(lo), _ts(hi)], ["ETH", "trades", _ts(lo), _ts(hi)]]          # never covered
+        ["BTC", "activeAssetCtx", _ts(lo), _ts(hi)], ["ETH", "bbo", _ts(lo), _ts(hi)],
+        ["ETH", "trades", _ts(lo), _ts(hi)], ["ETH", "activeAssetCtx", _ts(lo), _ts(hi)]]    # never covered
     only_bbo = data.load_gaps("BTC", lo, hi, channel="bbo", source=md_session_factory)
     assert only_bbo.values.tolist() == [["BTC", "bbo", _ts(DAY + 10 * M), _ts(DAY + 20 * M)]]
     none = data.load_coverage("ETH", lo, hi, source=md_session_factory)
@@ -394,6 +480,42 @@ def test_folder_and_database_give_identical_frames(md_session, md_session_factor
     np.testing.assert_allclose(bbo[bbo["coin"] == "xyz:AAA"]["usdc_rate"].to_numpy(),
                                [np.nan, 1.001, 0.999, 0.999, np.nan, np.nan, 1.002])
     _assert_same_everywhere(md_session_factory, folder)
+
+
+def test_folder_and_database_give_identical_ctx_funding_and_ctx_coverage(md_session, md_session_factory, tmp_path):
+    _usdc_world(md_session)
+    btc = md_session.scalar(select(Asset.id).where(Asset.name == "BTC"))
+    c1, c2 = md_session.scalars(select(Connection.id).order_by(Connection.init_time)).all()
+    _sub(md_session, c1, btc, DAY, channels=("activeAssetCtx",))
+    _sub(md_session, c2, btc, DAY + 20 * M, channels=("activeAssetCtx",))
+    md_session.add_all([_ctx(btc, c1, DAY + 3 * M), _ctx(btc, c1, DAY + 4 * M, 60500.5), _ctx(btc, c2, DAY + 21 * M),
+                        _funding(btc, DAY - 10 * M), _funding(btc, DAY + 15 * M, -3_147_600),    # one in a gap
+                        _funding(btc, DAY + 45 * M)])                                            # after the range
+    md_session.commit()
+    from research.marketdata.export import export_range
+    folder = tmp_path / "out"
+    export_range(md_session_factory, LO, HI, folder, log_dir=tmp_path, stablecoins=FOLDER_STABLES)
+
+    for lo, hi in ((LO, HI), (DAY + 6 * M, HI), (DAY + 3 * M, DAY + 21 * M)):
+        for coins in (["xyz:AAA", "BTC"], "BTC", ["@230"]):
+            for load in (data.load_asset_ctx, data.load_funding, data.load_coverage, data.load_gaps):
+                pd.testing.assert_frame_equal(load(coins, lo, hi, source=md_session_factory),
+                                              load(coins, lo, hi, source=folder), obj=f"{load.__name__}{coins}")
+    ctx = data.load_asset_ctx("BTC", LO, HI, source=folder)
+    assert ctx["seed"].tolist() == [True, False, True] and ctx["oracle_px"].tolist() == [60483.6, 60500.5, 60483.6]
+    assert data.load_funding("BTC", LO, HI, source=folder)["funding_rate"].tolist() == [1.25e-05, -3.1476e-06]
+    cov = data.load_coverage("BTC", LO, HI, channel="activeAssetCtx", source=folder)
+    assert cov["start"].tolist() == [_ts(DAY), _ts(DAY + 20 * M)]
+
+
+def test_an_export_folder_from_before_ctx_and_funding_says_so(md_session, md_session_factory, tmp_path):
+    _export_world(md_session, md_session_factory, tmp_path / "out")
+    for name in ("asset_ctx.parquet", "funding.parquet"):
+        (tmp_path / "out" / name).unlink()
+    for load in (data.load_asset_ctx, data.load_funding):
+        with pytest.raises(ValueError, match="re-export"):
+            load("BTC", LO, HI, source=tmp_path / "out")
+    assert len(data.load_bbo("BTC", LO, HI, source=tmp_path / "out")) == 1
 
 
 def test_a_range_export_keeps_the_pairs_quote_in_force_at_its_start(md_session, md_session_factory, tmp_path):
