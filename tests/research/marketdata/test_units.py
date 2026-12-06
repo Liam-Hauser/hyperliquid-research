@@ -5,7 +5,17 @@ import pyarrow as pa
 import pytest
 
 from research.marketdata.schema import AssetCtx, Bbo, Trade
-from research.marketdata.units import PX_SCALE, RATE_SCALE, SCALES, SZ_SCALE, Grid, from_fixed, on_grid, to_fixed, to_float_array
+from research.marketdata.units import (
+    PX_SCALE,
+    RATE_SCALE,
+    SCALES,
+    SZ_SCALE,
+    Grid,
+    from_fixed,
+    on_grid,
+    to_fixed,
+    to_float_array,
+)
 
 
 def test_to_fixed_exact():
@@ -139,3 +149,8 @@ def test_scales_cover_every_fixed_point_column():
              and c.name.endswith(("_px", "_sz", "px", "sz", "_at_recv"))}
     assert fixed and fixed <= set(SCALES)
     assert all(SCALES[name] == (SZ_SCALE if name.endswith("sz") else PX_SCALE) for name in fixed)
+
+
+def test_open_interest_and_rate_columns_have_their_own_scales():
+    assert SCALES["open_interest"] == SZ_SCALE
+    assert SCALES["premium"] == SCALES["funding"] == SCALES["funding_rate"] == RATE_SCALE
