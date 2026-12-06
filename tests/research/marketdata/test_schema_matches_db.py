@@ -11,6 +11,8 @@ ORM_CLASSES = [
     schema.ConnectionSubscription,
     schema.Bbo,
     schema.Trade,
+    schema.AssetCtx,
+    schema.FundingRate,
 ]
 
 

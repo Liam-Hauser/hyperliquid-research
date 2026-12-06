@@ -57,6 +57,7 @@ subscription_channel = _enum(
     "userEvents",
     "userFundings",
     "userNonFundingLedgerUpdates",
+    "activeAssetCtx",
 )
 run_asset_activity_type = _enum("run_asset_activity_type", "quoting", "collecting")
 asset_type = _enum("asset_type", "perpetual", "spot", "hip3", "hip4")
@@ -213,4 +214,53 @@ class Trade(MarketDataBase):
     __table_args__ = (
         PrimaryKeyConstraint("server_time", "coin_id", "tid"),
         Index("ix_trades_coin_id_server_time", "coin_id", "server_time"),
+    )
+
+
+class AssetCtx(MarketDataBase):
+    """Hypertable: per-asset oracle/mark/funding context samples (activeAssetCtx). px/open_interest are
+    1e-8 fixed-point, premium/funding 1e-12; no exchange time on the stream, so local_recv_time partitions."""
+
+    __tablename__ = "asset_ctx"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=False), primary_key=True)
+    local_recv_time: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    coin_id: Mapped[int] = mapped_column(Integer, _fk("assets.id"), nullable=False)
+    connection_id: Mapped[int | None] = mapped_column(
+        Integer, _fk("connections.id"), nullable=True
+    )
+    oracle_px: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    mark_px: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    mid_px: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    impact_bid_px: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    impact_ask_px: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    premium: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    funding: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    open_interest: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index("ix_asset_ctx_coin_id_local_recv_time", "coin_id", "local_recv_time"),
+        Index(
+            "uq_asset_ctx_coin_id_connection_id_local_recv_time",
+            "coin_id",
+            "connection_id",
+            "local_recv_time",
+            unique=True,
+        ),
+    )
+
+
+class FundingRate(MarketDataBase):
+    """Realised hourly funding rate per asset (fundingHistory). funding_rate/premium are 1e-12 fixed-point."""
+
+    __tablename__ = "funding_rate"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=False), primary_key=True)
+    coin_id: Mapped[int] = mapped_column(Integer, _fk("assets.id"), nullable=False)
+    server_time: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    funding_rate: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    premium: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index("uq_funding_rate_coin_id_server_time", "coin_id", "server_time", unique=True),
     )

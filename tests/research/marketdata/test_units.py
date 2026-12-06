@@ -4,8 +4,8 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from research.marketdata.schema import Bbo, Trade
-from research.marketdata.units import PX_SCALE, SCALES, SZ_SCALE, Grid, from_fixed, on_grid, to_fixed, to_float_array
+from research.marketdata.schema import AssetCtx, Bbo, Trade
+from research.marketdata.units import PX_SCALE, RATE_SCALE, SCALES, SZ_SCALE, Grid, from_fixed, on_grid, to_fixed, to_float_array
 
 
 def test_to_fixed_exact():
@@ -21,6 +21,13 @@ def test_to_fixed_exact():
 ])
 def test_to_fixed_plain_and_unusual_forms_agree(value, expected):
     assert to_fixed(value) == expected
+
+
+def test_to_fixed_rate_scale_exact():
+    assert to_fixed("0.0000031476", RATE_SCALE) == 3_147_600
+    assert to_fixed("-0.0006381895", RATE_SCALE) == -638_189_500
+    with pytest.raises(ValueError):
+        to_fixed("0.0000000000001", RATE_SCALE)     # 13 decimals
 
 
 def test_to_fixed_rejects_unrepresentable():
@@ -127,7 +134,7 @@ def test_to_float_takes_arrays_and_converts_whole_and_fractional_parts():
 
 
 def test_scales_cover_every_fixed_point_column():
-    fixed = {c.name for table in (Bbo, Trade) for c in table.__table__.columns
+    fixed = {c.name for table in (Bbo, Trade, AssetCtx) for c in table.__table__.columns
              if c.type.__class__.__name__ == "BigInteger"
              and c.name.endswith(("_px", "_sz", "px", "sz", "_at_recv"))}
     assert fixed and fixed <= set(SCALES)

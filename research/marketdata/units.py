@@ -21,12 +21,15 @@ import numpy as np
 
 PX_SCALE = 10**8
 SZ_SCALE = 10**8
+RATE_SCALE = 10**12         # funding rates and premiums: the exchange prints up to 12 decimals
 INT64_MAX = 2**63 - 1       # the BigInteger columns' limit: a larger value could only be quarantined by the writer
 
-# Every fixed-point column of the bbo and trades tables and the scale it is stored at.
+# Every fixed-point column of the bbo, trades, asset_ctx and funding_rate tables and the scale it is stored at.
 SCALES: dict[str, int] = {
     **dict.fromkeys(("bid_px", "ask_px", "px", "mid_at_recv", "best_bid_at_recv", "best_ask_at_recv"), PX_SCALE),
-    **dict.fromkeys(("bid_sz", "ask_sz", "sz"), SZ_SCALE),
+    **dict.fromkeys(("oracle_px", "mark_px", "mid_px", "impact_bid_px", "impact_ask_px"), PX_SCALE),
+    **dict.fromkeys(("bid_sz", "ask_sz", "sz", "open_interest"), SZ_SCALE),
+    **dict.fromkeys(("premium", "funding", "funding_rate"), RATE_SCALE),
 }
 
 
