@@ -1,7 +1,8 @@
 # Hyperliquid_general
 
 Market-making research on Hyperliquid. A collector records the exchange's block-level best bid/offer (BBO) and
-trades for native and HIP-3 perps into PostgreSQL/TimescaleDB; research code reads them back as pandas frames,
+trades for native and HIP-3 perps and spot pairs, plus the oracle/mark/funding context of chosen perps and their
+hourly funding, into PostgreSQL/TimescaleDB; research code reads them back as pandas frames,
 from the database or from an export folder. The repo is read-only against Hyperliquid (public data, no key) and
 never places orders.
 
@@ -93,6 +94,12 @@ Every example starts with `python -m research.cli`.
   YYYY-MM-DDTHH:MM` (UTC unless it has an offset). `--by-volume` picks N perps spread evenly in log 24 h volume
   (`--universe`, `--min-volume`, `--max-volume`, `--exclude` refine it). A restart with the same `--until` and
   `--selection-file` continues the same campaign with the same coins.
+- `collect` records three channels (`--channels`, default all): `bbo`, `trades`, and `activeAssetCtx`, the perps'
+  oracle price, mark price, mid, impact prices, premium, funding rate and open interest (a row only when a field
+  changed; the first message of a connection is always stored, as `seed`). `--ctx-coins BTC,ETH` limits the ctx channel
+  to those perps (each must be a perp of the run; default: every perp; spot pairs never have ctx). Ctx costs disk,
+  about one row per second per busy coin: choose the coins on purpose. The collector also fetches each perp's
+  settled hourly funding every hour (`load_funding`); `backfill-funding` fills the history before the first run.
 - `export` takes the rows of every run overlapping `[start, end)`; the time between runs counts as a gap. When a run is
   still collecting, the export stops at a cutoff a minute before its newest stored row (printed, and in the export's
   README) and `coverage.csv` ends there; an `--end` in the future is fine. Export again later for more.
@@ -187,6 +194,11 @@ reconnects at once and records the gap and a new `seed` row. Expected, not an er
 **`export` says the run is still collecting.** Not an error: the export is a snapshot of the run's rows up to the printed
 cutoff (a minute before its newest stored row). A range that *starts* after that cutoff, or a `--run` of a run less
 than a minute old, is refused: nothing complete is stored there yet; export again in a minute.
+
+**The `recv_time` of `load_asset_ctx` is our receive time, not the exchange's.** The `activeAssetCtx` stream carries
+no time, so each row is stamped when it arrived (`recv_time`; trades and BBO have exchange `time`). Expect some jitter
+against exchange time; do not join ctx to BBO or trades on equal timestamps, use an as-of join.
+`load_funding`'s `time` is the exchange's settlement time and is exact.
 
 **`MARKET_DATA_DATABASE_URL is not set`.** Check that `.env` is in the repo root and has the line. A variable that is
 already set in the shell, even an empty one, wins over `.env`: see what it points at, without printing the password, with
