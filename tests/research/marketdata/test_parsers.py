@@ -408,6 +408,13 @@ def test_parse_asset_ctx():
         -638_189_500, 3_147_600, 3_619_867_150_000)]
 
 
+def test_ctx_values_are_exactly_the_value_columns_of_the_asset_ctx_table():
+    from research.marketdata.parsers import CTX_VALUES
+    from research.marketdata.schema import AssetCtx
+    keys = {"id", "local_recv_time", "coin_id", "connection_id"}
+    assert set(CTX_VALUES) == {c.name for c in AssetCtx.__table__.columns} - keys
+
+
 def test_parse_asset_ctx_nullable_fields():
     msg = asset_ctx_msg(premium=None, impactPxs=None)
     del msg["data"]["ctx"]["midPx"]
@@ -430,6 +437,26 @@ def test_parse_asset_ctx_rejects_negative(field):
 def test_parse_asset_ctx_open_interest_float_noise():
     [rec] = parse_message(asset_ctx_msg(openInterest="4393528.5400000019"), NO_GRIDS)
     assert rec.open_interest == 439_352_854_000_000
+
+
+def test_parse_asset_ctx_open_interest_follows_the_size_grid_not_the_price_grid(caplog):
+    """3619.86715 has 5 decimals: valid for szDecimals 5, but off the 5-significant-figure price grid."""
+    from research.marketdata import parsers
+    grids = {"BTC": Grid(5, False)}
+    parsers._warned.clear()
+    with caplog.at_level(logging.WARNING, logger="research.marketdata.parsers"):
+        [rec] = parse_message(asset_ctx_msg(openInterest="3619.86715"), grids)
+    assert rec.open_interest == 361_986_715_000
+    assert not caplog.records
+
+
+def test_parse_asset_ctx_open_interest_float_noise_with_a_grid(caplog):
+    from research.marketdata import parsers
+    parsers._warned.clear()
+    with caplog.at_level(logging.WARNING, logger="research.marketdata.parsers"):
+        [rec] = parse_message(asset_ctx_msg(openInterest="3619.8671500000002"), {"BTC": Grid(5, False)})
+    assert rec.open_interest == 361_986_715_000
+    assert any("float noise" in r.getMessage() for r in caplog.records)
 
 
 def test_parse_asset_ctx_snaps_float_noise_in_prices_and_rates():

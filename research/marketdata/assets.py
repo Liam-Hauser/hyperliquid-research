@@ -49,6 +49,10 @@ def _resolve(client, coins: list[str]) -> dict[str, tuple[str, int, dict]]:
     return found
 
 
+class UnavailableCoins(ValueError):
+    """Requested coins are unknown or delisted (what a user typo or a stale list looks like)."""
+
+
 class NoAvailableCoins(ValueError):
     """Every requested coin is unknown or delisted (a configuration problem, not a transient failure)."""
 
@@ -74,14 +78,14 @@ def sync_perp_assets(session: Session, client, coins: list[str], now_ms: int,
                      skip_unavailable: bool = False) -> dict[str, int]:
     """Upsert the given native and/or HIP-3 perps by (asset_type, name). Flushes, does not commit.
 
-    Unknown or delisted coins raise ValueError, unless ``skip_unavailable``: then they are left out of
-    the result (a restarted campaign keeps going without them; the collector names them and raises
+    Unknown or delisted coins raise UnavailableCoins (a ValueError), unless ``skip_unavailable``: then they are
+    left out of the result (a restarted campaign keeps going without them; the collector names them and raises
     NoAvailableCoins if none is left)."""
     by_name = _resolve(client, coins)
     unknown, delisted = _unavailable(by_name, coins)
     if unknown or delisted:
         if not skip_unavailable:
-            raise ValueError(describe_unavailable(unknown, delisted))
+            raise UnavailableCoins(describe_unavailable(unknown, delisted))
         dropped = {*unknown, *delisted}
         coins = [c for c in coins if c not in dropped]
 

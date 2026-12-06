@@ -229,11 +229,14 @@ def _check_selection_flags(args) -> None:
         raise SystemExit(f"--min-volume {args.min_volume:g} is above --max-volume {args.max_volume:g}")
 
 
+def _check_ctx_channel(args) -> None:
+    if args.ctx_coins is not None and ASSET_CTX_CHANNEL not in args.channels:
+        raise SystemExit(f"--ctx-coins needs the {ASSET_CTX_CHANNEL} channel in --channels")
+
+
 def _check_ctx_coins(args, coins: list[str]) -> None:
     if args.ctx_coins is None:
         return
-    if ASSET_CTX_CHANNEL not in args.channels:
-        raise SystemExit(f"--ctx-coins needs the {ASSET_CTX_CHANNEL} channel in --channels")
     not_perps = [c for c in args.ctx_coins if c not in coins or is_spot(c)]
     if not_perps:
         raise SystemExit(f"--ctx-coins names coins that are not perps of this run: {', '.join(not_perps)}")
@@ -299,6 +302,7 @@ def _resolve_coins(args, client) -> tuple[list[str], str, bool]:
 
 def run_collect(args, log_dir: str | Path = "logs", lock_path: str | Path | None = None) -> None:
     _check_selection_flags(args)
+    _check_ctx_channel(args)
     url = db.market_database_url("collect into")   # fail before creating any file, engine or connection
     now = datetime.now(timezone.utc)
     duration_s = _duration_s(args, now)

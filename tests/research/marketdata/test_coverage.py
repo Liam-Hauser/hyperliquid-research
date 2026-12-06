@@ -6,7 +6,7 @@ from test_export import PX, T0, _seed_with_crashed_middle_run
 from research.marketdata.coverage import (
     gaps, last_activity, merge_intervals, scope_range, scope_run, subscription_intervals,
 )
-from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run
+from research.marketdata.schema import Asset, AssetCtx, Bbo, Connection, ConnectionSubscription, Run
 
 MIN = 60_000
 
@@ -108,6 +108,23 @@ def test_a_run_with_an_open_connection_and_fresh_data_is_live_and_its_subscripti
 def test_scoping_a_missing_run_is_a_clear_error(md_session):
     with pytest.raises(ValueError, match="run 999999 does not exist"):
         scope_run(md_session, 999_999, T0)
+
+
+def test_a_crashed_ctx_only_connection_ends_at_its_last_ctx_row(md_session):
+    w = Asset(name="W", asset_type="perpetual", asset_index=200, sz_decimals=1, first_seen_at=0)
+    run = Run(kind="collector", init_time=T0)
+    md_session.add_all([w, run])
+    md_session.flush()
+    conn = Connection(run_id=run.id, init_time=T0)
+    md_session.add(conn)
+    md_session.flush()
+    md_session.add(ConnectionSubscription(connection_id=conn.id, coin_id=w.id, channel="activeAssetCtx",
+                                          subscribed_at=T0))
+    for t in (T0 + MIN, T0 + 3 * MIN):
+        md_session.add(AssetCtx(coin_id=w.id, connection_id=conn.id, local_recv_time=t, oracle_px=PX, mark_px=PX,
+                                funding=1, open_interest=PX))
+    md_session.commit()
+    assert last_activity(md_session, [conn], T0 + 10 * MIN) == {conn.id: T0 + 3 * MIN}
 
 
 def test_looking_up_last_rows_does_not_leave_its_statement_timeout_on_the_session(md_session):

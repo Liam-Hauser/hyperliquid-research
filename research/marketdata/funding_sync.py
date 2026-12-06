@@ -11,7 +11,7 @@ from research import db
 from research.cli_types import csv_list, utc_time
 from research.data.funding_fetch import fetch_funding_paged
 from research.data.hl_market_client import HyperliquidMarketClient
-from research.marketdata.assets import sync_perp_assets
+from research.marketdata.assets import UnavailableCoins, sync_perp_assets
 from research.marketdata.coins import dex_of, is_spot, ticker_of
 from research.marketdata.parsers import exchange_fixed
 from research.marketdata.schema import FundingRate
@@ -51,7 +51,7 @@ def insert_funding_rows(session_factory, rows: list[dict]) -> int:
 
 def sync_funding(session_factory, client, coins: list[str], start_ms: int, end_ms: int) -> int:
     """Fetch and store the funding history of ``coins`` (native or HIP-3 perps) for [start_ms, end_ms];
-    returns the rows that were new. Unknown or delisted coins raise ValueError before any fetch.
+    returns the rows that were new. Unknown or delisted coins raise UnavailableCoins before any fetch.
     One transaction per coin: an interrupted run keeps what it stored and a rerun continues."""
     with session_factory() as session:
         coin_ids = sync_perp_assets(session, client, coins, now_ms())
@@ -95,6 +95,6 @@ def run_backfill_funding(args) -> None:
     try:
         inserted = sync_funding(db.session_factory(url, connect_args=db.DB_CONNECT_ARGS), funding_client(), coins,
                                 start_ms, end_ms - 1)
-    except ValueError as exc:   # unknown or delisted coins
+    except UnavailableCoins as exc:   # only a user-fixable input: any other error keeps its traceback
         raise SystemExit(str(exc)) from None
     print(f"stored {inserted} new funding rows for {len(coins)} coins")

@@ -42,6 +42,7 @@ from research.data.hl_market_client import default_client
 from research.marketdata.coins import dex_of, is_spot, kind_of
 from research.marketdata.coverage import RangeScope, gaps, merge_intervals, scope_range, scope_run, subscription_spans
 from research.marketdata.data import ARROW_TYPES, CHUNK_ROWS, column_chunks, database_replay, first_row_ids
+from research.marketdata.parsers import CTX_VALUES
 from research.marketdata.schema import Asset, AssetCtx, Bbo, FundingRate, Trade
 from research.marketdata.stablecoins import StableMap, load_stablecoins
 from research.marketdata.units import SCALES
@@ -112,8 +113,7 @@ _TABLES = (
                              "buyer", "seller", "mid_at_recv", "best_bid_at_recv", "best_ask_at_recv"),
            "replay", ("coin_id", "server_time", "tid")),
     # no exchange time on the ctx stream: it is windowed on our receive time
-    _Table("asset_ctx", AssetCtx, ("local_recv_time", "connection_id", "oracle_px", "mark_px", "mid_px",
-                                   "impact_bid_px", "impact_ask_px", "premium", "funding", "open_interest"),
+    _Table("asset_ctx", AssetCtx, ("local_recv_time", "connection_id", *CTX_VALUES),
            "is_snapshot", ("coin_id", "local_recv_time", "id"), extra=("id",), time="local_recv_time"),
     # an exchange record, tied to no connection: cut by the span of the run or range, not by its connections
     _Table("funding", FundingRate, ("server_time", "funding_rate", "premium"), None, ("coin_id", "server_time")),

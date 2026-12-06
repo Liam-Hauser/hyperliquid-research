@@ -7,6 +7,7 @@ import pytest
 import research.cli as cli
 from research.cli import IDEA_REGISTRY, build_arg_parser, main
 from research.marketdata import funding_sync, viewer_cli
+from research.marketdata.assets import UnavailableCoins
 from research.ideas.simple_quoter import SimpleQuoterIdea
 
 
@@ -128,6 +129,25 @@ def test_backfill_funding_selection_file_skips_spot_pairs(monkeypatch, tmp_path)
     main(["backfill-funding", "--selection-file", str(selection), "--start", "2026-11-01", "--end", "2026-11-02"])
 
     assert synced == [["BTC"]]
+
+
+def _backfill_with_sync_raising(monkeypatch, error):
+    def fail(*args):
+        raise error
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", "postgresql://u:p@localhost:5432/hl_general")
+    monkeypatch.setattr(funding_sync.db, "session_factory", lambda url, **kw: None)
+    monkeypatch.setattr(funding_sync, "sync_funding", fail)
+    main(["backfill-funding", "--coins", "BTC", "--start", "2026-11-01", "--end", "2026-11-02"])
+
+
+def test_backfill_funding_unknown_coin_is_a_clean_exit(monkeypatch):
+    with pytest.raises(SystemExit, match="unknown coins: NOPE"):
+        _backfill_with_sync_raising(monkeypatch, UnavailableCoins("unknown coins: NOPE"))
+
+
+def test_backfill_funding_malformed_exchange_value_surfaces_with_its_traceback(monkeypatch):
+    with pytest.raises(ValueError, match="neither on the grid"):
+        _backfill_with_sync_raising(monkeypatch, ValueError("'x' is neither on the grid nor within float noise"))
 
 
 @pytest.mark.parametrize("flags, message", [

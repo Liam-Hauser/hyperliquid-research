@@ -244,7 +244,7 @@ class _ScriptedSession:
         self.tick()
         from sqlalchemy.dialects import postgresql
         sql = str(stmt.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
-        table, lo = re.search(r"(\w+)\.server_time >= (-?\d+)", sql).groups()
+        table, lo = re.search(r"(\w+)\.(?:server|local_recv)_time >= (-?\d+)", sql).groups()
         self.bounds.append((table, int(lo)))
         init = int(lo) + self.margin[table]
         return _First((init + 500, init + 600))
@@ -272,13 +272,14 @@ def _conn(conn_id, init):
 
 def test_last_activity_looks_back_minutes_not_a_day():
     """Replayed trades only move a connection's end by seconds (through local_recv_time), so the lookup
-    window starts 5 min (trades) / 60 s (bbo) before init_time: a short backward index scan."""
+    window starts 5 min (trades) / 60 s (bbo, asset_ctx) before init_time: a short backward index scan."""
     import research.marketdata.coverage as cov
 
     session = _ScriptedSession()
-    session.margin = {"trades": 5 * 60_000, "bbo": 60_000}
+    session.margin = {"trades": 5 * 60_000, "bbo": 60_000, "asset_ctx": 60_000}
     got = cov.last_activity(session, [_conn(7, 10_000_000)], now_ms=99_000_000)
-    assert sorted(set(session.bounds)) == [("bbo", 10_000_000 - 60_000), ("trades", 10_000_000 - 300_000)]
+    assert sorted(set(session.bounds)) == [("asset_ctx", 10_000_000 - 60_000), ("bbo", 10_000_000 - 60_000),
+                                           ("trades", 10_000_000 - 300_000)]
     assert got == {7: 10_000_600}
 
 
@@ -290,7 +291,7 @@ def test_last_activity_has_a_total_time_budget(caplog):
 
     clock = [0.0]
     session = _ScriptedSession(tick=lambda: clock.__setitem__(0, clock[0] + 10.0))   # 10 s per statement
-    session.margin = {"trades": 5 * 60_000, "bbo": 60_000}
+    session.margin = {"trades": 5 * 60_000, "bbo": 60_000, "asset_ctx": 60_000}
     conns = [_conn(1, 1_000_000), _conn(2, 2_000_000), _conn(3, 3_000_000)]
     with caplog.at_level(logging.WARNING, logger="research.marketdata.coverage"):
         got = cov.last_activity(session, conns, now_ms=99_000_000, budget_s=60.0, monotonic=lambda: clock[0])

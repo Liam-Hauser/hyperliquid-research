@@ -46,7 +46,7 @@ from sqlalchemy.orm import sessionmaker
 from research.marketdata.coverage import (
     ACTIVITY_LOOKBACK_MS, gaps, merge_intervals, scope_range, subscription_intervals,
 )
-from research.marketdata.parsers import DATA_CHANNELS
+from research.marketdata.parsers import CTX_VALUES, DATA_CHANNELS
 from research.marketdata.schema import Asset, AssetCtx, Bbo, FundingRate, Trade
 from research.marketdata.stablecoins import USDC, StableMap, load_stablecoins
 from research.marketdata.units import SCALES, to_float_array
@@ -62,7 +62,6 @@ CLOCK_SLACK_MS = ACTIVITY_LOOKBACK_MS["bbo"]
 
 BBO_COLUMNS = ["time", "recv_time", "coin", "stable", "bid_px", "bid_sz", "bid_n", "ask_px", "ask_sz", "ask_n",
                "mid", "spread", "seed", "connection_id"]
-CTX_VALUES = ["oracle_px", "mark_px", "mid_px", "impact_bid_px", "impact_ask_px", "premium", "funding", "open_interest"]
 CTX_COLUMNS = ["recv_time", "coin", *CTX_VALUES, "seed", "connection_id"]
 FUNDING_COLUMNS = ["time", "coin", "funding_rate", "premium"]
 TRADE_COLUMNS = ["time", "recv_time", "coin", "stable", "tid", "side", "px", "sz", "replay", "connection_id",

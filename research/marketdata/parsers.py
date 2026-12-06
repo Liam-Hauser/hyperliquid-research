@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any
 
 from research.marketdata.units import SCALES, Grid, from_fixed, on_grid
@@ -61,6 +61,11 @@ class AssetCtxRecord:
     premium: int | None
     funding: int
     open_interest: int
+
+
+# The stored value columns of a ctx row (the record's fields after ``coin``): one list for the collector's row,
+# the research read and the export.
+CTX_VALUES = tuple(f.name for f in fields(AssetCtxRecord) if f.name != "coin")
 
 
 def _integer(value: Any, what: str) -> int:
@@ -138,15 +143,16 @@ def _parse_trade(trade: dict[str, Any], grids: Mapping[str, Grid]) -> TradeRecor
     )
 
 
-def _ctx_fixed(value: str | None, coin: str, kind: str, *, grid: Grid | None = None, signed: bool = False) -> int | None:
-    """One ``ctx`` field (``kind`` a SCALES key; None stays None) through ``exchange_fixed``. Oracle and impact
-    prices need not sit on the tick grid, so only open interest (a sum of sizes) gets the coin's grid.
-    Prices and open interest must not be negative; rates (``signed``) may be."""
+def _ctx_fixed(value: str | None, coin: str, field: str, *, kind: str | None = None, grid: Grid | None = None,
+               signed: bool = False) -> int | None:
+    """One ``ctx`` field (``field`` a SCALES key; None stays None) through ``exchange_fixed``. Oracle and impact
+    prices need not sit on the tick grid, so only open interest (a sum of sizes, ``kind="sz"``) gets the coin's
+    grid. Prices and open interest must not be negative; rates (``signed``) may be."""
     if value is None:
         return None
-    fixed = exchange_fixed(value, coin, grid, kind, kind)
+    fixed = exchange_fixed(value, coin, grid, kind or field, field)
     if fixed < 0 and not signed:
-        raise ValueError(f"negative {kind}: {value!r}")
+        raise ValueError(f"negative {field}: {value!r}")
     return fixed
 
 
@@ -163,7 +169,7 @@ def _parse_asset_ctx(data: dict[str, Any], grids: Mapping[str, Grid]) -> AssetCt
         impact_ask_px=_ctx_fixed(impact_ask, coin, "impact_ask_px"),
         premium=_ctx_fixed(ctx.get("premium"), coin, "premium", signed=True),
         funding=_ctx_fixed(ctx["funding"], coin, "funding", signed=True),
-        open_interest=_ctx_fixed(ctx["openInterest"], coin, "open_interest", grid=grids.get(coin)),
+        open_interest=_ctx_fixed(ctx["openInterest"], coin, "open_interest", kind="sz", grid=grids.get(coin)),
     )
 
 

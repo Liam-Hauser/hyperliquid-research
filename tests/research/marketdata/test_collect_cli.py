@@ -543,3 +543,12 @@ def test_ctx_coins_needs_the_ctx_channel(patched):
     with pytest.raises(SystemExit, match="activeAssetCtx"):
         main(["collect", "--coins", "BTC", "--hours", "1", "--channels", "bbo,trades", "--ctx-coins", "BTC"])
     patched.assert_not_called()
+
+
+def test_ctx_coins_without_the_ctx_channel_fails_before_a_selection_file_is_written(patched, tmp_path):
+    sel = tmp_path / "campaign" / "selection.csv"
+    with pytest.raises(SystemExit, match="activeAssetCtx"):
+        main(["collect", "--coins", "BTC", "--hours", "1", "--channels", "bbo,trades", "--ctx-coins", "BTC",
+              "--selection-file", str(sel)])
+    patched.assert_not_called()
+    assert not sel.exists() and not sel.parent.exists()

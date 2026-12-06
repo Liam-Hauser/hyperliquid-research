@@ -32,9 +32,10 @@ SCALES: dict[str, int] = {
 }
 
 
-# Relative tolerance for float noise in exchange-printed numbers: float64 carries ~16 significant
-# digits, so a sum printed as "1289066.8999999999" is off its true value (1289066.9) by ~1e-16
-# relative. 1e-14 accepts that noise and nothing a real price or size could need.
+# Tolerance for float noise in exchange-printed numbers, relative to max(|value|, 1): float64 carries ~16
+# significant digits, so a sum printed as "1289066.8999999999" is off its true value (1289066.9) by ~1e-16
+# relative, and a residue around zero ("-0.000000000000000003469446951953614") is ~1e-18 absolute.
+# 1e-14 accepts that noise and nothing a real price, size or rate could need.
 FLOAT_NOISE_REL = Decimal("1e-14")
 
 
@@ -81,15 +82,16 @@ def _step(fixed: int, scale: int, grid: Grid, kind: str) -> int:
     return scale // 10**decimals or 1
 
 
-def _snap(exact: Decimal, step: int) -> int | None:
-    """The multiple of ``step`` nearest ``exact`` if it is within float noise of it, else None."""
+def _snap(exact: Decimal, step: int, scale: int) -> int | None:
+    """The multiple of ``step`` nearest ``exact`` (a value times ``scale``) if it is within float noise of it,
+    else None. The noise is relative to the value but never below that of 1.0 (``scale`` units)."""
     point = int((exact / step).to_integral_value()) * step
-    return point if abs(exact - point) <= abs(exact) * FLOAT_NOISE_REL else None
+    return point if abs(exact - point) <= max(abs(exact), scale) * FLOAT_NOISE_REL else None
 
 
 def on_grid(value: str, scale: int, grid: Grid | None, kind: str) -> tuple[int, str]:
     """``(fixed, verdict)`` for any exchange-printed decimal against the coin's grid: a price (``kind`` "px"),
-    a size ("sz"), or, with ``grid=None``, any other number (oracle price, rate, open interest) against the
+    a size ("sz"), or, with ``grid=None``, any other number (oracle price, rate) against the
     storage grid of ``scale`` alone (``kind`` is then unused).
 
     "exact": on the grid. "snapped": within float noise of a grid point (the exchange prints sums such as
@@ -107,7 +109,7 @@ def on_grid(value: str, scale: int, grid: Grid | None, kind: str) -> tuple[int, 
         raise ValueError(f"{value!r} is not a finite number that fits 64 bits at scale {scale}")
     steps = (1,) if grid is None else (_step(int(exact.to_integral_value()), scale, grid, kind), 1)
     for verdict, step in zip(("snapped", "off_grid"), steps):
-        if (snapped := _snap(exact, step)) is not None:
+        if (snapped := _snap(exact, step, scale)) is not None:
             return snapped, verdict
     raise ValueError(f"{value!r} is neither on the grid nor within float noise of it at scale {scale}")
 

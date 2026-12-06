@@ -28,6 +28,7 @@ from research.marketdata.diskguard import STOP_GB
 from research.marketdata.funding_sync import fetch_funding_rows
 from research.marketdata.parsers import (
     ASSET_CTX_CHANNEL,
+    CTX_VALUES,
     AssetCtxRecord,
     BboRecord,
     HyperliquidWsError,
@@ -915,19 +916,8 @@ class MarketDataCollector:
 
     @staticmethod
     def _ctx_row(rec: AssetCtxRecord, coin_id: int, connection_id: int, recv_ms: int) -> dict[str, Any]:
-        return {
-            "coin_id": coin_id,
-            "connection_id": connection_id,
-            "local_recv_time": recv_ms,
-            "oracle_px": rec.oracle_px,
-            "mark_px": rec.mark_px,
-            "mid_px": rec.mid_px,
-            "impact_bid_px": rec.impact_bid_px,
-            "impact_ask_px": rec.impact_ask_px,
-            "premium": rec.premium,
-            "funding": rec.funding,
-            "open_interest": rec.open_interest,
-        }
+        return {"coin_id": coin_id, "connection_id": connection_id, "local_recv_time": recv_ms,
+                **{name: getattr(rec, name) for name in CTX_VALUES}}
 
     def _trade_row(
         self,

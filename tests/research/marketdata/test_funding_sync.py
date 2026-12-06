@@ -1,6 +1,7 @@
 import pytest
 from sqlalchemy import func, select
 
+from research.marketdata.assets import UnavailableCoins
 from research.marketdata.funding_sync import fetch_funding_rows, funding_rows, insert_funding_rows, sync_funding
 from research.marketdata.schema import Asset, FundingRate
 
@@ -73,7 +74,7 @@ def test_sync_funding_idempotent(md_session, md_session_factory):
 
 def test_sync_funding_unknown_coin_fails_before_any_fetch(md_session, md_session_factory):
     client = FakeClient()
-    with pytest.raises(ValueError, match="unknown coins: NOPE"):
+    with pytest.raises(UnavailableCoins, match="unknown coins: NOPE"):
         sync_funding(md_session_factory, client, ["BTC", "NOPE"], T0, T0 + HOUR_MS)
     assert client.funding_calls == []
 

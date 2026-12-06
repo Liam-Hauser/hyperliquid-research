@@ -121,6 +121,20 @@ def test_no_grid_is_the_storage_grid():
         on_grid("0.123456789", SZ_SCALE, None, "sz")
 
 
+@pytest.mark.parametrize("value", ["-0.000000000000000003469446951953614", "0.000000000000000003469446951953614"])
+def test_float_noise_residue_around_zero_snaps_to_zero(value):
+    """The tolerance is relative to max(|value|, 1), so a residue near zero is not judged against itself."""
+    assert on_grid(value, RATE_SCALE, None, "funding") == (0, "snapped")
+    assert on_grid(value, PX_SCALE, None, "px") == (0, "snapped")
+
+
+@pytest.mark.parametrize("value, scale", [("0.0000031476005", RATE_SCALE), ("1.000000015", PX_SCALE),
+                                          ("1.000000015", SZ_SCALE), ("0.000000005", PX_SCALE)])
+def test_a_real_digit_beyond_the_scale_still_raises_near_zero_too(value, scale):
+    with pytest.raises(ValueError):
+        on_grid(value, scale, None, "px")
+
+
 def test_to_fixed_never_rounds_long_inputs():
     """A value whose 10^8-scaled form needs more than 28 digits must raise, not be silently rounded."""
     with pytest.raises(ValueError):
