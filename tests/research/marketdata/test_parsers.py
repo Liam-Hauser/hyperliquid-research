@@ -15,6 +15,7 @@ from _fakes import (
     trade_msg,
 )
 from research.marketdata.parsers import (
+    AssetCtxRecord,
     BboRecord,
     HyperliquidWsError,
     TradeRecord,
@@ -398,3 +399,36 @@ def test_px_with_a_float_noise_tail_is_its_grid_value_not_a_rounding():
     A ninth real decimal ("px with 9 decimals") is still rejected (see BAD_MESSAGES)."""
     (rec,) = parse_message(_bbo_px("1.000000000000000000000000000001"), NO_GRIDS)
     assert rec.bid_px == 100_000_000
+
+
+def _asset_ctx_msg(**ctx_overrides):
+    ctx = {"funding": "0.0000031476", "openInterest": "36198.6715", "prevDayPx": "58919.0",
+           "dayNtlVlm": "4280514107.823559761", "premium": "-0.0006381895", "oraclePx": "60483.6",
+           "markPx": "60446.0", "midPx": "60444.5", "impactPxs": ["60444.0", "60445.0"],
+           "dayBaseVlm": "72182.3572500001", **ctx_overrides}
+    return {"channel": "activeAssetCtx", "data": {"coin": "BTC", "ctx": ctx}}
+
+
+def test_parse_asset_ctx():
+    assert parse_message(_asset_ctx_msg(), NO_GRIDS) == [AssetCtxRecord(
+        "BTC", 6_048_360_000_000, 6_044_600_000_000, 6_044_450_000_000, 6_044_400_000_000, 6_044_500_000_000,
+        -638_189_500, 3_147_600, 3_619_867_150_000)]
+
+
+def test_parse_asset_ctx_nullable_fields():
+    msg = _asset_ctx_msg(premium=None, impactPxs=None)
+    del msg["data"]["ctx"]["midPx"]
+    [rec] = parse_message(msg, NO_GRIDS)
+    assert (rec.premium, rec.mid_px, rec.impact_bid_px, rec.impact_ask_px) == (None, None, None, None)
+    assert rec.oracle_px == 6_048_360_000_000 and rec.funding == 3_147_600
+
+
+def test_parse_asset_ctx_rejects_float_noise_beyond_scale():
+    with pytest.raises(ValueError):
+        parse_message(_asset_ctx_msg(oraclePx="1.000000001"), NO_GRIDS)
+
+
+@pytest.mark.parametrize("field", ["oraclePx", "markPx", "openInterest"])
+def test_parse_asset_ctx_rejects_negative(field):
+    with pytest.raises(ValueError):
+        parse_message(_asset_ctx_msg(**{field: "-1.0"}), NO_GRIDS)

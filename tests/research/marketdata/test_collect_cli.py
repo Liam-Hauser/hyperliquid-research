@@ -20,7 +20,7 @@ def test_collect_parses_args(patched, market_client, capsys):
 
     args, kwargs = patched.call_args
     assert args[0] == ["BTC", "ETH"]
-    assert args[1] == ["bbo", "trades"]
+    assert args[1] == ["bbo", "trades", "activeAssetCtx"]
     assert kwargs["duration_s"] == 36.0
     assert args[3] is market_client.return_value
     market_client.assert_called_once_with(max_retries=5)

@@ -1,4 +1,4 @@
-"""Pure parsers for Hyperliquid websocket messages (bbo and trades channels).
+"""Pure parsers for Hyperliquid websocket messages (bbo, trades and activeAssetCtx channels).
 
 Turns decoded websocket JSON into typed records with prices and sizes already
 converted to fixed-point integers. No I/O, no database access.
@@ -11,11 +11,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from research.marketdata.units import SCALES, Grid, from_fixed, on_grid
+from research.marketdata.units import PX_SCALE, RATE_SCALE, SCALES, SZ_SCALE, Grid, from_fixed, on_grid, to_fixed
 
 logger = logging.getLogger(__name__)
 
-DATA_CHANNELS = ("bbo", "trades")
+ASSET_CTX_CHANNEL = "activeAssetCtx"
+DATA_CHANNELS = ("bbo", "trades", ASSET_CTX_CHANNEL)
 
 
 class HyperliquidWsError(Exception):
@@ -45,6 +46,21 @@ class TradeRecord:
     hash: str | None
     buyer: str | None
     seller: str | None
+
+
+@dataclass(slots=True, frozen=True)
+class AssetCtxRecord:
+    """One ``activeAssetCtx`` update: oracle/mark/mid/impact prices at 1e-8, open interest at SZ_SCALE,
+    premium and funding at RATE_SCALE. The exchange sends no time, so the writer stamps ``local_recv_time``."""
+    coin: str
+    oracle_px: int
+    mark_px: int
+    mid_px: int | None
+    impact_bid_px: int | None
+    impact_ask_px: int | None
+    premium: int | None
+    funding: int
+    open_interest: int
 
 
 def _integer(value: Any, what: str) -> int:
@@ -121,6 +137,34 @@ def _parse_trade(trade: dict[str, Any], grids: Mapping[str, Grid]) -> TradeRecor
     )
 
 
+def _non_negative(value: str | None, scale: int, what: str) -> int | None:
+    """A wire decimal as exact fixed point (None stays None); no tick-grid check, as oracle and impact
+    prices need not sit on the tick grid. Negative prices and open interest are rejected."""
+    if value is None:
+        return None
+    fixed = to_fixed(value, scale)
+    if fixed < 0:
+        raise ValueError(f"negative {what}: {value!r}")
+    return fixed
+
+
+def _parse_asset_ctx(data: dict[str, Any]) -> AssetCtxRecord:
+    ctx = data["ctx"]
+    impact_bid, impact_ask = ctx.get("impactPxs") or (None, None)
+    premium = ctx.get("premium")
+    return AssetCtxRecord(
+        coin=data["coin"],
+        oracle_px=_non_negative(ctx["oraclePx"], PX_SCALE, "oraclePx"),
+        mark_px=_non_negative(ctx["markPx"], PX_SCALE, "markPx"),
+        mid_px=_non_negative(ctx.get("midPx"), PX_SCALE, "midPx"),
+        impact_bid_px=_non_negative(impact_bid, PX_SCALE, "impact bid px"),
+        impact_ask_px=_non_negative(impact_ask, PX_SCALE, "impact ask px"),
+        premium=None if premium is None else to_fixed(premium, RATE_SCALE),
+        funding=to_fixed(ctx["funding"], RATE_SCALE),
+        open_interest=_non_negative(ctx["openInterest"], SZ_SCALE, "openInterest"),
+    )
+
+
 def parse_book_top(msg: dict[str, Any], grids: Mapping[str, Grid]) -> BboRecord:
     """Top of book of an ``l2Book`` message as a BboRecord (an empty side -> all None). Used to
     seed the BBO on (re)subscribe, because the ``bbo`` channel only sends on a change and sends
@@ -130,11 +174,12 @@ def parse_book_top(msg: dict[str, Any], grids: Mapping[str, Grid]) -> BboRecord:
     return _bbo_record(data, bids[0] if bids else None, asks[0] if asks else None, grids)
 
 
-def parse_message(msg: dict[str, Any], grids: Mapping[str, Grid]) -> list[BboRecord | TradeRecord]:
+def parse_message(msg: dict[str, Any], grids: Mapping[str, Grid]) -> list[BboRecord | TradeRecord | AssetCtxRecord]:
     """Parse one decoded websocket message into records; ``grids`` maps coin -> its price/size grid
     (a coin missing from it is checked against the 1e-8 storage grid only).
 
-    bbo -> one BboRecord; trades -> one TradeRecord per element; error ->
+    bbo -> one BboRecord; trades -> one TradeRecord per element; activeAssetCtx -> one AssetCtxRecord
+    (premium, midPx and impactPxs may be null or absent); error ->
     raises HyperliquidWsError; any other channel (subscriptionResponse, pong,
     l2Book -- see ``parse_book_top`` -- ...) -> [].
     """
@@ -145,6 +190,8 @@ def parse_message(msg: dict[str, Any], grids: Mapping[str, Grid]) -> list[BboRec
         return [_bbo_record(data, bid, ask, grids)]
     if channel == "trades":
         return [_parse_trade(t, grids) for t in msg["data"]]
+    if channel == ASSET_CTX_CHANNEL:
+        return [_parse_asset_ctx(msg["data"])]
     if channel == "error":
         raise HyperliquidWsError(str(msg.get("data")))
     return []
