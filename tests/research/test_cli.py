@@ -190,13 +190,12 @@ def test_arb_pairs_prints_the_frame_and_writes_the_csv(monkeypatch, tmp_path, ca
 def test_arb_backtest_dispatches_to_run_ladder_and_writes_the_report(monkeypatch, tmp_path, capsys):
     calls = []
 
-    def fake_run_ladder(coins, start, end, config, *, source=None, workers=None):
+    def fake_run_ladder(coins, start, end, config, *, out_dir, source=None, workers=None):
         calls.append((coins, config, source, workers))
-        return SimpleNamespace(ladder=pd.DataFrame({"not_run_reason": [None, "exit_target above"]}),
-                               trades=pd.DataFrame())
+        calls.append(out_dir)
+        return SimpleNamespace(ladder_rows=2, not_run_rows=1, report_trades=0)
 
     monkeypatch.setattr(ladder, "run_ladder", fake_run_ladder)
-    monkeypatch.setattr(ladder, "write_arb_report", lambda out_dir, result, config, generated_at: calls.append(out_dir))
     main(["arb-backtest", "--coins", "BTC", "--thin", "--start", "2025-01-01", "--end", "2025-02-01",
           "--allow-short-spot", "--borrow-annual-pct", "10", "--source", "export/run_1", "--out-dir", str(tmp_path),
           "--workers", "2"])

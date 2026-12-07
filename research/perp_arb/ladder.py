@@ -7,20 +7,30 @@ as marks, theta_h = m k(tier, legs, spreads_h), long spot only unless short spot
 and no r). Variants: decide_premium (delta from the published premium),
 decide_exec (L2 only, delta from the executable perp/spot spread, a diagnostic) and no_lag (the look-ahead
 diagnostic, report cells only, never ranked). No cell is selected: the whole grid is reported.
+
+The report folder (run_ladder writes it; each (coin, r label) unit's results go to disk as they arrive, so memory
+does not grow with the grid; the big files are written as <name>.partial and renamed only when the run completes):
+  ladder.parquet       every cell x leverage x period (one row group per unit); open with load_ladder(out_dir,
+                       filters=[("coin", "==", "BTC")]), pd.read_parquet or duckdb ("SELECT * FROM 'ladder.parquet'")
+  trades.csv, hourly.parquet   the report cells' trades and hourly P&L rows
+  frames/<level>.parquet, frames/daily_extremes.parquet   the exact inputs per grid point
+  funding_check.csv, basis.csv, summary.json, DISCLAIMER.txt
 """
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import multiprocessing
 import os
-from concurrent.futures import ProcessPoolExecutor
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from research.cli_types import csv_list, number, utc_time
 from research.data.hl_market_client import HyperliquidMarketClient
@@ -49,6 +59,27 @@ CELL_COLUMNS = ["level", "variant", "coin", "r_label", "tier", "legs", "threshol
                 "assumed_half_spread_bp", "period"]
 # the columns that tell report cells apart in hourly.parquet / trades.csv (one row set per coin and these)
 REPORT_KEY_COLUMNS = ["level", "variant", "r_label", "assumed_half_spread_bp"]
+TRADES_CSV_COLUMNS = [*TRADE_COLUMNS, "adverse_move", *REPORT_KEY_COLUMNS]
+LADDER_FILE, HOURLY_FILE, TRADES_FILE = "ladder.parquet", "hourly.parquet", "trades.csv"
+PARTIAL = ".partial"
+# summarise_arrays' keys and the trade counts per period, in ladder column order, with their dtypes
+_INT_METRICS = {"hac_lags", "block_length", "n_trades", "n_liquidated", "n_adverse_unknown", "n_closed_at_gap",
+                "n_open_at_end"}
+METRIC_COLUMNS = [
+    "ann_return", "ann_vol", "ann_vol_lr", "sharpe", "sharpe_lr", "sharpe_se", "sharpe_ci_low", "sharpe_ci_high",
+    "bootstrap_dropped_fraction", "hac_lags", "block_length", "max_drawdown", "n_trades", "mean_hold_hours",
+    "p90_hold_hours", "longest_hold_hours", "worst_trade", "time_in_trade", *COMPONENTS, "margin_pnl",
+    "liquidation_distance", "worst_adverse_move", "n_liquidated", "returns_conditional_on_survival",
+    "n_adverse_unknown", "pnl_usd_1k", "ann_pnl_usd_1k", "pnl_usd_10k", "ann_pnl_usd_10k", "leg_notional_usd_1k",
+    "n_closed_at_gap", "n_open_at_end"]
+_METRIC_DTYPES = {name: np.int64 if name in _INT_METRICS else np.bool_ if name == "returns_conditional_on_survival"
+                  else np.float64 for name in METRIC_COLUMNS}
+_LABEL = pa.dictionary(pa.int32(), pa.string())      # one copy of each distinct string
+_LABEL_COLUMNS = {"level", "variant", "coin", "r_label", "tier", "legs", "period"}
+LADDER_SCHEMA = pa.schema(
+    [(name, _LABEL if name in _LABEL_COLUMNS else pa.float64()) for name in CELL_COLUMNS]
+    + [(name, pa.from_numpy_dtype(dtype)) for name, dtype in _METRIC_DTYPES.items()]
+    + [("not_run_reason", _LABEL)])
 DAY_MS = 86_400_000
 DISCLAIMER = (
     "Research backtest, not advice and not a forecast. Maker legs are assumed filled at the touch without adverse "
@@ -91,10 +122,8 @@ class LadderConfig:
 
 @dataclass
 class LadderResult:
-    ladder: pd.DataFrame
-    trades: pd.DataFrame
-    hourly: pd.DataFrame
-    frames: dict[str, pd.DataFrame]
+    """The small tables of a run; the ladder, trades, hourly rows and frames are in out_dir (load_ladder)."""
+    out_dir: str
     funding_check: pd.DataFrame
     regimes: pd.DataFrame
     extremes: pd.DataFrame
@@ -103,6 +132,17 @@ class LadderResult:
     coins: tuple[str, ...]
     start: str                       # the run window, UTC ISO
     end: str
+    ladder_rows: int
+    not_run_rows: int
+    report_trades: int
+
+
+@dataclass
+class _UnitResult:
+    """One unit's ladder rows and its report cells' hourly rows and trades, written by the parent as it arrives."""
+    ladder: pa.Table
+    hourly: list[pd.DataFrame]
+    trades: list[pd.DataFrame]
 
 
 @dataclass(frozen=True)
@@ -178,11 +218,28 @@ def _period_ranges(masks: dict[str, np.ndarray]) -> list[tuple[str, int, int]]:
     return ranges
 
 
+class _MetricRows:
+    """The metric rows (METRIC_COLUMNS) of one level frame and variant, one per key x runnable leverage x period, in
+    preallocated column arrays (capacity: at most that many rows); the ladder rows index into them."""
+
+    def __init__(self, capacity: int):
+        self.columns = {name: np.zeros(max(capacity, 1), dtype) for name, dtype in _METRIC_DTYPES.items()}
+        self.count = 0
+
+    def append(self, row: dict) -> None:
+        if row.keys() != self.columns.keys():
+            raise ValueError(f"metric keys differ from METRIC_COLUMNS: {sorted(row.keys() ^ self.columns.keys())}")
+        for name, value in row.items():
+            self.columns[name][self.count] = value
+        self.count += 1
+
+
 def _period_rows(hourly: dict[str, np.ndarray], trades: dict[str, np.ndarray], adverse: np.ndarray,
-                 leverages: Sequence[float], margin: float,
-                 periods: list[tuple[str, int, int]]) -> dict[float, list[dict]]:
-    """Per leverage, metrics.summarise_arrays per period on slices; a period counts the trades that enter in it.
-    Only the capital returns and the margin financing depend on the leverage; the rest is extracted once."""
+                 leverages: Sequence[float], margin: float, periods: list[tuple[str, int, int]],
+                 rows: _MetricRows) -> None:
+    """Per leverage, then per period, metrics.summarise_arrays on slices appended to rows; a period counts the trades
+    that enter in it. Only the capital returns and the margin financing depend on the leverage; the rest is
+    extracted once."""
     components = {name: hourly[name] for name in COMPONENTS}
     held, r_8h = hourly["held"], hourly["r_8h"]
     first, last = trades["entry_row"], trades["last_row"] + 1                     # a trade's rows [first, last)
@@ -193,25 +250,35 @@ def _period_rows(hourly: dict[str, np.ndarray], trades: dict[str, np.ndarray], a
                        trades["hours"][own], trades["perp_side"][own], first[own] - a, np.minimum(last[own], b) - a,
                        adverse[own], {"n_closed_at_gap": int(trades["closed_at_gap"][own].sum()),
                                       "n_open_at_end": int(trades["open_at_end"][own].sum())}))
-    by_leverage = {}
     for leverage in leverages:
         financing = margin_cost(held, r_8h, leverage)
         returns = capital_returns(hourly["total"], financing, leverage)
-        by_leverage[leverage] = [
-            {"period": period, **summarise_arrays(returns[a:b], period_components, held[a:b], financing[a:b], *trade,
-                                                  leverage=leverage, maintenance_margin=margin,
-                                                  bootstrap=period in BOOTSTRAP_PERIODS), **counts}
-            for period, a, b, period_components, *trade, counts in slices]
-    return by_leverage
+        for period, a, b, period_components, *trade, counts in slices:
+            rows.append({**summarise_arrays(returns[a:b], period_components, held[a:b], financing[a:b], *trade,
+                                            leverage=leverage, maintenance_margin=margin,
+                                            bootstrap=period in BOOTSTRAP_PERIODS), **counts})
+
+
+def _label_column(dictionary: Sequence[str], codes: np.ndarray) -> pa.DictionaryArray:
+    """Rows as codes into a list of distinct strings (code -1: null)."""
+    return pa.DictionaryArray.from_arrays(pa.array(codes, pa.int32(), mask=codes < 0),
+                                          pa.array(list(dictionary), pa.string()))
+
+
+def _cell_labels(names: list[str], cell_of_row: np.ndarray) -> pa.DictionaryArray:
+    """A per-cell label (tier, legs) on every row of its cell."""
+    dictionary = list(dict.fromkeys(names))
+    return _label_column(dictionary, np.array([dictionary.index(name) for name in names], np.int32)[cell_of_row])
 
 
 def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
-               leverage_reasons: dict[float, str | None], report_only: bool, out: dict[str, list]) -> None:
-    """Every cell of one level frame and variant: rows into out["ladder"], report cells' hourly rows and trades into
-    out["hourly"] / out["trades"]. held, the P&L and every metric are computed once per (m, k_fees, target), which
-    fixes theta, and shared by the cells (tiers and legs) with the same round-trip fee. leverage_reasons: per
-    leverage (config order) its not-run reason or None; a not-run leverage gets one "full" row and no compute.
-    Positions, P&L and trades are arrays; frames are built only for the report cells."""
+               leverage_reasons: dict[float, str | None], report_only: bool, out: dict[str, list]) -> pa.Table:
+    """Every cell of one level frame and variant as ladder rows (LADDER_SCHEMA); report cells' hourly rows and
+    trades go to out["hourly"] / out["trades"]. held, the P&L and every metric are computed once per (m, k_fees,
+    target), which fixes theta, and shared by the cells (tiers and legs) with the same round-trip fee: each cell x
+    leverage x period row indexes the key's metric rows. leverage_reasons: per leverage (config order) its not-run
+    reason or None; a not-run leverage gets one "full" row and no compute. Positions, P&L and trades are arrays;
+    frames are built only for the report cells."""
     frame = level.frame
     signal = frame["exec_premium"] if variant == "decide_exec" else frame["premium"]
     delta = deviation(signal.to_numpy(dtype=float), frame["r_8h"].to_numpy(dtype=float))
@@ -222,49 +289,86 @@ def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
                else (0.0, 0.0))
     cells = [(cell, _cell_key(*cell), _is_report_cell(level.name, *cell, config))
              for cell in _strategy_cells(level.name, config)]
+    if report_only:
+        cells = [(cell, key, report) for cell, key, report in cells if report]
     # only the report cells' hourly rows and trades are kept: one 31k-row hourly frame per key would hold ~3 MB each
     report_keys = {key for _, key, report in cells if report}
     runnable = [leverage for leverage, reason in leverage_reasons.items() if reason is None]
     market = market_arrays(frame, "prices" if level.name == "L2" else "premium") if runnable else None
-    computed: dict[tuple, tuple] = {}
-    for (tier, legs, m, target), key, report in cells:
-        if report_only and not report:
+    rows = _MetricRows(len({key for _, key, _ in cells}) * len(runnable) * len(periods))
+    computed: dict[tuple, tuple] = {}         # key -> (not-run reason, first metric row, hourly, trades)
+    for (tier, legs, m, target), key, _ in cells:
+        if not runnable or key in computed:
             continue
         multiple, fees_k, _ = key
-        if runnable and key not in computed:
-            threshold = 0.0 if tier is None else multiple * round_trip_cost(tier, legs, *spreads)
-            try:
-                held = held_positions(delta, tradable, threshold, StrategyParams(
-                    exit_target=target, directions=level.directions, lag=variant != "no_lag"))
-            except ExitTargetAboveThreshold as error:
-                computed[key] = (str(error), None, None, {})
-            else:
-                hourly = hourly_arrays(market, held, fees_k / 2, borrow_8h=level.borrow_8h,
-                                       short_spot_earns_r=level.name == "L0")
-                trades = trade_arrays(hourly, market.time_ms)
-                adverse = worst_adverse_moves(
-                    level.extremes, market.time_ms[trades["entry_row"]], market.time_ms[trades["last_row"]],
-                    trades["open_at_end"], trades["perp_side"])
-                metrics = _period_rows(hourly, trades, adverse, runnable, margin, periods)
-                kept = ((hourly_frame(market, hourly),
-                         trades_frame(market.times, market.coin, trades).assign(adverse_move=adverse))
-                        if key in report_keys else (None, None))
-                computed[key] = (None, *kept, metrics)
-        cell = {"level": level.name, "variant": variant, "coin": level.coin, "r_label": level.r_label,
-                "tier": "none" if tier is None else tier.name, "legs": legs, "threshold_multiple": m,
-                "exit_target": target, "assumed_half_spread_bp": level.assumed_half_spread_bp}
+        threshold = 0.0 if tier is None else multiple * round_trip_cost(tier, legs, *spreads)
+        try:
+            held = held_positions(delta, tradable, threshold, StrategyParams(
+                exit_target=target, directions=level.directions, lag=variant != "no_lag"))
+        except ExitTargetAboveThreshold as error:
+            computed[key] = (str(error), -1, None, None)
+            continue
+        hourly = hourly_arrays(market, held, fees_k / 2, borrow_8h=level.borrow_8h,
+                               short_spot_earns_r=level.name == "L0")
+        trades = trade_arrays(hourly, market.time_ms)
+        adverse = worst_adverse_moves(
+            level.extremes, market.time_ms[trades["entry_row"]], market.time_ms[trades["last_row"]],
+            trades["open_at_end"], trades["perp_side"])
+        kept = ((hourly_frame(market, hourly),
+                 trades_frame(market.times, market.coin, trades).assign(adverse_move=adverse))
+                if key in report_keys else (None, None))
+        computed[key] = (None, rows.count, *kept)
+        _period_rows(hourly, trades, adverse, runnable, margin, periods, rows)
+
+    n_periods = len(periods)
+    full = [name for name, _, _ in periods].index("full")
+    source, cell_of_row, leverage_of_row, period_of_row, reason_of_row = [], [], [], [], []
+    reasons: dict[str, int] = {}
+    ids = {"level": level.name, "variant": variant, "r_label": level.r_label,
+           "assumed_half_spread_bp": level.assumed_half_spread_bp}
+    for position, (_, key, report) in enumerate(cells):
         # no runnable leverage: nothing computed, every leverage has its own reason
-        cell_reason, hourly, trades, metrics = computed.get(key, (None, None, None, {}))
+        cell_reason, first, hourly, trades = computed.get(key, (None, -1, None, None))
         for leverage, reason in leverage_reasons.items():
             reason = reason or cell_reason
             if reason is not None:
-                out["ladder"].append({**cell, "leverage": leverage, "period": "full", "not_run_reason": reason})
+                source.append(-1)
+                period_of_row.append(full)
+                reason_of_row.append(reasons.setdefault(reason, len(reasons)))
+                count = 1
             else:
-                out["ladder"].extend({**cell, "leverage": leverage, **row} for row in metrics[leverage])
+                start = first + runnable.index(leverage) * n_periods
+                source.extend(range(start, start + n_periods))
+                period_of_row.extend(range(n_periods))
+                reason_of_row.extend([-1] * n_periods)
+                count = n_periods
+            cell_of_row.extend([position] * count)
+            leverage_of_row.extend([leverage] * count)
         if report and hourly is not None:
-            ids = {name: cell[name] for name in REPORT_KEY_COLUMNS}
             out["hourly"].append(hourly.assign(**ids))
             out["trades"].append(trades.assign(**ids))
+
+    source = np.array(source, dtype=np.int64)
+    missing = source < 0
+    taken = np.where(missing, 0, source)
+    cell_of_row = np.array(cell_of_row, dtype=np.int32)
+    n = len(source)
+    constant = np.zeros(n, dtype=np.int32)
+    cell_values = [cell for cell, _, _ in cells]
+    columns = {
+        "level": _label_column([level.name], constant), "variant": _label_column([variant], constant),
+        "coin": _label_column([level.coin], constant), "r_label": _label_column([level.r_label], constant),
+        "tier": _cell_labels(["none" if tier is None else tier.name for tier, *_ in cell_values], cell_of_row),
+        "legs": _cell_labels([legs for _, legs, _, _ in cell_values], cell_of_row),
+        "threshold_multiple": pa.array(np.array([m for *_, m, _ in cell_values], dtype=float)[cell_of_row]),
+        "exit_target": pa.array(np.array([target for *_, target in cell_values], dtype=float)[cell_of_row]),
+        "leverage": pa.array(np.array(leverage_of_row, dtype=float)),
+        "assumed_half_spread_bp": pa.array(np.full(n, level.assumed_half_spread_bp, dtype=float)),
+        "period": _label_column([name for name, _, _ in periods], np.array(period_of_row, dtype=np.int32)),
+        **{name: pa.array(values[taken], mask=missing) for name, values in rows.columns.items()},
+        "not_run_reason": _label_column(list(reasons), np.array(reason_of_row, dtype=np.int32)),
+    }
+    return pa.Table.from_arrays(list(columns.values()), schema=LADDER_SCHEMA)
 
 
 def default_workers() -> int:
@@ -287,20 +391,21 @@ def _levels(unit: _Unit):
         executable = with_rate(unit.executable, unit.r)
         directions = "both" if config.allow_short_spot else "long_spot"
         for half_spread_bp in config.assumed_half_spreads_bp:
-            yield _Level("L2", unit.coin, unit.r_label, half_spread_bp,
+            yield _Level("L2", unit.coin, unit.r_label, float(half_spread_bp),
                          with_assumed_half_spread(executable, half_spread_bp / 1e4), unit.executable_bars, directions,
                          rate_8h_from_annual(config.borrow_annual), unit.overlap_start)
 
 
-def _run_unit(unit: _Unit) -> dict[str, list]:
+def _run_unit(unit: _Unit) -> _UnitResult:
     """Every level frame of one coin and r label, in order (a worker process runs one unit)."""
-    out: dict[str, list] = {"ladder": [], "hourly": [], "trades": []}
+    out: dict[str, list] = {"hourly": [], "trades": []}
+    tables = []
     for level in _levels(unit):
         variants = ("decide_premium", "decide_exec") if level.name == "L2" else ("decide_premium",)
         for variant in variants:
-            _run_level(level, variant, unit.config, unit.margin, unit.leverage_reasons, False, out)
-        _run_level(level, "no_lag", unit.config, unit.margin, unit.leverage_reasons, True, out)
-    return out
+            tables.append(_run_level(level, variant, unit.config, unit.margin, unit.leverage_reasons, False, out))
+        tables.append(_run_level(level, "no_lag", unit.config, unit.margin, unit.leverage_reasons, True, out))
+    return _UnitResult(pa.concat_tables(tables), out["hourly"], out["trades"])
 
 
 def _rates(config: LadderConfig) -> list[tuple[str, float | pd.Series]]:
@@ -315,27 +420,99 @@ def _by_coin(frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
     return {coin: rows.reset_index(drop=True) for coin, rows in frame.groupby("coin", sort=True)}
 
 
-def _stack(frames: list[pd.DataFrame], columns: list[str]) -> pd.DataFrame:
-    """The report cells' rows; without report cells (no taker/taker, m 1 or target 0 in the grid) an empty table
-    with the same columns."""
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=[*columns, *REPORT_KEY_COLUMNS])
+class _ParquetPart:
+    """A Parquet file written one table at a time (one row group each) under <path>.partial; the schema is the first
+    table's. Without any table it is written empty with `columns` (object dtype)."""
+
+    def __init__(self, path: str, columns: Sequence[str] = ()):
+        self.partial = path + PARTIAL
+        self._columns = list(columns)
+        self._writer = None
+
+    def write(self, table: pa.Table) -> None:
+        if self._writer is None:
+            self._writer = pq.ParquetWriter(self.partial, table.schema)
+        self._writer.write_table(table, row_group_size=max(table.num_rows, 1))
+
+    def __enter__(self) -> "_ParquetPart":
+        return self
+
+    def __exit__(self, error_type, error, traceback) -> None:
+        if self._writer is not None:
+            self._writer.close()
+        elif error_type is None:
+            pd.DataFrame(columns=self._columns).to_parquet(self.partial, index=False)
 
 
-def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderConfig(), *, source=None,
-               client=None, workers: int | None = None) -> LadderResult:
-    """Run every cell for coins in [start, end) and return the tables of the report (write_arb_report).
+def _frame_table(frame: pd.DataFrame) -> pa.Table:
+    return pa.Table.from_pandas(frame, preserve_index=False)
+
+
+def _write_frames(out_dir: str, config: LadderConfig, rates: list[tuple[str, float | pd.Series]],
+                  funding_by_coin: dict[str, pd.DataFrame], executable_by_coin: dict[str, pd.DataFrame]) -> list[str]:
+    """frames/<level>.parquet, the exact inputs of every grid point, one piece (r label[, assumed spread], coin) at a
+    time in that order; returns the .partial paths."""
+    coins = sorted(funding_by_coin)
+    written = []
+    for name in ("L0", "L1"):
+        if name in config.levels:
+            with _ParquetPart(os.path.join(out_dir, "frames", f"{name}.parquet")) as part:
+                for label, r in rates:
+                    for coin in coins:
+                        part.write(_frame_table(with_rate(funding_by_coin[coin], r).assign(r_label=label)))
+            written.append(part.partial)
+    if executable_by_coin:
+        with _ParquetPart(os.path.join(out_dir, "frames", "L2.parquet")) as part:
+            for label, r in rates:
+                rated = {coin: with_rate(executable_by_coin[coin], r) for coin in coins}
+                for half_spread_bp in config.assumed_half_spreads_bp:
+                    for coin in coins:
+                        part.write(_frame_table(with_assumed_half_spread(rated[coin], half_spread_bp / 1e4).assign(
+                            r_label=label, assumed_half_spread_bp=float(half_spread_bp))))
+        written.append(part.partial)
+    return written
+
+
+def _write_units(out_dir: str, results: Iterable[_UnitResult]) -> tuple[list[str], dict[str, int]]:
+    """Each unit's ladder rows, report hourly rows and trades appended to ladder.parquet, hourly.parquet and
+    trades.csv as the unit arrives, then dropped; returns the .partial paths and the row counts."""
+    counts = {"ladder_rows": 0, "not_run_rows": 0, "report_trades": 0}
+    trades_partial = os.path.join(out_dir, TRADES_FILE) + PARTIAL
+    with (_ParquetPart(os.path.join(out_dir, LADDER_FILE)) as ladder,
+          _ParquetPart(os.path.join(out_dir, HOURLY_FILE), [*HOURLY_COLUMNS, *REPORT_KEY_COLUMNS]) as hourly,
+          open(trades_partial, "w", encoding="utf-8", newline="") as trades):
+        pd.DataFrame(columns=TRADES_CSV_COLUMNS).to_csv(trades, index=False)
+        for unit in results:
+            ladder.write(unit.ladder)
+            counts["ladder_rows"] += unit.ladder.num_rows
+            counts["not_run_rows"] += unit.ladder.num_rows - unit.ladder["not_run_reason"].null_count
+            for frame in unit.hourly:
+                hourly.write(_frame_table(frame))
+            for frame in unit.trades:
+                frame.to_csv(trades, header=False, index=False, columns=TRADES_CSV_COLUMNS)
+                counts["report_trades"] += len(frame)
+    return [ladder.partial, hourly.partial, trades_partial], counts
+
+
+def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderConfig(), *, out_dir: str,
+               source=None, client=None, workers: int | None = None) -> LadderResult:
+    """Run every cell for coins in [start, end), write the report folder out_dir (module docstring) and return its
+    small tables. FileExistsError if out_dir already holds a ladder.parquet.
 
     Reads funding through load_funding (source: None = the database, or an export folder) and collected trades for
-    the L2 spreads; fetches candles, meta and spotMeta read-only from the API. Never writes anywhere.
-    ladder: one row per cell x leverage x period (CELL_COLUMNS + every summarise key + n_closed_at_gap,
-    n_open_at_end, not_run_reason); a cell whose exit target is above its entry threshold, and every leverage above
-    the coin's maxLeverage (or liquidated on entry), has one "full" row per leverage with not_run_reason and no
-    metrics. returns_conditional_on_survival marks rows with liquidated trades (their returns assume survival).
-    hourly / trades: the report cells only (first tier, taker/taker, m 1, target 0; L0 target 0), per notional,
-    with REPORT_KEY_COLUMNS.
-    workers: processes for the (coin, r label) units, default default_workers() (1 = in this process); the result
-    does not depend on it.
+    the L2 spreads; fetches candles, meta and spotMeta read-only from the API. Writes only to out_dir.
+    ladder.parquet (load_ladder): one row per cell x leverage x period (CELL_COLUMNS, METRIC_COLUMNS,
+    not_run_reason); a cell whose exit target is above its entry threshold, and every leverage above the coin's
+    maxLeverage (or liquidated on entry), has one "full" row per leverage with not_run_reason and null metrics.
+    returns_conditional_on_survival marks rows with liquidated trades (their returns assume survival).
+    hourly.parquet / trades.csv: the report cells only (first tier, taker/taker, m 1, target 0; L0 target 0), per
+    notional, with REPORT_KEY_COLUMNS. Rows are in unit order (coins as given, then r labels), whatever `workers`.
+    workers: processes for the (coin, r label) units, default default_workers() (1 = in this process); the files
+    do not depend on it. Memory: each unit's results are written and dropped as they arrive.
     """
+    generated_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    if os.path.exists(os.path.join(out_dir, LADDER_FILE)):
+        raise FileExistsError(f"{out_dir} already holds a report ({LADDER_FILE})")
     client = client or HyperliquidMarketClient(max_retries=2, max_weight_per_min=600, cache=True)
     coins = list(coins)
     # first: validates the pairs (fail fast) and takes the snapshot before the long compute
@@ -373,37 +550,32 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
             units.append(_Unit(coin, label, r, funding_by_coin[coin], executable, executable_bars, coin_extremes,
                                overlap_start, margins[coin], leverage_reasons, config))
     workers = min(workers or default_workers(), len(units))
+    os.makedirs(os.path.join(out_dir, "frames"), exist_ok=True)
     if workers > 1:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            done = list(pool.map(_run_unit, units))
+        with multiprocessing.Pool(workers) as pool:
+            # imap hands out units in order and yields their results in order; the frames are written meanwhile
+            results = pool.imap(_run_unit, units, chunksize=1)
+            partials = _write_frames(out_dir, config, rates, funding_by_coin, executable_by_coin)
+            unit_partials, counts = _write_units(out_dir, results)
     else:
-        done = [_run_unit(unit) for unit in units]
-    out = {name: [item for unit_out in done for item in unit_out[name]] for name in ("ladder", "hourly", "trades")}
+        partials = _write_frames(out_dir, config, rates, funding_by_coin, executable_by_coin)
+        unit_partials, counts = _write_units(out_dir, map(_run_unit, units))
+    for partial in [*partials, *unit_partials]:
+        os.replace(partial, partial.removesuffix(PARTIAL))
+    result = LadderResult(
+        out_dir=out_dir, funding_check=funding_check, regimes=funding_regimes(checked), extremes=extremes,
+        basis=basis, margins=margins, coins=tuple(coins),
+        start=format_utc(start_ms, "%Y-%m-%dT%H:%M:%SZ"), end=format_utc(end_ms, "%Y-%m-%dT%H:%M:%SZ"), **counts)
+    _write_report_files(result, config, generated_at)
+    return result
 
-    frames_out = {}
-    for name in ("L0", "L1"):
-        if name in config.levels:
-            frames_out[name] = pd.concat([with_rate(funding_by_coin[coin], r).assign(r_label=label)
-                                          for label, r in rates for coin in sorted(coins)], ignore_index=True)
-    if executable_by_coin:
-        pieces = []
-        for label, r in rates:
-            rated = {coin: with_rate(executable_by_coin[coin], r) for coin in sorted(coins)}
-            pieces += [with_assumed_half_spread(rated[coin], bp / 1e4).assign(r_label=label, assumed_half_spread_bp=bp)
-                       for bp in config.assumed_half_spreads_bp for coin in sorted(coins)]
-        frames_out["L2"] = pd.concat(pieces, ignore_index=True)
-    ladder = pd.DataFrame(out["ladder"])
-    ladder = ladder[[*CELL_COLUMNS, *[name for name in ladder.columns if name not in CELL_COLUMNS]]]
-    if "not_run_reason" not in ladder:
-        ladder["not_run_reason"] = None
-    return LadderResult(
-        ladder=ladder, trades=_stack(out["trades"], [*TRADE_COLUMNS, "adverse_move"]),
-        hourly=_stack(out["hourly"], HOURLY_COLUMNS), frames=frames_out,
-        funding_check=funding_check,
-        regimes=funding_regimes(checked),
-        extremes=extremes, basis=basis, margins=margins, coins=tuple(coins),
-        start=format_utc(start_ms, "%Y-%m-%dT%H:%M:%SZ"), end=format_utc(end_ms, "%Y-%m-%dT%H:%M:%SZ"),
-    )
+
+def load_ladder(out_dir: str, filters=None, columns: list[str] | None = None) -> pd.DataFrame:
+    """The ladder.parquet of a report folder: every column or `columns`, of the rows passing `filters` (pyarrow
+    filters, e.g. [("coin", "==", "BTC"), ("period", "==", "full")]), read without the rest. Label columns
+    (level, variant, coin, r_label, tier, legs, period, not_run_reason) are categoricals; a metric of a not-run row
+    is NaN (None in returns_conditional_on_survival)."""
+    return pq.read_table(os.path.join(out_dir, LADDER_FILE), columns=columns, filters=filters).to_pandas()
 
 
 def _json_time(value) -> str | None:
@@ -432,40 +604,44 @@ def _first_grid_point(rows: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
 
 
 def _summary(result: LadderResult, config: LadderConfig, generated_at: str) -> dict:
+    """summary.json from the written files, reading per coin only the columns and rows it needs."""
+    out_dir = result.out_dir
     counts = result.funding_check.set_index("coin")
-    trades = result.trades
-    ladder = result.ladder
+    trades = pd.read_csv(os.path.join(out_dir, TRADES_FILE), usecols=["coin", "closed_at_gap", "open_at_end"])
+    levels = [level for level in LEVELS if level in config.levels]
     per_coin = {}
     for coin in result.coins:
+        of_coin = [("coin", "==", coin)]
         coin_trades = trades[trades["coin"] == coin]
-        coin_ladder = ladder[ladder["coin"] == coin]
-        ran_full = coin_ladder[coin_ladder["not_run_reason"].isna() & (coin_ladder["period"] == "full")
-                               & (coin_ladder["leverage"] == config.leverages[0])]
+        risk = load_ladder(out_dir, of_coin, ["bootstrap_dropped_fraction", "n_adverse_unknown"])
+        full = load_ladder(out_dir, [*of_coin, ("period", "==", "full")],
+                           ["leverage", "not_run_reason", "returns_conditional_on_survival", "n_trades",
+                            "n_closed_at_gap", "n_open_at_end"])
+        ran_full = full[full["not_run_reason"].isna() & (full["leverage"] == config.leverages[0])]
         spans = {}
-        for level, frame in result.frames.items():
-            rows = _first_grid_point(frame[frame["coin"] == coin],
-                                     ["r_label", "assumed_half_spread_bp"] if level == "L2" else ["r_label"])
+        spread_assumed_share = None
+        for level in levels:
+            grid_columns = ["r_label", "assumed_half_spread_bp"] if level == "L2" else ["r_label"]
+            rows = _first_grid_point(pd.read_parquet(
+                os.path.join(out_dir, "frames", f"{level}.parquet"), filters=of_coin,
+                columns=["time", "tradable", *grid_columns, *(["spread_assumed"] if level == "L2" else [])]),
+                grid_columns)
             spans[level] = {"first": _json_time(rows["time"].min()), "last": _json_time(rows["time"].max()),
                             "rows": len(rows), "tradable_rows": int(rows["tradable"].sum())}
-        spread_assumed_share = None
-        if "L2" in result.frames:
-            l2 = result.frames["L2"]
-            tradable = l2[(l2["coin"] == coin) & l2["tradable"]]
-            spread_assumed_share = float(tradable["spread_assumed"].mean()) if len(tradable) else None
+            if level == "L2":
+                # spread_assumed is the same at every grid point, so the first one gives the share over all
+                tradable = rows[rows["tradable"]]
+                spread_assumed_share = float(tradable["spread_assumed"].mean()) if len(tradable) else None
         per_coin[coin] = {
             "excluded_hours": {name: int(counts.loc[coin, name]) for name in ("n_missing", "n_legacy", "n_mismatch")},
             "report_cell_trades": {"n_closed_at_gap": int(coin_trades["closed_at_gap"].sum()),
                                    "n_open_at_end": int(coin_trades["open_at_end"].sum())},
-            "grid_trades_full_period": {name: int(ran_full[name].sum()) if name in ran_full else 0
+            "grid_trades_full_period": {name: int(ran_full[name].sum())
                                         for name in ("n_trades", "n_closed_at_gap", "n_open_at_end")},
             "ladder_risk": {
-                "max_bootstrap_dropped_fraction": coin_ladder["bootstrap_dropped_fraction"].max()
-                if "bootstrap_dropped_fraction" in coin_ladder else None,
-                "sum_n_adverse_unknown": int(coin_ladder["n_adverse_unknown"].sum())
-                if "n_adverse_unknown" in coin_ladder else 0,
-                "n_cells_returns_conditional_on_survival": int(
-                    coin_ladder.loc[coin_ladder["period"] == "full", "returns_conditional_on_survival"].eq(True).sum())
-                if "returns_conditional_on_survival" in coin_ladder else 0,
+                "max_bootstrap_dropped_fraction": risk["bootstrap_dropped_fraction"].max(),
+                "sum_n_adverse_unknown": int(risk["n_adverse_unknown"].sum()),
+                "n_cells_returns_conditional_on_survival": int(full["returns_conditional_on_survival"].eq(True).sum()),
             },
             "data_spans": spans,
             "spread_assumed_share_of_l2_tradable_hours": spread_assumed_share,
@@ -503,19 +679,14 @@ def _summary(result: LadderResult, config: LadderConfig, generated_at: str) -> d
     }
 
 
-def write_arb_report(out_dir: str, result: LadderResult, config: LadderConfig, generated_at: str) -> None:
-    """The report folder: ladder.csv, trades.csv, hourly.parquet, funding_check.csv (regimes with the per-coin
-    excluded-hour counts), basis.csv, frames/<level>.parquet and frames/daily_extremes.parquet (the exact inputs),
-    summary.json and DISCLAIMER.txt."""
-    os.makedirs(os.path.join(out_dir, "frames"), exist_ok=True)
-    result.ladder.to_csv(os.path.join(out_dir, "ladder.csv"), index=False)
-    result.trades.to_csv(os.path.join(out_dir, "trades.csv"), index=False)
-    result.hourly.to_parquet(os.path.join(out_dir, "hourly.parquet"), index=False)
+def _write_report_files(result: LadderResult, config: LadderConfig, generated_at: str) -> None:
+    """The small files of the report folder, after the streamed ones are complete: funding_check.csv (regimes with
+    the per-coin excluded-hour counts), basis.csv, frames/daily_extremes.parquet, summary.json (read from the written
+    files) and DISCLAIMER.txt."""
+    out_dir = result.out_dir
     result.regimes.merge(result.funding_check, on="coin", how="left").to_csv(
         os.path.join(out_dir, "funding_check.csv"), index=False)
     result.basis.to_csv(os.path.join(out_dir, "basis.csv"), index=False)
-    for level, frame in result.frames.items():
-        frame.to_parquet(os.path.join(out_dir, "frames", f"{level}.parquet"), index=False)
     result.extremes.to_parquet(os.path.join(out_dir, "frames", "daily_extremes.parquet"), index=False)
     with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as handle:
         json.dump(_json_safe(_summary(result, config, generated_at)), handle, indent=2, allow_nan=False, default=str)
@@ -529,12 +700,11 @@ def run_arb_backtest(args) -> None:
     coins = list(dict.fromkeys([*args.coins, *(THIN_COINS if args.thin else ())]))
     config = LadderConfig(levels=tuple(args.levels), rate_csv=args.rate_csv, allow_short_spot=args.allow_short_spot,
                           borrow_annual=args.borrow_annual_pct / 100)
-    generated_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    result = run_ladder(coins, args.start, args.end, config, source=args.source, workers=args.workers)
-    out_dir = os.path.join(args.out_dir, generated_at)
-    write_arb_report(out_dir, result, config, generated_at)
-    not_run = int(result.ladder["not_run_reason"].notna().sum())
-    print(f"wrote {out_dir}/  {len(result.ladder)} ladder rows ({not_run} not run), {len(result.trades)} report-cell trades")
+    out_dir = os.path.join(args.out_dir, datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+    result = run_ladder(coins, args.start, args.end, config, out_dir=out_dir, source=args.source,
+                        workers=args.workers)
+    print(f"wrote {out_dir}/  {result.ladder_rows} ladder rows ({result.not_run_rows} not run), "
+          f"{result.report_trades} report-cell trades")
 
 
 def add_arb_backtest_parser(subparsers) -> None:
