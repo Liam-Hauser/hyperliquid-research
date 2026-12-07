@@ -31,9 +31,15 @@ def held_positions(delta: np.ndarray, tradable: np.ndarray, entry_threshold: np.
     before the gap ends at the last tradable mark (the caller records it as closed_at_gap).
     """
     n = len(delta)
+    tradable = np.asarray(tradable, dtype=bool)  # a 0/1 int array would index by position
     threshold = np.broadcast_to(np.asarray(entry_threshold, dtype=float), (n,))
     if np.isnan(delta[tradable]).any():
         raise ValueError("delta has NaN on a tradable row")
+    if np.isnan(threshold[tradable]).any():
+        raise ValueError("entry threshold has NaN on a tradable row (it would never enter)")
+    if tradable.any() and params.exit_target >= threshold[tradable].min():
+        # the exit and the entry condition would hold in the same hour: held stays -1 and hides the trade boundary
+        raise ValueError(f"exit_target {params.exit_target} must be below the entry threshold {threshold[tradable].min()}")
     max_hold = params.max_hold_hours
     held = np.zeros(n, dtype=np.int8)
     pos, age = 0, 0

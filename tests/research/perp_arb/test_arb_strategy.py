@@ -75,3 +75,22 @@ def test_nan_delta_on_a_tradable_row_is_an_error():
 def test_unknown_direction_is_an_error():
     with pytest.raises(ValueError, match="directions"):
         StrategyParams(directions="short_spot")
+
+
+def test_exit_target_at_or_above_the_threshold_is_an_error():
+    for target in (THETA, 0.002):
+        with pytest.raises(ValueError, match="exit_target"):
+            run([0.0, 0.003], StrategyParams(exit_target=target))
+    with pytest.raises(ValueError, match="exit_target"):  # the smallest threshold in an array counts
+        run([0.0, 0.003], StrategyParams(exit_target=0.002), threshold=np.array([0.003, 0.001]))
+
+
+def test_nan_threshold_on_a_tradable_row_is_an_error():
+    with pytest.raises(ValueError, match="threshold"):
+        run([0.0, 0.003], threshold=np.array([THETA, np.nan]))
+    assert run([0.0, 0.003, 0.0], tradable=[True, False, True], threshold=np.array([THETA, np.nan, THETA])) == [0, 0, 0]
+
+
+def test_integer_tradable_mask_is_read_as_a_mask():
+    # without coercion delta[[0, 1, 1, 1]] would pick the NaN of the untradable row 0 and raise
+    assert run([float("nan"), 0.003, 0.003, 0.003], tradable=[0, 1, 1, 1]) == [0, 0, -1, -1]
