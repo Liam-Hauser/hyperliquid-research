@@ -1,10 +1,12 @@
 import copy
 from datetime import datetime, timezone
 
+import pandas as pd
 import pytest
 
 from research.perp_arb import pairs
 from research.perp_arb.pairs import (
+    _match_base_token,
     DEFAULT_COINS, DISCOVERY_COLUMNS, SPOT_PAIRS, THIN_COINS, discover_pairs, spot_basis_snapshot, spot_pair_of,
     validate_spot_pairs,
 )
@@ -31,6 +33,11 @@ def test_spot_pairs_table():
     assert spot_pair_of("BTC").pair == "@142"
     with pytest.raises(ValueError, match="no Hyperliquid spot pair"):
         spot_pair_of("xyz:NVDA")
+
+
+def test_curated_wrapped_flags_agree_with_the_matcher():
+    for coin, row in SPOT_PAIRS.items():
+        assert _match_base_token(coin, row.base_token) == ("wrapper" if row.wrapped else "exact", 1), coin
 
 
 def test_validate_spot_pairs():
@@ -98,11 +105,11 @@ def discovery_now(monkeypatch):
 def test_discover_pairs_matches_and_keys_ctx_by_coin(discovery_now):
     client = discovery_client()
     frame = discover_pairs(client).set_index("coin")
-    assert list(frame.index) == ["HYPE", "BTC", "kPEPE"]                       # by spot volume; ETH 10 % off, OLD delisted
+    assert list(frame.index) == ["HYPE", "BTC", "ETH", "kPEPE"]                # by spot volume; OLD delisted
     assert list(frame.reset_index().columns) == DISCOVERY_COLUMNS
     btc, hype, pepe = frame.loc["BTC"], frame.loc["HYPE"], frame.loc["kPEPE"]
     assert (btc["pair"], btc["base_token"], btc["match"], btc["scale"]) == ("@142", "UBTC", "wrapper", 1)
-    assert btc["deviation_bp"] == pytest.approx(5.2462527, abs=1e-6)
+    assert btc["deviation_bp"] == pytest.approx(5.2462527, abs=1e-6) and btc["within_band"]
     assert btc["spot_age_days"] == 765 and btc["first_spot_bar"].value == FIRST_BTC_BAR_MS * 1_000_000
     assert btc["in_curated"] and btc["quote"] == "USDC"
     assert btc["perp_volume_usd_24h"] == 5e8 and btc["spot_volume_usd_24h"] == 1.5e7
@@ -110,8 +117,10 @@ def test_discover_pairs_matches_and_keys_ctx_by_coin(discovery_now):
     assert hype["deviation_bp"] == pytest.approx(1.1980831, abs=1e-6)
     assert (pepe["pair"], pepe["match"], pepe["scale"], pepe["in_curated"]) == ("@300", "k", 1000, False)
     assert pepe["deviation_bp"] == pytest.approx(95.238095, abs=1e-5)
+    eth = frame.loc["ETH"]                                                      # curated, 10 % off: listed, flagged
+    assert eth["in_curated"] and not eth["within_band"] and eth["deviation_bp"] == pytest.approx(1000)
     assert frame["spot_age_days"].drop("BTC").isna().all() and frame["first_spot_bar"].drop("BTC").isna().all()
-    assert [call[2] for call in client.calls if call[0] == "fetch_candles"] == ["@142", "@300", "@107"]
+    assert [call[2] for call in client.calls if call[0] == "fetch_candles"] == ["@142", "@300", "@107", "@151"]
 
 
 def test_discover_pairs_marks_a_non_usdc_quote(discovery_now):
@@ -132,7 +141,25 @@ def test_discover_pairs_lists_every_spot_pair_of_one_perp(discovery_now):
 
 
 def test_discover_pairs_missing_ctx_is_skipped_not_misread(discovery_now):
-    ctxs = [ctx for ctx in DISCOVERY_SPOT_CTXS if ctx["coin"] != "@107"]
+    ctxs = [ctx for ctx in DISCOVERY_SPOT_CTXS if ctx["coin"] != "@300"]
     frame = discover_pairs(discovery_client(spot_ctxs=ctxs))
-    assert list(frame["coin"]) == ["BTC", "kPEPE"]
+    assert list(frame["coin"]) == ["HYPE", "BTC", "ETH"]                       # kPEPE is not curated: dropped
     assert frame.set_index("coin").loc["BTC", "deviation_bp"] == pytest.approx(5.2462527, abs=1e-6)
+
+
+def test_discover_pairs_always_lists_a_curated_pair_outside_the_band(discovery_now):
+    ctxs = [{**ctx, "midPx": "47914.2"} if ctx["coin"] == "@142" else ctx for ctx in DISCOVERY_SPOT_CTXS]   # +2.6 %
+    frame = discover_pairs(discovery_client(spot_ctxs=ctxs)).set_index("coin")
+    assert frame.loc["BTC", "deviation_bp"] == pytest.approx(260, abs=1e-6)
+    assert frame.loc["BTC", "in_curated"] and not frame.loc["BTC", "within_band"]
+    assert frame["within_band"].drop(["BTC", "ETH"]).all()
+
+
+def test_discover_pairs_lists_a_curated_pair_without_a_spot_ctx(discovery_now):
+    ctxs = [ctx for ctx in DISCOVERY_SPOT_CTXS if ctx["coin"] != "@107"]
+    frame = discover_pairs(discovery_client(spot_ctxs=ctxs)).set_index("coin")
+    hype = frame.loc["HYPE"]
+    assert hype["in_curated"] and not hype["within_band"] and hype["pair"] == "@107"
+    assert pd.isna(hype["spot_mid"]) and pd.isna(hype["deviation_bp"]) and pd.isna(hype["spot_volume_usd_24h"])
+    assert list(frame.index[:2]) == ["BTC", "ETH"] and list(frame.index)[-2:] == ["kPEPE", "HYPE"]  # NaN volume sorts last
+    assert frame.loc["BTC", "deviation_bp"] == pytest.approx(5.2462527, abs=1e-6)
