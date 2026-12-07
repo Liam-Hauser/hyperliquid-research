@@ -16,7 +16,7 @@ F_h - F_{h-1} = (S_h - S_{h-1})(1 + p_h) + S_{h-1}(p_h - p_{h-1}), so exactly
 
 which needs no price levels. Long perp is the negative of the market terms. Neglected (second-order) terms:
   * p dS/S: (dS_h/S_a)(p_a - p_h), the hedge ratio drifting with the premium;
-  * dp_h [(S_{h-1} - S_a)/S_a - p_a]: the convergence on the drifted notional;
+  * -dp_h [(S_{h-1} - S_a)/S_a - p_a]: the convergence on the drifted notional;
   * Phi_h [(S_h - S_a)/S_a - p_a] and r_h (S_{h-1} - S_a)/S_a: funding and financing on the drifted notional.
 The published hourly premium is an impact-price average over the hour, taken as the mark of F/S - 1 (an
 assumption, not an identity). At L2 (marks="prices") the convergence is the exact two-leg price change above
@@ -24,8 +24,9 @@ with perp_close / spot_close; funding and financing stay first order (unit notio
 
 Per row h: convergence = q_{h-1}(p_h - p_{h-1}) (L2: q_{h-1}[(F_h - F_{h-1})/F_a - (S_h - S_{h-1})/S_a]);
 funding = -q_h Phi_h; rate = q_h r_8h/8; borrow = -borrow_8h/8 when q_h = +1 (short spot); fee and spread
-= -|q_h - q_{h-1}| per fill. A row whose needed input is missing, or that is not tradable while a trade
+= -|q_h - q_{h-1}| per fill. A row whose needed mark or rate is missing, or that is not tradable while a trade
 closes into it, contributes 0 for that input and is flagged `gap`: the exit mark is the last tradable row's.
+A non-finite cost (fee, half-spread, borrow) is an error, never a silent 0.
 """
 import numpy as np
 import pandas as pd
@@ -59,12 +60,17 @@ def hourly_pnl(frame: pd.DataFrame, held: np.ndarray, fee_per_fill: float, *, ma
 
     fee_per_fill = round_trip_cost / 2 (fees only; half-spreads come from the frame's spot_half_spread and
     perp_half_spread columns when present, else 0). marks: "premium" (L0/L1) or "prices" (L2, perp_close and
-    spot_close columns). ValueError if held is nonzero on a non-tradable row (the strategy forces flat there).
+    spot_close columns). ValueError if held is nonzero on a non-tradable row (the strategy forces flat there),
+    if times are not strictly increasing, or if a cost is not finite where it is charged.
     """
     if marks not in ("premium", "prices"):
         raise ValueError(f"marks must be 'premium' or 'prices', got {marks!r}")
     if frame["coin"].nunique() != 1:
         raise ValueError("hourly_pnl takes one coin's frame")
+    if not (frame["time"].is_monotonic_increasing and frame["time"].is_unique):
+        raise ValueError(f"{frame['coin'].iloc[0]}: frame times must be strictly increasing")
+    if not (np.isfinite(fee_per_fill) and np.isfinite(borrow_8h)):
+        raise ValueError(f"fee_per_fill {fee_per_fill} and borrow_8h {borrow_8h} must be finite")
     held = np.asarray(held)
     if len(held) != len(frame):
         raise ValueError(f"held has {len(held)} rows, the frame {len(frame)}")
@@ -82,10 +88,19 @@ def hourly_pnl(frame: pd.DataFrame, held: np.ndarray, fee_per_fill: float, *, ma
         step = premium - _previous(premium, np.nan)
     else:
         step = _price_step(frame, q, q_prev)
-    half_spread = sum((frame[name].to_numpy(dtype=float) for name in ("spot_half_spread", "perp_half_spread")
-                       if name in frame), np.zeros(len(frame)))
-    # (raw value, rows that need it); a needed NaN is a gap, and a non-tradable row has no mark to exit at
+    spread_columns = [name for name in ("spot_half_spread", "perp_half_spread") if name in frame]
+    if len(spread_columns) == 1:
+        raise ValueError(f"only {spread_columns[0]} is present; give both half-spread columns or neither")
+    half_spread = sum((frame[name].to_numpy(dtype=float) for name in spread_columns), np.zeros(len(frame)))
+    bad_cost = (fills > 0) & ~np.isfinite(half_spread)
+    if bad_cost.any():
+        raise ValueError(f"{frame['coin'].iloc[0]}: non-finite half-spread on a fill row at "
+                         f"{frame['time'].iloc[int(np.argmax(bad_cost))]}")
+    # (raw value, rows that need it); a needed NaN mark or rate is a gap
     raw = {
+        # shortcut: a trade closed at gap row g exits at row g-1's mark, set before the gap was known (mildly
+        # optimistic look-ahead; gaps are rare and closed_at_gap trades are counted), upgrade to the first mark
+        # after the gap if gaps prove common
         "convergence_pnl": (np.where(tradable, q_prev * step, np.nan), q_prev != 0),
         "funding_pnl": (-q * frame["funding_rate"].to_numpy(dtype=float), q != 0),
         "rate_pnl": (q * frame["r_8h"].to_numpy(dtype=float) / 8, q != 0),

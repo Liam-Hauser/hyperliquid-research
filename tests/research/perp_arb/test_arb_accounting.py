@@ -138,3 +138,32 @@ def test_rejects_a_position_on_a_non_tradable_row():
     frame = market_frame([0.001, np.nan, 0.001], [0, np.nan, 0])
     with pytest.raises(ValueError, match="non-tradable"):
         hourly_pnl(frame, np.array([0, -1, 0]), 0.0)
+
+
+@pytest.mark.parametrize("fee, spreads", [
+    (np.nan, {}),
+    (0.001, {"spot_half_spread": [1e-4, np.nan, 1e-4], "perp_half_spread": [5e-5] * 3}),
+])
+def test_non_finite_cost_on_a_fill_row_raises(fee, spreads):
+    """Row 1 is an entry fill; a NaN fee or half-spread there would understate cost, so it is an error."""
+    frame = market_frame([0.001] * 3, [0] * 3, **spreads)
+    with pytest.raises(ValueError, match="finite"):
+        hourly_pnl(frame, np.array([0, -1, -1]), fee)
+
+
+def test_nan_half_spread_on_a_flat_row_is_ignored():
+    frame = market_frame([0.001] * 3, [0] * 3, spot_half_spread=[np.nan, 1e-4, 1e-4], perp_half_spread=[0.0] * 3)
+    hourly = hourly_pnl(frame, np.array([0, -1, -1]), 0.0)
+    assert hourly["spread_pnl"].to_numpy() == pytest.approx([0, -1e-4, 0], abs=1e-15)
+
+
+def test_one_half_spread_column_alone_raises():
+    frame = market_frame([0.001] * 3, [0] * 3, spot_half_spread=[1e-4] * 3)
+    with pytest.raises(ValueError, match="both half-spread columns"):
+        hourly_pnl(frame, np.array([0, -1, -1]), 0.0)
+
+
+def test_unordered_times_raise():
+    frame = market_frame([0.001] * 3, [0] * 3).iloc[[0, 2, 1]].reset_index(drop=True)
+    with pytest.raises(ValueError, match="strictly increasing"):
+        hourly_pnl(frame, np.array([0, -1, -1]), 0.0)
