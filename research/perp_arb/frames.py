@@ -121,10 +121,12 @@ def measured_spreads(coins: Sequence[str], start, end, *, source=None) -> pd.Dat
 
 
 def _measured_half_spread(spreads: pd.DataFrame, names: pd.Series, bar_open: pd.Series) -> np.ndarray:
-    """Half of the measured eq. 22 spread of each row's coin on the UTC day its bar opened; NaN where none."""
+    """Half of the measured eq. 22 spread of each row's coin on the UTC day BEFORE the day its bar opened (the
+    estimate of a day uses all its trades, so it is only known once the day is complete); NaN where none."""
     known = spreads.dropna(subset=["spread"])
+    next_day = known["day"].dt.floor("D").dt.as_unit("ns") + pd.Timedelta(days=1)
     lookup = pd.Series(known["spread"].to_numpy(dtype=float) / 2,
-                       index=pd.MultiIndex.from_arrays([known["coin"], known["day"].dt.floor("D").dt.as_unit("ns")]))
+                       index=pd.MultiIndex.from_arrays([known["coin"], next_day]))
     wanted = pd.MultiIndex.from_arrays([names, bar_open.dt.floor("D").dt.as_unit("ns")])
     return lookup.reindex(wanted).to_numpy()
 
@@ -135,10 +137,13 @@ def executable_frame(funding: pd.DataFrame, client, spreads: pd.DataFrame, assum
     Row h takes the bar that opens at h - 1h and closes at settlement h, so with the one-hour lag the entry mark is
     the close of the bar after the decision. Added columns: perp_open, perp_close, perp_high, perp_low (the
     adverse-move input), spot_close, exec_premium = perp_close / spot_close - 1 (the diagnostic decision signal),
-    spot_half_spread, perp_half_spread (per fill, fractions of price: half the measured eq. 22 spread of the bar's
-    UTC day, else assumed_half_spread) and spread_assumed (True when either leg uses the assumption). A coin's rows
+    spot_half_spread, perp_half_spread (per fill, fractions of price: half the measured eq. 22 spread of the PREVIOUS
+    complete UTC day before the bar's opening day, else assumed_half_spread, so the first collected day is assumed
+    and no row uses trades from its own day) and spread_assumed (True when either leg uses the assumption). A coin's rows
     are trimmed to the span of its perp bars; inside it a row lacking either close keeps NaN prices and is not
     tradable, so a spot pair listed after the perp has no tradable hours before its listing.
+    # shortcut: a window ending near now may join the still-open bar's non-final close; irrelevant for historical
+    runs, upgrade (drop the last bar) when the frame is built live
     """
     if not (np.isfinite(assumed_half_spread) and assumed_half_spread >= 0):
         raise ValueError(f"assumed_half_spread must be finite and >= 0, got {assumed_half_spread}")

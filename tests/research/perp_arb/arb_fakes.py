@@ -82,8 +82,11 @@ def hourly_candles(first_open_ms: int, closes) -> list[dict]:
             for k, close in enumerate(closes)]
 
 
-def trade_rows(coin: str, times, px, sides, replay=None) -> pd.DataFrame:
-    """A load_trades-shaped frame (the columns the spread estimator reads): time (UTC), coin, side, px, sz, replay."""
-    return pd.DataFrame({"time": pd.to_datetime(list(times), utc=True), "coin": coin, "side": list(sides),
-                         "px": list(map(float, px)), "sz": 1.0,
-                         "replay": [False] * len(px) if replay is None else list(replay)})
+def trade_rows(coin: str, times, px, sides, replay=None, connection_id=None) -> pd.DataFrame:
+    """A load_trades-shaped frame (the columns the spread estimator reads): time (UTC), coin, tid, side, px, sz,
+    replay, connection_id (one connection, 1, unless given)."""
+    n = len(px)
+    return pd.DataFrame({"time": pd.to_datetime(list(times), utc=True), "coin": coin, "tid": range(n),
+                         "side": list(sides), "px": list(map(float, px)), "sz": 1.0,
+                         "replay": [False] * n if replay is None else list(replay),
+                         "connection_id": [1] * n if connection_id is None else list(connection_id)})

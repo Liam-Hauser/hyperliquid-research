@@ -58,6 +58,24 @@ def test_effective_spread_per_coin_and_day():
     assert result["spread"].iloc[0] == pytest.approx(2 * np.log(1.1))
 
 
+def test_effective_spread_never_pairs_trades_across_connections():
+    trades = trade_rows("BTC", [f"2025-01-01 00:00:0{k}" for k in range(6)], [100, 101, 100, 200, 201, 200], "BBABBA",
+                        connection_id=[1, 1, 1, 2, 2, 2])
+    row = daily_effective_spread(trades).iloc[0]
+    # pairs (100->101, B), (101->100, A), (200->201, B), (201->200, A); the 100->200 jump is not a pair
+    assert row["spread"] == pytest.approx(np.log(1.01) + np.log(201 / 200))
+    assert row["tick_floor"] == pytest.approx(1 / (902 / 6))
+    assert not row["floored"] and row["n_trades"] == 6
+    only_cross = trade_rows("BTC", [f"2025-01-01 00:00:0{k}" for k in range(4)], [100, 101, 200, 201], "BABA",
+                            connection_id=[1, 1, 2, 3])
+    assert np.isnan(daily_effective_spread(only_cross).iloc[0]["spread"])  # one valid pair left: Var(q) = 0
+
+
+def test_effective_spread_orders_ties_by_trade_id():
+    trades = trade_rows("BTC", [f"{DAY} 00:00:00"] * 5, [100, 101, 100, 101, 100], "BBABA").iloc[::-1]
+    assert daily_effective_spread(trades).iloc[0]["spread"] == pytest.approx(2 * np.log(1.01))
+
+
 def test_effective_spread_rejects_unknown_side():
     with pytest.raises(ValueError, match="side"):
         daily_effective_spread(one_day([100, 101, 100], "BXA"))

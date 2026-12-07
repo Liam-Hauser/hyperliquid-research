@@ -164,24 +164,30 @@ def test_executable_frame_aligns_bar_after_decision():
     assert {call[1:3] for call in client.calls if call[0] == "fetch_candles"} == {("", "BTC"), ("", "@142")}
 
 
-def test_executable_frame_spread_fallback():
-    funding = market_frame([0.0003] * 30, [RATE] * 30)
-    client = exec_client([100] * 29, [100] * 29)
-    spreads = spreads_frame([["BTC", "2025-01-01", 0.0004], ["@142", "2025-01-01", 0.0002]])
+def test_executable_frame_uses_the_previous_days_spread():
+    funding = market_frame([0.0003] * 54, [RATE] * 54)
+    client = exec_client([100] * 53, [100] * 53)
+    # day 1 is measured, and so is day 2 (with other values): no row may use the spread of its own day
+    spreads = spreads_frame([["BTC", "2025-01-01", 0.0004], ["@142", "2025-01-01", 0.0002],
+                             ["BTC", "2025-01-02", 0.0100], ["@142", "2025-01-02", 0.0100]])
     frame = executable_frame(funding, client, spreads, 0.0001)
     # a fill at settlement h trades inside the bar [h - 1h, h), so 2025-01-02 00:00 still belongs to day 1
     day_one = frame["time"] <= pd.Timestamp("2025-01-02 00:00", tz="UTC")
-    assert day_one.sum() == 24 and (~day_one).sum() == 5
-    assert (frame.loc[day_one, "perp_half_spread"] == 0.0002).all()
-    assert (frame.loc[day_one, "spot_half_spread"] == 0.0001).all()
-    assert not frame.loc[day_one, "spread_assumed"].any()
-    assert (frame.loc[~day_one, ["perp_half_spread", "spot_half_spread"]] == 0.0001).all().all()
-    assert frame.loc[~day_one, "spread_assumed"].all()
+    day_two = (~day_one) & (frame["time"] <= pd.Timestamp("2025-01-03 00:00", tz="UTC"))
+    day_three = frame["time"] > pd.Timestamp("2025-01-03 00:00", tz="UTC")
+    assert (day_one.sum(), day_two.sum(), day_three.sum()) == (24, 24, 5)
+    assert (frame.loc[day_one, ["perp_half_spread", "spot_half_spread"]] == 0.0001).all().all()   # nothing known yet
+    assert frame.loc[day_one, "spread_assumed"].all()
+    assert (frame.loc[day_two, "perp_half_spread"] == 0.0002).all()
+    assert (frame.loc[day_two, "spot_half_spread"] == 0.0001).all()
+    assert not frame.loc[day_two, "spread_assumed"].any()
+    assert (frame.loc[day_three, ["perp_half_spread", "spot_half_spread"]] == 0.0050).all().all()
+    assert not frame.loc[day_three, "spread_assumed"].any()
 
 
 def test_executable_frame_one_leg_measured_is_still_labelled_assumed():
     funding = market_frame([0.0003] * 3, [RATE] * 3)
-    spreads = spreads_frame([["BTC", "2025-01-01", 0.0004], ["@142", "2025-01-01", np.nan]])
+    spreads = spreads_frame([["BTC", "2024-12-31", 0.0004], ["@142", "2024-12-31", np.nan]])
     frame = executable_frame(funding, exec_client([100, 100], [100, 100]), spreads, 0.0003)
     assert (frame["perp_half_spread"] == 0.0002).all() and (frame["spot_half_spread"] == 0.0003).all()
     assert frame["spread_assumed"].all()
