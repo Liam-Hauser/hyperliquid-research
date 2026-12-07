@@ -16,7 +16,8 @@ thrashed for over an hour without finishing. Cause, from the code and measuremen
 ## Goals (budgets, measured on the live 5-coin x 31k-hour default grid, all levels)
 - Peak memory: parent <= 0.5 GB working set, each worker <= 0.5 GB, independent of grid size (more r labels,
   tiers or spreads add rows on disk, not memory).
-- Wall time: <= 10 min with `--workers 2` (stretch 5 min).
+- Wall time: <= 10 min with `--workers 2` as the floor; owner asked for "as fast as it can": after the structural
+  fixes, profile-driven passes continue until no function's own time is > 10 % of the run or a pass gains < 10 %.
 - Zero repeated API calls: candles once per (coin, leg).
 - Same numbers: ladder and trades equal to the pinned goldens at rtol 1e-12, except the HAC-derived columns
   (`sharpe_se`, `ann_vol_lr`, `sharpe_lr`) at rtol 1e-9 if their summation changes (see decisions).
