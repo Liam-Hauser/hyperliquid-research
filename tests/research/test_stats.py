@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from research.stats import (block_bootstrap_sharpe_ci, bootstrap_ci_median, default_block_length,
-                            default_hac_lags, hac_sharpe, hit_rate, median, paired_differences,
+                            default_hac_lags, hac_sharpe, hit_rate, long_run_variance, median, paired_differences,
                             percentile, sign_persistence, unranked_reason)
 
 
@@ -110,6 +110,15 @@ def test_hac_sharpe_negative_autocorrelation_shrinks_se():
     assert (no_lag.sharpe, no_lag.se) == (pytest.approx(0.0, abs=1e-12), pytest.approx(0.5, rel=1e-9))
     assert one_lag.se == pytest.approx(0.25, rel=1e-9)
     assert one_lag.lags == 1
+
+
+def test_long_run_variance_bartlett_by_hand():
+    # demeaned [1, -1, 1, -1]: gamma_0 = 1, gamma_1 = -3/4, gamma_2 = 2/4
+    xs = np.array([2., 0, 2, 0])
+    assert long_run_variance(xs, 0) == pytest.approx(1.0, rel=1e-12)
+    assert long_run_variance(xs, 1) == pytest.approx(1 + 2 * 0.5 * -0.75, rel=1e-12)            # 0.25
+    assert long_run_variance(xs, 2) == pytest.approx(1 + 2 * (2 / 3) * -0.75 + 2 * (1 / 3) * 0.5, rel=1e-12)
+    assert math.isnan(long_run_variance(np.array([]), 1))
 
 
 def test_hac_sharpe_default_lags_are_reported():

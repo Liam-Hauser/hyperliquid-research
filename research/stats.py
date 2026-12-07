@@ -1,6 +1,6 @@
 """Pure statistics helpers: medians, bootstrap intervals, hit rate, sign
-persistence, paired excess over a placebo, the ranking eligibility rule, HAC Sharpe
-and a moving-block bootstrap Sharpe interval."""
+persistence, paired excess over a placebo, the ranking eligibility rule, the Bartlett long-run variance,
+HAC Sharpe and a moving-block bootstrap Sharpe interval."""
 
 from __future__ import annotations
 
@@ -89,6 +89,27 @@ def default_block_length(n: int) -> int:
     return max(1, round(n ** (1 / 3)))
 
 
+def _bartlett_sum(centered: np.ndarray, lags: int) -> float:
+    """n times the Bartlett long-run variance of an already demeaned series: sum_t c_t^2 + 2 sum_{j=1..lags}
+    (1 - j/(lags+1)) sum_t c_t c_{t-j}."""
+    # einsum, not BLAS dot: measured ~6x faster on 31k-row series (no BLAS thread dispatch per call)
+    total = float(np.einsum("i,i->", centered, centered))
+    for j in range(1, min(lags, len(centered) - 1) + 1):
+        total += 2 * (1 - j / (lags + 1)) * float(np.einsum("i,i->", centered[j:], centered[:-j]))
+    return total
+
+
+def long_run_variance(xs: np.ndarray, lags: int) -> float:
+    """Newey-West (Bartlett-weighted) long-run variance of xs around its mean,
+    gamma_0 + 2 sum_{j=1..lags} (1 - j/(lags+1)) gamma_j with gamma_j = (1/n) sum_{t>=j} (x_t - mu)(x_{t-j} - mu):
+    n Var(mean) under serial dependence (sigma^2 (1 + phi)/(1 - phi) for an AR(1) as lags grow). Never negative
+    (Bartlett weights keep it positive semi-definite); nan for an empty series."""
+    xs = np.asarray(xs, dtype=float)
+    if len(xs) == 0:
+        return math.nan
+    return _bartlett_sum(xs - xs.mean(), lags) / len(xs)
+
+
 def hac_sharpe(xs: np.ndarray, lags: int | None = None, periods_per_year: float = 1.0) -> SharpeEstimate:
     """Sharpe ratio SR = mu / sigma (population moments) with a HAC standard error.
 
@@ -110,13 +131,9 @@ def hac_sharpe(xs: np.ndarray, lags: int | None = None, periods_per_year: float 
     centered = xs - mu
     sigma2 = float(np.mean(centered**2))
     sigma = math.sqrt(sigma2)
-    # g' Omega g is the Bartlett long-run variance of the scalar series w_t = g' u_t (one dot product per lag);
-    # einsum, not BLAS dot: measured ~6x faster on 31k-row series (no BLAS thread dispatch per call)
+    # g' Omega g is the Bartlett long-run variance of the scalar series w_t = g' u_t (mean zero by construction)
     w = centered / sigma - mu / (2 * sigma**3) * (centered**2 - sigma2)
-    long_run = float(np.einsum("i,i->", w, w))
-    for j in range(1, min(lags, n - 1) + 1):
-        long_run += 2 * (1 - j / (lags + 1)) * float(np.einsum("i,i->", w[j:], w[:-j]))
-    variance = max(long_run / n / n, 0.0)
+    variance = max(_bartlett_sum(w, lags) / n / n, 0.0)
     scale = math.sqrt(periods_per_year)
     return SharpeEstimate(float(mu) / sigma * scale, math.sqrt(variance) * scale, lags)
 
