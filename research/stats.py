@@ -121,19 +121,21 @@ def hac_sharpe(xs: np.ndarray, lags: int | None = None, periods_per_year: float 
 
 
 def block_bootstrap_sharpe_ci(xs: np.ndarray, block_length: int, b: int = 500, seed: int = 12345,
-                              alpha: float = 0.05, periods_per_year: float = 1.0) -> tuple[float, float]:
+                              alpha: float = 0.05, periods_per_year: float = 1.0) -> tuple[float, float, int]:
     """Percentile confidence interval for the Sharpe ratio from a moving-block bootstrap
     (Kuensch 1989): each of b resamples concatenates n // block_length blocks of consecutive
     observations, starting anywhere in 0..n-block_length (non-circular), so serial dependence
     inside a block is preserved. Per-start block sums of x and x^2 make a resample O(n / block_length).
-    Deterministic for a fixed seed. A flat series gives (nan, nan).
+    Deterministic for a fixed seed. Returns (low, high, n_dropped): n_dropped of the b resamples had no Sharpe
+    ratio (zero variance) and are left out, so a large n_dropped makes the interval conditional on the rest.
+    A flat series gives (nan, nan, b).
     """
     xs = np.asarray(xs, dtype=float)
     n = len(xs)
     if not 1 <= block_length <= n:
         raise ValueError(f"block_length must be in 1..{n}, got {block_length}")
     if np.ptp(xs) == 0:
-        return math.nan, math.nan
+        return math.nan, math.nan, b
     cum1 = np.concatenate([[0.0], np.cumsum(xs)])
     cum2 = np.concatenate([[0.0], np.cumsum(xs**2)])
     block_sum_x = cum1[block_length:] - cum1[:-block_length]
@@ -145,10 +147,10 @@ def block_bootstrap_sharpe_ci(xs: np.ndarray, block_length: int, b: int = 500, s
     mean_sq = block_sum_x2[starts].sum(axis=1) / m
     variance = mean_sq - mean**2
     # A resample of identical blocks has zero variance up to rounding; it has no Sharpe ratio.
-    # shortcut: such degenerate resamples are dropped, not counted; fine while rare, revisit for very short series
     ok = variance > 1e-12 * mean_sq
     sharpe = mean[ok] / np.sqrt(variance[ok]) * math.sqrt(periods_per_year)
+    n_dropped = b - len(sharpe)
     if len(sharpe) == 0:
-        return math.nan, math.nan
+        return math.nan, math.nan, n_dropped
     lo, hi = np.quantile(sharpe, [alpha / 2, 1 - alpha / 2])
-    return float(lo), float(hi)
+    return float(lo), float(hi), n_dropped

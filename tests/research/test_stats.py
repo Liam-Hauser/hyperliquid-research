@@ -140,7 +140,8 @@ def test_default_block_length():
 
 
 def test_block_bootstrap_single_block_collapses():
-    lo, hi = block_bootstrap_sharpe_ci(np.array([0., 0, 0, 4]), block_length=4)
+    lo, hi, n_dropped = block_bootstrap_sharpe_ci(np.array([0., 0, 0, 4]), block_length=4)
+    assert n_dropped == 0
     assert lo == pytest.approx(1 / math.sqrt(3), rel=1e-9)
     assert hi == pytest.approx(1 / math.sqrt(3), rel=1e-9)
 
@@ -154,8 +155,8 @@ def test_block_bootstrap_deterministic_and_ordered():
 
 def test_block_bootstrap_annualises():
     xs = np.random.default_rng(1).normal(0.1, 1, 200)
-    lo, hi = block_bootstrap_sharpe_ci(xs, block_length=5)
-    lo4, hi4 = block_bootstrap_sharpe_ci(xs, block_length=5, periods_per_year=4)
+    lo, hi, _ = block_bootstrap_sharpe_ci(xs, block_length=5)
+    lo4, hi4, _ = block_bootstrap_sharpe_ci(xs, block_length=5, periods_per_year=4)
     assert (lo4, hi4) == (pytest.approx(2 * lo, rel=1e-9), pytest.approx(2 * hi, rel=1e-9))
 
 
@@ -167,5 +168,16 @@ def test_block_bootstrap_rejects_bad_block_length():
 
 
 def test_block_bootstrap_flat_series_is_nan():
-    lo, hi = block_bootstrap_sharpe_ci(np.zeros(10), block_length=2)
+    lo, hi, n_dropped = block_bootstrap_sharpe_ci(np.zeros(10), block_length=2, b=50)
     assert math.isnan(lo) and math.isnan(hi)
+    assert n_dropped == 50
+
+
+def test_block_bootstrap_counts_degenerate_resamples():
+    # one nonzero block start in five: a resample of two blocks is flat unless it draws that start at least once
+    xs = np.array([0., 0, 0, 0, 0, 0, 0, 4])
+    lo, hi, n_dropped = block_bootstrap_sharpe_ci(xs, block_length=4, b=500)
+    assert 0.64 * 500 - 50 < n_dropped < 0.64 * 500 + 50
+    assert math.isfinite(lo) and math.isfinite(hi)
+    ordinary = np.random.default_rng(1).normal(0.1, 1, 200)
+    assert block_bootstrap_sharpe_ci(ordinary, block_length=5)[2] == 0

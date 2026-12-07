@@ -1,0 +1,158 @@
+"""Metrics of one coin's hourly P&L as returns on capital: annualised return and volatility, HAC Sharpe with a
+block-bootstrap interval, drawdown, trade statistics, liquidation risk, dollar columns, and the period masks
+(full, in/out of sample, per year, per Phi regime, overlap).
+
+Capital per unit perp notional is 1 + 1/L (the spot leg's notional plus the perp margin 1/L). Dollar P&L is
+additive in the returns: a fixed capital, no reinvestment.
+"""
+import math
+
+import numpy as np
+import pandas as pd
+
+from research.perp_arb.accounting import COMPONENTS
+from research.stats import block_bootstrap_sharpe_ci, default_block_length, default_hac_lags, hac_sharpe, percentile
+
+HOURS_PER_YEAR = 8760
+SPLIT_DATE = "2025-06-01"
+CAPITALS_USD = (1_000, 10_000)
+BOOTSTRAP_RESAMPLES = 500
+# Hyperliquid rejects orders below $10: the example error "Order must have minimum value of $10." under "Place an
+# order" in https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint (read 2026-12-07)
+MIN_ORDER_NOTIONAL_USD = 10.0
+
+
+def capital_returns(hourly: pd.DataFrame, leverage: float) -> pd.Series:
+    """Excess return on capital per hour, indexed by time.
+
+    The perp margin earns nothing on Hyperliquid, so it also costs r: (total - |held| r_8h / 8 / L) / (1 + 1/L).
+    Applied to every row: an exit row has held 0 but carries the exit convergence and fee, and rows flat before
+    and after are exactly 0.
+    """
+    margin_cost = hourly["held"].abs().to_numpy(dtype=float) * hourly["r_8h"].to_numpy() / 8 / leverage
+    values = (hourly["total"].to_numpy() - margin_cost) / (1 + 1 / leverage)
+    return pd.Series(values, index=pd.DatetimeIndex(hourly["time"]))
+
+
+def liquidation_distance(leverage: float, maintenance_margin: float, perp_side: int) -> float:
+    """Adverse move of the perp price that liquidates an isolated perp leg with margin N/L: a short (-1) is
+    liquidated at (1/L - m)/(1 + m), a long (+1) at (1/L - m)/(1 - m)."""
+    if perp_side not in (-1, 1):
+        raise ValueError(f"perp_side must be -1 or +1, got {perp_side}")
+    denominator = 1 + maintenance_margin if perp_side == -1 else 1 - maintenance_margin
+    return (1 / leverage - maintenance_margin) / denominator
+
+
+def worst_adverse_moves(trades: pd.DataFrame, extremes: pd.DataFrame) -> pd.Series:
+    """Per trade (same index), the worst move against the perp leg: short max(high)/open_first - 1, long
+    1 - min(low)/open_first, over the bars overlapping [entry_time, exit_time or the last bar].
+
+    extremes: time (bar open, sorted), open, high, low, and coin when it holds several coins. A bar lasts until
+    the next bar's open. NaN for a trade that starts before the first bar.
+    # shortcut: reference = the first bar's open, not the entry price; upgrade at L3 (collected BBO)
+    """
+    moves = pd.Series(np.nan, index=trades.index, name="adverse_move")
+    for coin, coin_trades in trades.groupby("coin", sort=False):
+        bars = extremes[extremes["coin"] == coin] if "coin" in extremes else extremes
+        if bars.empty:
+            continue
+        times = pd.DatetimeIndex(bars["time"])
+        first = times.searchsorted(pd.DatetimeIndex(coin_trades["entry_time"]), side="right") - 1
+        exit_time = coin_trades["exit_time"]
+        last = times.searchsorted(pd.DatetimeIndex(exit_time.fillna(coin_trades["entry_time"])), side="right") - 1
+        last = np.where(exit_time.isna().to_numpy(), len(times) - 1, last)
+        covered = (first >= 0) & (last >= first)
+        first, last = first[covered], last[covered]
+        # reduceat over [first, last + 1) pairs; the dummy trailing element keeps last + 1 a valid index
+        edges = np.column_stack([first, last + 1]).ravel()
+        high = np.append(bars["high"].to_numpy(dtype=float), -np.inf)
+        low = np.append(bars["low"].to_numpy(dtype=float), np.inf)
+        highest = np.maximum.reduceat(high, edges)[::2]
+        lowest = np.minimum.reduceat(low, edges)[::2]
+        open_first = bars["open"].to_numpy(dtype=float)[first]
+        short = coin_trades["perp_side"].to_numpy()[covered] == -1
+        moves[coin_trades.index[covered]] = np.where(short, highest / open_first - 1, 1 - lowest / open_first)
+    return moves
+
+
+def period_masks(times: pd.DatetimeIndex, regime_id: np.ndarray, overlap_start=None) -> dict[str, np.ndarray]:
+    """Boolean row masks: "full", "in_sample" (< SPLIT_DATE), "out_of_sample", "year_YYYY" and "regime_N" for every
+    year and Phi regime present, and "overlap" (>= overlap_start) when given. times are UTC."""
+    split = pd.Timestamp(SPLIT_DATE, tz="UTC")
+    masks = {"full": np.ones(len(times), dtype=bool), "in_sample": np.asarray(times < split),
+             "out_of_sample": np.asarray(times >= split)}
+    for year in np.unique(times.year):
+        masks[f"year_{year}"] = np.asarray(times.year == year)
+    for regime in np.unique(regime_id):
+        masks[f"regime_{regime}"] = np.asarray(regime_id) == regime
+    if overlap_start is not None:
+        masks["overlap"] = np.asarray(times >= overlap_start)
+    return masks
+
+
+def leg_notional_usd(capital_usd: float, leverage: float) -> float:
+    """Notional of each leg that capital supports: spot N + perp margin N/L = C."""
+    return capital_usd * leverage / (1 + leverage)
+
+
+def _trade_returns(returns: pd.Series, trades: pd.DataFrame) -> np.ndarray:
+    """Each trade's capital return: the sum over its rows entry..exit (an open trade runs to the last row)."""
+    cumulative = np.concatenate([[0.0], np.cumsum(returns.to_numpy())])
+    first = returns.index.searchsorted(pd.DatetimeIndex(trades["entry_time"]), side="left")
+    still_open = trades["exit_time"].isna().to_numpy()
+    last = returns.index.searchsorted(pd.DatetimeIndex(trades["exit_time"].fillna(trades["entry_time"])), side="right")
+    return cumulative[np.where(still_open, len(returns), last)] - cumulative[first]
+
+
+def summarise(returns: pd.Series, hourly: pd.DataFrame, trades: pd.DataFrame, *, leverage: float,
+              maintenance_margin: float, adverse: pd.Series, bootstrap: bool) -> dict:
+    """One period's metrics. returns/hourly are the period's rows, trades the trades to count (the caller picks
+    them), adverse their worst adverse moves (index-aligned with trades). The six component sums are per unit
+    perp notional (not on capital). Sharpe is annualised; a period of fewer than 2 rows, or a flat one, has NaN
+    Sharpe/SE/CI. bootstrap_dropped_fraction: share of bootstrap resamples without a Sharpe ratio (zero
+    variance), left out of the interval; NaN unless bootstrap ran."""
+    values = returns.to_numpy(dtype=float)
+    n = len(values)
+    n_trades = len(trades)
+    hold_hours = trades["hours"].to_numpy(dtype=float)
+    mean_hold = float(hold_hours.mean()) if n_trades else math.nan
+    typical_hold = mean_hold if n_trades else 0.0
+    hac_lags = max(0, min(n - 1, max(default_hac_lags(n), math.ceil(typical_hold))))
+    block_length = min(n, max(default_block_length(n), math.ceil(2 * typical_hold)))
+    sharpe = se = ci_low = ci_high = dropped_fraction = math.nan
+    if n >= 2:
+        estimate = hac_sharpe(values, hac_lags, HOURS_PER_YEAR)
+        sharpe, se = estimate.sharpe, estimate.se
+        if bootstrap:
+            ci_low, ci_high, n_dropped = block_bootstrap_sharpe_ci(values, block_length, BOOTSTRAP_RESAMPLES,
+                                                                       periods_per_year=HOURS_PER_YEAR)
+            dropped_fraction = n_dropped / BOOTSTRAP_RESAMPLES
+    cumulative = np.concatenate([[0.0], np.cumsum(values)])
+    mean_return = float(values.mean()) if n else math.nan
+    short_distance = liquidation_distance(leverage, maintenance_margin, -1)
+    distance = np.where(trades["perp_side"].to_numpy() == -1, short_distance,
+                        liquidation_distance(leverage, maintenance_margin, 1))
+    adverse_moves = adverse.to_numpy(dtype=float)
+    out = {
+        "ann_return": mean_return * HOURS_PER_YEAR,
+        "ann_vol": float(values.std()) * math.sqrt(HOURS_PER_YEAR) if n else math.nan,
+        "sharpe": sharpe, "sharpe_se": se, "sharpe_ci_low": ci_low, "sharpe_ci_high": ci_high,
+        "bootstrap_dropped_fraction": dropped_fraction, "hac_lags": hac_lags, "block_length": block_length,
+        "max_drawdown": float((np.maximum.accumulate(cumulative) - cumulative).max()),
+        "n_trades": n_trades, "mean_hold_hours": mean_hold,
+        "p90_hold_hours": percentile(list(hold_hours), 90) if n_trades else math.nan,
+        "longest_hold_hours": float(hold_hours.max()) if n_trades else math.nan,
+        "worst_trade": float(_trade_returns(returns, trades).min()) if n_trades else 0.0,
+        "time_in_trade": float((hourly["held"] != 0).mean()) if n else math.nan,
+        **{name: float(hourly[name].sum()) for name in COMPONENTS},
+        "liquidation_distance": short_distance,
+        "worst_adverse_move": float(adverse.max()) if n_trades else 0.0,
+        "n_liquidated": int((adverse_moves > distance).sum()),
+    }
+    for capital in CAPITALS_USD:
+        label = f"{capital // 1000}k"
+        out[f"pnl_usd_{label}"] = float(values.sum()) * capital
+        out[f"ann_pnl_usd_{label}"] = mean_return * HOURS_PER_YEAR * capital
+    out["leg_notional_usd_1k"] = leg_notional_usd(CAPITALS_USD[0], leverage)
+    out["meets_min_order_1k"] = bool(out["leg_notional_usd_1k"] >= MIN_ORDER_NOTIONAL_USD)
+    return out

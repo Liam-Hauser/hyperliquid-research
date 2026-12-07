@@ -63,3 +63,13 @@ def market_frame(premiums, funding_rates, *, r_8h=0.0, tradable=None, coin="BTC"
     return pd.DataFrame({"time": times, "coin": coin, "premium": premium, "funding_rate": funding_rate,
                          "fits": tradable, "regime_id": 0, "r_8h": float(r_8h), "tradable": tradable,
                          **{name: pd.Series(values, dtype=float) for name, values in extra_columns.items()}})
+
+
+def hourly_rows(totals, held=None, *, r_8h=0.0, start="2025-01-01", coin="BTC") -> pd.DataFrame:
+    """An accounting.HOURLY_COLUMNS-shaped frame for one coin; every P&L component is 0 except `total`."""
+    n = len(totals)
+    held = [0] * n if held is None else held
+    times = pd.date_range(pd.Timestamp(start, tz="UTC"), periods=n, freq="h")
+    zeros = {name: 0.0 for name in ("convergence_pnl", "funding_pnl", "rate_pnl", "borrow_pnl", "fee_pnl", "spread_pnl")}
+    return pd.DataFrame({"time": times, "coin": coin, "held": pd.Series(held, dtype="int8"), "r_8h": float(r_8h),
+                         **zeros, "total": pd.Series(totals, dtype=float), "gap": False})
