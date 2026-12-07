@@ -22,6 +22,18 @@ thrashed for over an hour without finishing. Cause, from the code and measuremen
 - Same numbers: ladder and trades equal to the pinned goldens at rtol 1e-12, except the HAC-derived columns
   (`sharpe_se`, `ann_vol_lr`, `sharpe_lr`) at rtol 1e-9 if their summation changes (see decisions).
 
+## Memory rules (owner: "memory efficient like the collector, production grade")
+Like the collector's writer: bounded buffers, stream to disk, never hold the whole dataset.
+- Memory is O(one unit's arrays), not O(grid): a unit's results are flushed (Arrow table -> Parquet row group) and
+  dropped before the next is taken; at most `workers` unit results are in flight.
+- Compact dtypes: positions int8, row/cell/key indices int32, times int64 epoch ms in the hot path (no
+  `DatetimeIndex` per call), label columns dictionary-encoded (one copy of each string), booleans as bool.
+- Values stay float64 (money and statistics: no float32 precision loss).
+- No silent copies: views/slices over the unit's arrays; no `DataFrame.assign` / `concat` per cell; caches hold only
+  small arrays (the `_block_starts` lru_cache is bounded and its size reported in the memory test).
+- Verified, not assumed: the tracemalloc ratio test (grid 4x -> peak < 1.5x) in the default suite, and per-process
+  peak working set measured on the live full grid.
+
 ## Non-goals
 No change to the strategy, accounting, metrics definitions, grid defaults or CLI flags (beyond output formats
 below). No new dependencies at runtime.
