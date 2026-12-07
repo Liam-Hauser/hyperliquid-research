@@ -20,27 +20,15 @@ from research.perp_arb.fees import FEE_TIERS, FeeTier
 from research.perp_arb.frames import UNKNOWN_COIN_PREFIX
 from research.perp_arb.funding_function import funding_rate_hourly
 from research.perp_arb.ladder import LadderConfig, run_ladder, write_arb_report
-from arb_fakes import FakeClient, candle, funding_frame_rows, hourly_candles
+from arb_fakes import (
+    DAY0_MS, HOUR_MS, SPOT_META, fake_client, funding_frame_rows, hourly_candles, synthetic_btc_client,
+)
 
 PREMIUMS = [0.0013, 0.0043, 0.0033, 0.0018, 0.0012, 0.0013]
 RATES = [0.0001, 0.000475, 0.00035, 0.0001625, 0.0000875, 0.0001]
-DAY0_MS = 1_735_689_600_000     # 2025-01-01 00:00 UTC
-HOUR_MS = 3_600_000
-SPOT_META = {"tokens": [{"index": 0, "name": "USDC"}, {"index": 197, "name": "UBTC"}],
-             "universe": [{"name": "@142", "tokens": [197, 0], "index": 142}]}
 TIER = FeeTier("t", perp_taker=0.0003, perp_maker=0.0, spot_taker=0.0007, spot_maker=0.0)
 L1_CONFIG = LadderConfig(levels=("L1",), rates_annual=(("x", 0.876),), tiers=(TIER,), legs=("taker/taker",),
                          threshold_multiples=(1.0,), exit_targets=(0.0,), leverages=(2,))
-
-
-def fake_client(hourly_perp=None, hourly_spot=None):
-    candles = {("BTC", "1d"): [candle(DAY0_MS, 100, 103, 98, 101)]}
-    if hourly_perp is not None:
-        candles[("BTC", "1h")] = hourly_perp
-        candles[("@142", "1h")] = hourly_spot
-    return FakeClient(meta={"universe": [{"name": "BTC", "maxLeverage": 40}]},
-                      spot_meta_and_ctxs=[SPOT_META, [{"coin": "@142", "midPx": "100.1", "markPx": "100.0"}]],
-                      perp_ctxs=[{"oraclePx": "100.0"}], candles=candles)
 
 
 @pytest.fixture
@@ -271,25 +259,7 @@ def golden_run(monkeypatch, config=GOLDEN_CONFIG, workers=None) -> "ladder.Ladde
     """300 synthetic hours across the 2025-06-01 split with one Phi-mismatch hour (3 regimes) and one missing hour;
     the full ladder (L0, L1, L2) on a reduced grid."""
     n, start = 300, pd.Timestamp("2025-05-20", tz="UTC")
-    rng = np.random.default_rng(7)
-    premium = np.empty(n)
-    premium[0] = 1e-4
-    for t in range(1, n):
-        premium[t] = 1e-4 + 0.9 * (premium[t - 1] - 1e-4) + rng.normal(0, 6e-4)
-    premium = np.round(premium, 7)
-    rates = funding_rate_hourly(premium)
-    rates[150] += 1e-6
-    records = funding_frame_rows("BTC", start, premium, rates).drop(index=200).reset_index(drop=True)
-    monkeypatch.setattr(frames, "load_funding", lambda coins, s, e, *, source=None: records)
-    monkeypatch.setattr(frames, "load_trades", lambda name, s, e, *, source=None: (_ for _ in ()).throw(
-        ValueError(f"{UNKNOWN_COIN_PREFIX}: {name}")))
-    first_open = int(start.timestamp() * 1000) - HOUR_MS
-    oracle = 100 * np.exp(np.cumsum(rng.normal(0, 0.003, n)))
-    perp = np.round(oracle * (1 + premium + rng.normal(0, 2e-4, n)), 4)
-    spot = np.round(oracle * (1 + rng.normal(0, 3e-4, n)), 4)
-    client = fake_client(hourly_candles(first_open, perp), hourly_candles(first_open, spot))
-    client._candles[("BTC", "1d")] = [candle(int(start.timestamp() * 1000) + k * 86_400_000 - 86_400_000,
-                                             100, 100 + k % 5, 95 - k % 3, 100) for k in range(n // 24 + 2)]
+    client = synthetic_btc_client(monkeypatch, n, start, mismatch_hour=150, missing_hour=200)
     return run_ladder(["BTC"], start, start + pd.Timedelta(hours=n), config, client=client, workers=workers)
 
 
