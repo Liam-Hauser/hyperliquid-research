@@ -73,3 +73,17 @@ def hourly_rows(totals, held=None, *, r_8h=0.0, start="2025-01-01", coin="BTC") 
     zeros = {name: 0.0 for name in ("convergence_pnl", "funding_pnl", "rate_pnl", "borrow_pnl", "fee_pnl", "spread_pnl")}
     return pd.DataFrame({"time": times, "coin": coin, "held": pd.Series(held, dtype="int8"), "r_8h": float(r_8h),
                          **zeros, "total": pd.Series(totals, dtype=float), "gap": False})
+
+
+def hourly_candles(first_open_ms: int, closes) -> list[dict]:
+    """One hourly candleSnapshot record per close, from `first_open_ms`; open = high = low = close except high/low
+    straddle the close by 1 so the L2 adverse-move columns are distinguishable."""
+    return [candle(first_open_ms + k * HOUR_MS, close, float(close) + 1, float(close) - 1, close)
+            for k, close in enumerate(closes)]
+
+
+def trade_rows(coin: str, times, px, sides, replay=None) -> pd.DataFrame:
+    """A load_trades-shaped frame (the columns the spread estimator reads): time (UTC), coin, side, px, sz, replay."""
+    return pd.DataFrame({"time": pd.to_datetime(list(times), utc=True), "coin": coin, "side": list(sides),
+                         "px": list(map(float, px)), "sz": 1.0,
+                         "replay": [False] * len(px) if replay is None else list(replay)})

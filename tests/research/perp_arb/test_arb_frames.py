@@ -4,9 +4,10 @@ import pytest
 
 from research.perp_arb import frames
 from research.perp_arb.frames import (
-    daily_extremes, excluded_hour_counts, funding_frame, load_rate_csv, maintenance_margins, rate_on_grid,
+    FRAME_COLUMNS, daily_extremes, excluded_hour_counts, executable_frame, funding_frame, load_rate_csv,
+    maintenance_margins, measured_spreads, rate_on_grid,
 )
-from arb_fakes import FakeClient, candle, funding_frame_rows
+from arb_fakes import FakeClient, candle, funding_frame_rows, hourly_candles, market_frame, trade_rows
 
 PREMIUM = 0.0003778          # inside the clamp band: Phi_h = interest / 8 = 1.25e-5
 RATE = 1.25e-5
@@ -129,3 +130,124 @@ def test_funding_frame_does_not_mutate_the_loaded_records(monkeypatch):
     patch_funding(monkeypatch, records)
     funding_frame(["BTC"], "2025-01-01", "2025-01-02", 0.05)
     pd.testing.assert_frame_equal(records, before)
+
+
+# ---- L2: measured spreads and the executable frame ----
+
+HOUR_MS = 3_600_000
+DAY0_MS = 1_735_689_600_000   # 2025-01-01 00:00 UTC
+
+
+def exec_client(perp_closes, spot_closes, *, spot_first_open_ms=DAY0_MS):
+    return FakeClient(candles={("BTC", "1h"): hourly_candles(DAY0_MS, perp_closes),
+                               ("@142", "1h"): hourly_candles(spot_first_open_ms, spot_closes)})
+
+
+def spreads_frame(rows) -> pd.DataFrame:
+    return pd.DataFrame(rows, columns=["coin", "day", "spread"]).assign(
+        day=lambda f: pd.to_datetime(f["day"], utc=True), tick_floor=0.0, floored=False, n_trades=10)
+
+
+def test_executable_frame_aligns_bar_after_decision():
+    funding = market_frame([0.0003] * 4, [RATE] * 4)
+    client = exec_client([101, 102, 103], [100, 100, 100])
+    frame = executable_frame(funding, client, spreads_frame([]), 0.0001)
+    assert list(frame.columns) == [*FRAME_COLUMNS, "perp_open", "perp_close", "perp_high", "perp_low", "spot_close",
+                                   "exec_premium", "spot_half_spread", "perp_half_spread", "spread_assumed"]
+    # the bar opening 00:00 closes at settlement 01:00; row 00:00 has no bar and is trimmed
+    assert frame["time"].tolist() == list(pd.date_range("2025-01-01 01:00", periods=3, freq="h", tz="UTC"))
+    assert frame["perp_close"].tolist() == [101.0, 102.0, 103.0]
+    assert frame["perp_high"].tolist() == [102.0, 103.0, 104.0] and frame["perp_low"].tolist() == [100.0, 101.0, 102.0]
+    assert frame["perp_open"].tolist() == [101.0, 102.0, 103.0]
+    assert frame["exec_premium"].to_numpy() == pytest.approx([0.01, 0.02, 0.03])
+    assert frame["tradable"].all()
+    assert {call[1:3] for call in client.calls if call[0] == "fetch_candles"} == {("", "BTC"), ("", "@142")}
+
+
+def test_executable_frame_spread_fallback():
+    funding = market_frame([0.0003] * 30, [RATE] * 30)
+    client = exec_client([100] * 29, [100] * 29)
+    spreads = spreads_frame([["BTC", "2025-01-01", 0.0004], ["@142", "2025-01-01", 0.0002]])
+    frame = executable_frame(funding, client, spreads, 0.0001)
+    # a fill at settlement h trades inside the bar [h - 1h, h), so 2025-01-02 00:00 still belongs to day 1
+    day_one = frame["time"] <= pd.Timestamp("2025-01-02 00:00", tz="UTC")
+    assert day_one.sum() == 24 and (~day_one).sum() == 5
+    assert (frame.loc[day_one, "perp_half_spread"] == 0.0002).all()
+    assert (frame.loc[day_one, "spot_half_spread"] == 0.0001).all()
+    assert not frame.loc[day_one, "spread_assumed"].any()
+    assert (frame.loc[~day_one, ["perp_half_spread", "spot_half_spread"]] == 0.0001).all().all()
+    assert frame.loc[~day_one, "spread_assumed"].all()
+
+
+def test_executable_frame_one_leg_measured_is_still_labelled_assumed():
+    funding = market_frame([0.0003] * 3, [RATE] * 3)
+    spreads = spreads_frame([["BTC", "2025-01-01", 0.0004], ["@142", "2025-01-01", np.nan]])
+    frame = executable_frame(funding, exec_client([100, 100], [100, 100]), spreads, 0.0003)
+    assert (frame["perp_half_spread"] == 0.0002).all() and (frame["spot_half_spread"] == 0.0003).all()
+    assert frame["spread_assumed"].all()
+
+
+def test_executable_frame_spot_listed_later():
+    funding = market_frame([0.0003] * 5, [RATE] * 5)
+    client = exec_client([100] * 4, [100, 100], spot_first_open_ms=DAY0_MS + 2 * HOUR_MS)
+    frame = executable_frame(funding, client, spreads_frame([]), 0.0001)
+    assert frame["tradable"].tolist() == [False, False, True, True]
+    assert frame["spot_close"].isna().tolist() == [True, True, False, False]
+    assert frame.loc[~frame["tradable"], "exec_premium"].isna().all()
+    assert np.isfinite(frame[["spot_half_spread", "perp_half_spread"]].to_numpy()).all()
+    assert frame["spread_assumed"].all()
+
+
+def test_executable_frame_keeps_funding_untradable_and_interior_gaps():
+    funding = market_frame([0.0003] * 5, [RATE] * 5, tradable=[True, True, True, False, True])
+    perp_bars = hourly_candles(DAY0_MS, [100, 100, 100, 100])
+    del perp_bars[1]                                    # settlement 02:00 has no perp bar
+    client = FakeClient(candles={("BTC", "1h"): perp_bars, ("@142", "1h"): hourly_candles(DAY0_MS, [100] * 4)})
+    frame = executable_frame(funding, client, spreads_frame([]), 0.0001)
+    assert frame["time"].tolist() == list(pd.date_range("2025-01-01 01:00", periods=4, freq="h", tz="UTC"))
+    assert frame["tradable"].tolist() == [True, False, False, True]    # 02:00 no perp bar, 03:00 funding not tradable
+    assert frame["perp_close"].isna().tolist() == [False, True, False, False]
+
+
+def test_executable_frame_per_coin_grids_and_no_perp_bars():
+    both = pd.concat([market_frame([0.0003] * 3, [RATE] * 3),
+                      market_frame([0.0003] * 3, [RATE] * 3, coin="ETH")], ignore_index=True)
+    client = FakeClient(candles={(name, "1h"): hourly_candles(DAY0_MS, [100, 100]) for name in ("BTC", "@142", "ETH", "@151")})
+    frame = executable_frame(both, client, spreads_frame([]), 0.0001)
+    assert frame["coin"].tolist() == ["BTC", "BTC", "ETH", "ETH"]
+    with pytest.raises(ValueError, match="BTC"):
+        executable_frame(market_frame([0.0003] * 3, [RATE] * 3), FakeClient(), spreads_frame([]), 0.0001)
+
+
+def test_executable_frame_rejects_bad_assumed_half_spread():
+    with pytest.raises(ValueError, match="assumed_half_spread"):
+        executable_frame(market_frame([0.0003] * 3, [RATE] * 3), exec_client([100], [100]), spreads_frame([]), np.nan)
+
+
+def test_measured_spreads_unknown_coin_is_empty(monkeypatch):
+    perp = trade_rows("BTC", [f"2025-01-01 00:00:0{k}" for k in range(5)], [100, 101, 100, 101, 100], "BBABA")
+
+    def fake_load_trades(names, start, end, *, source=None):
+        if names == "@142":
+            raise ValueError("unknown coin(s): '@142'")
+        return perp
+
+    monkeypatch.setattr(frames, "load_trades", fake_load_trades)
+    result = measured_spreads(["BTC"], "2025-01-01", "2025-01-02")
+    assert result["coin"].tolist() == ["BTC"] and result["n_trades"].tolist() == [5]
+
+    def failing_load_trades(names, start, end, *, source=None):
+        raise ValueError("end must be after start")
+
+    monkeypatch.setattr(frames, "load_trades", failing_load_trades)
+    with pytest.raises(ValueError, match="end must be after start"):
+        measured_spreads(["BTC"], "2025-01-01", "2025-01-02")
+
+
+def test_measured_spreads_nothing_known_is_empty(monkeypatch):
+    def unknown(names, start, end, *, source=None):
+        raise ValueError(f"unknown coin(s): {names!r}")
+
+    monkeypatch.setattr(frames, "load_trades", unknown)
+    result = measured_spreads(["BTC"], "2025-01-01", "2025-01-02")
+    assert result.empty and list(result.columns) == ["coin", "day", "spread", "tick_floor", "floored", "n_trades"]

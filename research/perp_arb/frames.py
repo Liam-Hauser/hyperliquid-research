@@ -3,7 +3,8 @@
 Every backtest level produces these columns: time (UTC hour = settlement time floored), coin, premium,
 funding_rate, fits, regime_id, r_8h, tradable. `tradable` is True only for an hour whose funding record is
 present AND matches the current Phi (so x* and delta are defined); a missing hour or a Phi-mismatch hour is
-never tradable, so the engine is forced flat there and no NaN reaches a P&L.
+never tradable, so the engine is forced flat there and no NaN reaches a P&L. executable_frame (L2) adds the
+hourly perp/spot marks and the per-fill half-spreads to the same frame.
 """
 from collections.abc import Sequence
 
@@ -12,11 +13,17 @@ import pandas as pd
 
 from research.data.candle_fetch import fetch_candles_chunked
 from research.marketdata.coins import dex_of, ticker_of
-from research.marketdata.data import load_funding
+from research.marketdata.data import load_funding, load_trades
 from research.perp_arb.funding_function import check_funding_records, rate_8h_from_annual
+from research.perp_arb.pairs import spot_pair_of
+from research.perp_arb.spread import SPREAD_COLUMNS, daily_effective_spread
 
 FRAME_COLUMNS = ["time", "coin", "premium", "funding_rate", "fits", "regime_id", "r_8h", "tradable"]
 CANDLE_FIELDS = {"o": "open", "h": "high", "l": "low", "c": "close"}
+HOUR = pd.Timedelta(hours=1)
+EXECUTABLE_COLUMNS = ["perp_open", "perp_close", "perp_high", "perp_low", "spot_close", "exec_premium",
+                      "spot_half_spread", "perp_half_spread", "spread_assumed"]
+UNKNOWN_COIN_PREFIX = "unknown coin(s)"
 
 
 def load_rate_csv(path: str) -> pd.Series:
@@ -80,14 +87,84 @@ def excluded_hour_counts(frame: pd.DataFrame) -> pd.DataFrame:
     return counts.reindex(sorted(frame["coin"].unique()), fill_value=0).astype(int).reset_index()
 
 
-def daily_extremes(client, coins: Sequence[str], start_ms: int, end_ms: int) -> pd.DataFrame:
-    """Perp daily candles: coin, time (bar open, UTC), open, high, low, close (floats)."""
+def candle_bars(client, coins: Sequence[str], start_ms: int, end_ms: int, interval: str) -> pd.DataFrame:
+    """Candles: coin, time (bar open, UTC), open, high, low, close (floats). Spot pairs ("@142") work like perps."""
     rows = []
     for coin in coins:
-        for bar in fetch_candles_chunked(client, dex_of(coin), ticker_of(coin), start_ms, end_ms, interval="1d"):
+        for bar in fetch_candles_chunked(client, dex_of(coin), ticker_of(coin), start_ms, end_ms, interval=interval):
             rows.append({"coin": coin, "time": pd.Timestamp(int(bar["t"]), unit="ms", tz="UTC"),
                          **{name: float(bar[key]) for key, name in CANDLE_FIELDS.items()}})
     return pd.DataFrame(rows, columns=["coin", "time", *CANDLE_FIELDS.values()])
+
+
+def daily_extremes(client, coins: Sequence[str], start_ms: int, end_ms: int) -> pd.DataFrame:
+    """Perp daily candles: coin, time (bar open, UTC), open, high, low, close (floats)."""
+    return candle_bars(client, coins, start_ms, end_ms, "1d")
+
+
+def measured_spreads(coins: Sequence[str], start, end, *, source=None) -> pd.DataFrame:
+    """spread.daily_effective_spread over the collected trades of each coin and its Hyperliquid spot pair.
+    A name the source does not know yields no rows (the arb coins are not collected yet).
+    # shortcut: matches data.py's "unknown coin" ValueError text, upgrade to a data.py known-coins helper when a
+    third caller needs it"""
+    names = dict.fromkeys(name for coin in coins for name in (coin, spot_pair_of(coin).pair))
+    collected = []
+    for name in names:
+        try:
+            collected.append(load_trades(name, start, end, source=source))
+        except ValueError as error:
+            if not str(error).startswith(UNKNOWN_COIN_PREFIX):
+                raise
+    if not collected:
+        return pd.DataFrame(columns=SPREAD_COLUMNS)
+    return daily_effective_spread(pd.concat(collected, ignore_index=True))
+
+
+def _measured_half_spread(spreads: pd.DataFrame, names: pd.Series, bar_open: pd.Series) -> np.ndarray:
+    """Half of the measured eq. 22 spread of each row's coin on the UTC day its bar opened; NaN where none."""
+    known = spreads.dropna(subset=["spread"])
+    lookup = pd.Series(known["spread"].to_numpy(dtype=float) / 2,
+                       index=pd.MultiIndex.from_arrays([known["coin"], known["day"].dt.floor("D").dt.as_unit("ns")]))
+    wanted = pd.MultiIndex.from_arrays([names, bar_open.dt.floor("D").dt.as_unit("ns")])
+    return lookup.reindex(wanted).to_numpy()
+
+
+def executable_frame(funding: pd.DataFrame, client, spreads: pd.DataFrame, assumed_half_spread: float) -> pd.DataFrame:
+    """The L2 market frame: a funding_frame plus Hyperliquid hourly perp and spot bars and per-fill half-spreads.
+
+    Row h takes the bar that opens at h - 1h and closes at settlement h, so with the one-hour lag the entry mark is
+    the close of the bar after the decision. Added columns: perp_open, perp_close, perp_high, perp_low (the
+    adverse-move input), spot_close, exec_premium = perp_close / spot_close - 1 (the diagnostic decision signal),
+    spot_half_spread, perp_half_spread (per fill, fractions of price: half the measured eq. 22 spread of the bar's
+    UTC day, else assumed_half_spread) and spread_assumed (True when either leg uses the assumption). A coin's rows
+    are trimmed to the span of its perp bars; inside it a row lacking either close keeps NaN prices and is not
+    tradable, so a spot pair listed after the perp has no tradable hours before its listing.
+    """
+    if not (np.isfinite(assumed_half_spread) and assumed_half_spread >= 0):
+        raise ValueError(f"assumed_half_spread must be finite and >= 0, got {assumed_half_spread}")
+    per_coin = []
+    for coin, rows in funding.groupby("coin", sort=True):
+        pair = spot_pair_of(coin).pair
+        start_ms = int((rows["time"].min() - HOUR).timestamp() * 1000)
+        end_ms = int(rows["time"].max().timestamp() * 1000)
+        bars = candle_bars(client, [coin, pair], start_ms, end_ms, "1h")
+        perp, spot = (bars[bars["coin"] == name].set_index("time") for name in (coin, pair))
+        if perp.empty:
+            raise ValueError(f"no hourly perp candles for {coin} in the funding frame's span")
+        rows = rows.assign(bar_open=rows["time"] - HOUR).set_index("bar_open")
+        rows = rows.loc[perp.index.min():perp.index.max()]
+        rows = rows.join(perp[["open", "high", "low", "close"]].add_prefix("perp_")).join(spot["close"].rename("spot_close"))
+        per_coin.append(rows.reset_index())
+    frame = pd.concat(per_coin, ignore_index=True)
+    frame["exec_premium"] = frame["perp_close"] / frame["spot_close"] - 1
+    frame["tradable"] = frame["tradable"] & frame["perp_close"].notna() & frame["spot_close"].notna()
+    pairs = frame["coin"].map(lambda coin: spot_pair_of(coin).pair)
+    measured = {leg: _measured_half_spread(spreads, names, frame["bar_open"])
+                for leg, names in (("perp", frame["coin"]), ("spot", pairs))}
+    for leg, half_spread in measured.items():
+        frame[f"{leg}_half_spread"] = np.where(np.isnan(half_spread), assumed_half_spread, half_spread)
+    frame["spread_assumed"] = np.isnan(measured["perp"]) | np.isnan(measured["spot"])
+    return frame[[*FRAME_COLUMNS, *EXECUTABLE_COLUMNS]]
 
 
 def maintenance_margins(client, coins: Sequence[str]) -> dict[str, float]:
