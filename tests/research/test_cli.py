@@ -176,16 +176,18 @@ def test_arb_backtest_parses():
 def test_arb_backtest_dispatches_to_run_ladder_and_writes_the_report(monkeypatch, tmp_path, capsys):
     calls = []
 
-    def fake_run_ladder(coins, start, end, config, *, source=None):
-        calls.append((coins, config, source))
-        return SimpleNamespace(ladder=pd.DataFrame({"not_run_reason": [None, "exit_target above"]}), trades=pd.DataFrame())
+    def fake_run_ladder(coins, start, end, config, *, source=None, workers=None):
+        calls.append((coins, config, source, workers))
+        return SimpleNamespace(ladder=pd.DataFrame({"not_run_reason": [None, "exit_target above"]}),
+                               trades=pd.DataFrame())
 
     monkeypatch.setattr(ladder, "run_ladder", fake_run_ladder)
     monkeypatch.setattr(ladder, "write_arb_report", lambda out_dir, result, config, generated_at: calls.append(out_dir))
     main(["arb-backtest", "--coins", "BTC", "--thin", "--start", "2025-01-01", "--end", "2025-02-01",
-          "--allow-short-spot", "--borrow-annual-pct", "10", "--source", "export/run_1", "--out-dir", str(tmp_path)])
-    (coins, config, source), out_dir = calls
-    assert coins == ["BTC", "XMR", "NEAR", "PUMP", "XPL"] and source == "export/run_1"
+          "--allow-short-spot", "--borrow-annual-pct", "10", "--source", "export/run_1", "--out-dir", str(tmp_path),
+          "--workers", "2"])
+    (coins, config, source, workers), out_dir = calls
+    assert coins == ["BTC", "XMR", "NEAR", "PUMP", "XPL"] and source == "export/run_1" and workers == 2
     assert config.allow_short_spot and config.borrow_annual == pytest.approx(0.10)
     assert out_dir.startswith(str(tmp_path)) and "2 ladder rows (1 not run)" in capsys.readouterr().out
 

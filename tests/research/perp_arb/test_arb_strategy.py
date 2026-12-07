@@ -99,3 +99,43 @@ def test_nan_threshold_on_a_tradable_row_is_an_error():
 def test_integer_tradable_mask_is_read_as_a_mask():
     # without coercion delta[[0, 1, 1, 1]] would pick the NaN of the untradable row 0 and raise
     assert run([float("nan"), 0.003, 0.003, 0.003], tradable=[0, 1, 1, 1]) == [0, 0, -1, -1]
+
+
+def reference_held(delta, tradable, threshold, params):
+    """The row-by-row state machine held_positions implements (its first version), the oracle for the event jumps."""
+    held = np.zeros(len(delta), dtype=np.int8)
+    pos, age = 0, 0
+    for h in range(len(delta)):
+        if params.lag:
+            held[h] = pos if tradable[h] else 0
+        if not tradable[h]:
+            pos, age = 0, 0
+            continue
+        age = age + 1 if pos else 0
+        expired = params.max_hold_hours is not None and age >= params.max_hold_hours
+        if (pos == -1 and (delta[h] <= params.exit_target or expired)) or \
+                (pos == 1 and (delta[h] >= -params.exit_target or expired)):
+            pos, age = 0, 0
+        if pos == 0 and not expired:
+            if delta[h] > threshold[h]:
+                pos = -1
+            elif delta[h] < -threshold[h] and params.directions == "both":
+                pos = 1
+        if not params.lag:
+            held[h] = pos
+    return held
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_event_jumps_match_the_row_by_row_state_machine(seed):
+    rng = np.random.default_rng(seed)
+    n = 300
+    delta = np.round(rng.normal(0, 0.002, n), 4)          # rounded: ties with theta and the target happen
+    tradable = rng.random(n) > 0.05
+    delta[~tradable & (rng.random(n) > 0.5)] = np.nan
+    threshold = np.round(rng.choice([0.0, 0.001, 0.002]) + rng.choice([0, 1]) * rng.uniform(0, 0.001, n), 4)
+    target = float(rng.choice([-0.0002, 0.0, min(0.0002, threshold[tradable].min())]))
+    params = StrategyParams(exit_target=target, directions=str(rng.choice(["both", "long_spot"])),
+                            max_hold_hours=[None, 1, 3, 12][seed % 4], lag=bool(seed % 3))
+    expected = reference_held(delta, tradable, threshold, params)
+    assert held_positions(delta, tradable, threshold, params).tolist() == expected.tolist()

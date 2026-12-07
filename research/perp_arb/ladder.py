@@ -13,6 +13,7 @@ import argparse
 import json
 import math
 import os
+from concurrent.futures import ProcessPoolExecutor
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -22,14 +23,17 @@ import pandas as pd
 
 from research.cli_types import csv_list, number, utc_time
 from research.data.hl_market_client import HyperliquidMarketClient
-from research.perp_arb.accounting import HOURLY_COLUMNS, TRADE_COLUMNS, hourly_pnl, trades_from_hourly
+from research.perp_arb.accounting import COMPONENTS, HOURLY_COLUMNS, TRADE_COLUMNS, hourly_pnl, trades_from_hourly
 from research.perp_arb.fees import FEE_TABLE_RETRIEVED, FEE_TABLE_SOURCE_URL, FEE_TIERS, LEG_COMBOS, FeeTier, round_trip_cost
 from research.perp_arb.frames import (
     HOUR, daily_extremes, excluded_hour_counts, executable_frame, funding_frame, load_rate_csv, maintenance_margins,
     measured_spreads,
 )
 from research.perp_arb.funding_function import check_funding_records, deviation, funding_regimes, rate_8h_from_annual
-from research.perp_arb.metrics import BOOTSTRAP_RESAMPLES, SPLIT_DATE, capital_returns, period_masks, summarise, worst_adverse_moves
+from research.perp_arb.metrics import (
+    BOOTSTRAP_RESAMPLES, SPLIT_DATE, capital_returns, margin_cost, period_masks, summarise_arrays, trade_rows,
+    worst_adverse_moves,
+)
 from research.perp_arb.pairs import DEFAULT_COINS, SPOT_PAIRS, THIN_COINS, spot_basis_snapshot, validate_spot_pairs
 from research.perp_arb.strategy import ExitTargetAboveThreshold, StrategyParams, held_positions
 from research.timeutil import format_utc, parse_time
@@ -114,6 +118,14 @@ def _strategy_cells(level: str, config: LadderConfig) -> list[tuple[FeeTier | No
             for m in config.threshold_multiples for target in config.exit_targets]
 
 
+def _cell_key(tier: FeeTier | None, legs: str, m: float, target: float) -> tuple[float, float, float]:
+    """(m, k_fees, target): fixes theta (given the frame's spreads), so cells with the same key share one position
+    path, P&L and every metric. L0 (tier None): (0, 0, target)."""
+    if tier is None:
+        return 0.0, 0.0, target
+    return m, round_trip_cost(tier, legs), target
+
+
 def _is_report_cell(level: str, tier: FeeTier | None, legs: str, m: float, target: float, config: LadderConfig) -> bool:
     if target != 0:
         return False
@@ -126,20 +138,46 @@ def _adverse_bars(frame: pd.DataFrame) -> pd.DataFrame:
     return bars.rename(columns={"perp_high": "high", "perp_low": "low"}).assign(time=lambda f: f["time"] - HOUR)
 
 
-def _period_rows(hourly: pd.DataFrame, trades: pd.DataFrame, adverse: pd.Series, leverage: float,
-                 margin: float, masks: dict[str, np.ndarray]) -> list[dict]:
-    returns = capital_returns(hourly, leverage)
-    entry = pd.DatetimeIndex(trades["entry_time"])
-    rows = []
+def _period_ranges(masks: dict[str, np.ndarray]) -> list[tuple[str, int, int]]:
+    """(period, first row, end row) per period mask: every period is one run of rows (times are sorted and a Phi
+    regime is one run by construction), so a period is a slice. ValueError if a mask is not one run."""
+    ranges = []
     for period, mask in masks.items():
-        in_period = entry.isin(hourly["time"][mask])
-        period_trades = trades[in_period]
-        metrics = summarise(returns[mask], hourly[mask], period_trades, leverage=leverage, maintenance_margin=margin,
-                            adverse=adverse[in_period], bootstrap=period in BOOTSTRAP_PERIODS)
-        rows.append({"period": period, **metrics,
-                     "n_closed_at_gap": int(period_trades["closed_at_gap"].sum()),
-                     "n_open_at_end": int(period_trades["open_at_end"].sum())})
-    return rows
+        rows = np.flatnonzero(mask)
+        first, end = (int(rows[0]), int(rows[-1]) + 1) if len(rows) else (0, 0)
+        if end - first != len(rows):
+            raise ValueError(f"period {period} is not one run of rows")
+        ranges.append((period, first, end))
+    return ranges
+
+
+def _period_rows(hourly: pd.DataFrame, trades: pd.DataFrame, adverse: pd.Series, leverages: Sequence[float],
+                 margin: float, periods: list[tuple[str, int, int]]) -> dict[float, list[dict]]:
+    """Per leverage, metrics.summarise_arrays per period on slices; a period counts the trades that enter in it.
+    Only the capital returns and the margin financing depend on the leverage; the rest is extracted once."""
+    components = {name: hourly[name].to_numpy(dtype=float) for name in COMPONENTS}
+    held, r_8h = hourly["held"].to_numpy(), hourly["r_8h"].to_numpy(dtype=float)
+    first, last = trade_rows(pd.DatetimeIndex(hourly["time"]), trades)
+    hours, side = trades["hours"].to_numpy(dtype=float), trades["perp_side"].to_numpy()
+    moves = adverse.to_numpy(dtype=float)
+    closed_at_gap = trades["closed_at_gap"].to_numpy(dtype=bool)
+    open_at_end = trades["open_at_end"].to_numpy(dtype=bool)
+    slices = []
+    for period, a, b in periods:
+        own = (first >= a) & (first < b)
+        slices.append((period, a, b, {name: values[a:b] for name, values in components.items()},
+                       hours[own], side[own], first[own] - a, np.minimum(last[own], b) - a, moves[own],
+                       {"n_closed_at_gap": int(closed_at_gap[own].sum()), "n_open_at_end": int(open_at_end[own].sum())}))
+    by_leverage = {}
+    for leverage in leverages:
+        returns = capital_returns(hourly, leverage).to_numpy()
+        financing = margin_cost(held, r_8h, leverage)
+        by_leverage[leverage] = [
+            {"period": period, **summarise_arrays(returns[a:b], period_components, held[a:b], financing[a:b], *trade,
+                                                  leverage=leverage, maintenance_margin=margin,
+                                                  bootstrap=period in BOOTSTRAP_PERIODS), **counts}
+            for period, a, b, period_components, *trade, counts in slices]
+    return by_leverage
 
 
 def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float, report_only: bool,
@@ -151,17 +189,19 @@ def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
     signal = frame["exec_premium"] if variant == "decide_exec" else frame["premium"]
     delta = deviation(signal.to_numpy(dtype=float), frame["r_8h"].to_numpy(dtype=float))
     tradable = frame["tradable"].to_numpy(dtype=bool)
-    masks = period_masks(pd.DatetimeIndex(frame["time"]), frame["regime_id"].to_numpy(), level.overlap_start)
+    periods = _period_ranges(period_masks(pd.DatetimeIndex(frame["time"]), frame["regime_id"].to_numpy(),
+                                          level.overlap_start))
     spreads = ((frame["spot_half_spread"].to_numpy(), frame["perp_half_spread"].to_numpy()) if level.name == "L2"
                else (0.0, 0.0))
+    cells = [(cell, _cell_key(*cell), _is_report_cell(level.name, *cell, config))
+             for cell in _strategy_cells(level.name, config)]
+    # only the report cells' hourly rows and trades are kept: one 31k-row hourly frame per key would hold ~3 MB each
+    report_keys = {key for _, key, report in cells if report}
     computed: dict[tuple, tuple] = {}
-    for tier, legs, m, target in _strategy_cells(level.name, config):
-        report = _is_report_cell(level.name, tier, legs, m, target, config)
+    for (tier, legs, m, target), key, report in cells:
         if report_only and not report:
             continue
-        fees_k = 0.0 if tier is None else round_trip_cost(tier, legs)
-        multiple = 0.0 if tier is None else m
-        key = (multiple, fees_k, target)
+        multiple, fees_k, _ = key
         if key not in computed:
             threshold = 0.0 if tier is None else multiple * round_trip_cost(tier, legs, *spreads)
             try:
@@ -174,9 +214,9 @@ def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
                                     borrow_8h=level.borrow_8h)
                 trades = trades_from_hourly(hourly)
                 adverse = worst_adverse_moves(trades, level.extremes)
-                metrics = {leverage: _period_rows(hourly, trades, adverse, leverage, margin, masks)
-                           for leverage in config.leverages}
-                computed[key] = (None, hourly, trades.assign(adverse_move=adverse), metrics)
+                metrics = _period_rows(hourly, trades, adverse, config.leverages, margin, periods)
+                kept = (hourly, trades.assign(adverse_move=adverse)) if key in report_keys else (None, None)
+                computed[key] = (None, *kept, metrics)
         cell = {"level": level.name, "variant": variant, "coin": level.coin, "r_label": level.r_label,
                 "tier": "none" if tier is None else tier.name, "legs": legs, "threshold_multiple": m,
                 "exit_target": target, "assumed_half_spread_bp": level.assumed_half_spread_bp}
@@ -194,6 +234,23 @@ def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
             out["trades"].append(trades.assign(**ids))
 
 
+def default_workers() -> int:
+    """Half the logical CPUs: about one per physical core, and each process holds ~0.4 GB at 31k hourly rows
+    (measured), so the default leaves memory for the rest of a laptop."""
+    return max(1, (os.cpu_count() or 2) // 2)
+
+
+def _run_unit(levels: list[_Level], config: LadderConfig, margin: float) -> dict[str, list]:
+    """Every level frame of one coin and r label, in order (a worker process runs one unit)."""
+    out: dict[str, list] = {"ladder": [], "hourly": [], "trades": []}
+    for level in levels:
+        variants = ("decide_premium", "decide_exec") if level.name == "L2" else ("decide_premium",)
+        for variant in variants:
+            _run_level(level, variant, config, margin, False, out)
+        _run_level(level, "no_lag", config, margin, True, out)
+    return out
+
+
 def _rates(config: LadderConfig) -> list[tuple[str, float | pd.Series]]:
     rates: list[tuple[str, float | pd.Series]] = list(config.rates_annual)
     if config.rate_csv is not None:
@@ -208,7 +265,7 @@ def _stack(frames: list[pd.DataFrame], columns: list[str]) -> pd.DataFrame:
 
 
 def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderConfig(), *, source=None,
-               client=None) -> LadderResult:
+               client=None, workers: int | None = None) -> LadderResult:
     """Run every cell for coins in [start, end) and return the tables of the report (write_arb_report).
 
     Reads funding through load_funding (source: None = the database, or an export folder) and collected trades for
@@ -217,6 +274,8 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
     n_open_at_end, not_run_reason); a cell whose exit target is above its entry threshold has one "full" row per
     leverage with not_run_reason and no metrics. hourly / trades: the report cells only (first tier, taker/taker,
     m 1, target 0; L0 target 0), per notional, with REPORT_KEY_COLUMNS.
+    workers: processes for the (coin, r label) units, default default_workers() (1 = in this process); the result
+    does not depend on it.
     """
     client = client or HyperliquidMarketClient(max_retries=2, max_weight_per_min=600, cache=True)
     coins = list(coins)
@@ -236,15 +295,15 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
 
     l2_directions = "both" if config.allow_short_spot else "long_spot"
     borrow_8h = rate_8h_from_annual(config.borrow_annual)
-    out: dict[str, list] = {"ladder": [], "hourly": [], "trades": []}
+    units = []        # one per coin and r label: independent, so they run in parallel processes
     for coin in coins:
         overlap_start = None
         if first_l2 is not None:
             tradable_times = first_l2.loc[(first_l2["coin"] == coin) & first_l2["tradable"], "time"]
             overlap_start = tradable_times.min() if len(tradable_times) else None
         coin_extremes = extremes[extremes["coin"] == coin]
-        levels = []
         for label, funding in funding_by_rate.items():
+            levels = []
             coin_frame = funding[funding["coin"] == coin].reset_index(drop=True)
             for name in ("L0", "L1"):
                 if name in config.levels:
@@ -255,11 +314,14 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
                 l2 = l2[l2["coin"] == coin].reset_index(drop=True)
                 levels.append(_Level("L2", coin, label, half_spread_bp, l2, _adverse_bars(l2),
                                      l2_directions, borrow_8h, overlap_start))
-        for level in levels:
-            variants = ("decide_premium", "decide_exec") if level.name == "L2" else ("decide_premium",)
-            for variant in variants:
-                _run_level(level, variant, config, margins[coin], False, out)
-            _run_level(level, "no_lag", config, margins[coin], True, out)
+            units.append((levels, config, margins[coin]))
+    workers = min(workers or default_workers(), len(units))
+    if workers > 1:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            done = list(pool.map(_run_unit, *zip(*units)))
+    else:
+        done = [_run_unit(*unit) for unit in units]
+    out = {name: [item for unit_out in done for item in unit_out[name]] for name in ("ladder", "hourly", "trades")}
 
     base = next(iter(funding_by_rate.values()))
     present = base[base["premium"].notna()]
@@ -403,7 +465,7 @@ def run_arb_backtest(args) -> None:
     config = LadderConfig(levels=tuple(args.levels), rate_csv=args.rate_csv, allow_short_spot=args.allow_short_spot,
                           borrow_annual=args.borrow_annual_pct / 100)
     generated_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    result = run_ladder(coins, args.start, args.end, config, source=args.source)
+    result = run_ladder(coins, args.start, args.end, config, source=args.source, workers=args.workers)
     out_dir = os.path.join(args.out_dir, generated_at)
     write_arb_report(out_dir, result, config, generated_at)
     not_run = int(result.ladder["not_run_reason"].notna().sum())
@@ -424,4 +486,6 @@ def add_arb_backtest_parser(subparsers) -> None:
                    help="borrow fee of short spot, %%/yr (only with --allow-short-spot)")
     p.add_argument("--source", help="export folder to read funding and trades from (default: the database, read only)")
     p.add_argument("--out-dir", default="arb_output")
+    p.add_argument("--workers", type=number(int, lo=1), default=None,
+                   help="processes for the (coin, r) units (default: half the logical CPUs, ~0.4 GB each; 1 = none)")
     p.set_defaults(func=run_arb_backtest)

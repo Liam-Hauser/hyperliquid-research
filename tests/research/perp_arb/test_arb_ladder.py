@@ -9,14 +9,16 @@ notional the trade earns convergence .002, funding .0006, rate -.0003, fees -.00
 """
 import dataclasses
 import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from research.perp_arb import frames, ladder
-from research.perp_arb.fees import FeeTier
+from research.perp_arb.fees import FEE_TIERS, FeeTier
 from research.perp_arb.frames import UNKNOWN_COIN_PREFIX
+from research.perp_arb.funding_function import funding_rate_hourly
 from research.perp_arb.ladder import LadderConfig, run_ladder, write_arb_report
 from arb_fakes import FakeClient, candle, funding_frame_rows, hourly_candles
 
@@ -167,3 +169,58 @@ def test_write_arb_report_empty_level_frame_and_nan_become_null(l1_result, tmp_p
     coin = json.loads(text)["per_coin"]["BTC"]
     assert coin["data_spans"]["L1"] == {"first": None, "last": None, "rows": 0, "tradable_rows": 0}
     assert coin["maintenance_margin"] is None and "NaN" not in text
+
+
+GOLDEN = Path(__file__).parent / "data" / "ladder_golden.csv.gz"
+GOLDEN_TRADES = Path(__file__).parent / "data" / "ladder_golden_trades.csv.gz"
+GOLDEN_CONFIG = LadderConfig(   # small on purpose (the pinned files stay a few KB); still every level and variant
+    rates_annual=(("5%", 0.05),), tiers=(FEE_TIERS[0],), legs=("taker/taker",),
+    threshold_multiples=(1.0,), exit_targets=(0.0, 0.0002), leverages=(2,), assumed_half_spreads_bp=(2,))
+
+
+def golden_run(monkeypatch, config=GOLDEN_CONFIG, workers=None) -> "ladder.LadderResult":
+    """300 synthetic hours across the 2025-06-01 split with one Phi-mismatch hour (3 regimes) and one missing hour;
+    the full ladder (L0, L1, L2) on a reduced grid."""
+    n, start = 300, pd.Timestamp("2025-05-20", tz="UTC")
+    rng = np.random.default_rng(7)
+    premium = np.empty(n)
+    premium[0] = 1e-4
+    for t in range(1, n):
+        premium[t] = 1e-4 + 0.9 * (premium[t - 1] - 1e-4) + rng.normal(0, 6e-4)
+    premium = np.round(premium, 7)
+    rates = funding_rate_hourly(premium)
+    rates[150] += 1e-6
+    records = funding_frame_rows("BTC", start, premium, rates).drop(index=200).reset_index(drop=True)
+    monkeypatch.setattr(frames, "load_funding", lambda coins, s, e, *, source=None: records)
+    monkeypatch.setattr(frames, "load_trades", lambda name, s, e, *, source=None: (_ for _ in ()).throw(
+        ValueError(f"{UNKNOWN_COIN_PREFIX}: {name}")))
+    first_open = int(start.timestamp() * 1000) - HOUR_MS
+    oracle = 100 * np.exp(np.cumsum(rng.normal(0, 0.003, n)))
+    perp = np.round(oracle * (1 + premium + rng.normal(0, 2e-4, n)), 4)
+    spot = np.round(oracle * (1 + rng.normal(0, 3e-4, n)), 4)
+    client = fake_client(hourly_candles(first_open, perp), hourly_candles(first_open, spot))
+    client._candles[("BTC", "1d")] = [candle(int(start.timestamp() * 1000) + k * 86_400_000 - 86_400_000,
+                                             100, 100 + k % 5, 95 - k % 3, 100) for k in range(n // 24 + 2)]
+    return run_ladder(["BTC"], start, start + pd.Timedelta(hours=n), config, client=client, workers=workers)
+
+
+def write_golden(table: pd.DataFrame, path) -> None:
+    table.reset_index(drop=True).to_csv(path, index=False, float_format="%.17g")
+
+
+def test_ladder_numbers_are_pinned(monkeypatch, tmp_path):
+    """ladder and trades equal the output of commit e77ee44 (before the performance work) to 1e-12, compared after
+    the same CSV round trip (17 significant digits: exact for float64)."""
+    result = golden_run(monkeypatch, workers=1)
+    for table, golden in ((result.ladder, GOLDEN), (result.trades, GOLDEN_TRADES)):
+        write_golden(table, tmp_path / "now.csv.gz")
+        pd.testing.assert_frame_equal(pd.read_csv(tmp_path / "now.csv.gz"), pd.read_csv(golden),
+                                      check_dtype=False, rtol=1e-12, atol=1e-15)
+
+
+def test_worker_processes_give_the_same_result(monkeypatch):
+    config = dataclasses.replace(GOLDEN_CONFIG, rates_annual=(("interest", 0.1095), ("5%", 0.05)))
+    serial, pooled = golden_run(monkeypatch, config, workers=1), golden_run(monkeypatch, config, workers=2)
+    pd.testing.assert_frame_equal(pooled.ladder, serial.ladder)
+    pd.testing.assert_frame_equal(pooled.trades, serial.trades)
+    pd.testing.assert_frame_equal(pooled.hourly, serial.hourly)

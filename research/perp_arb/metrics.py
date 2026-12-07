@@ -22,8 +22,9 @@ BOOTSTRAP_RESAMPLES = 500
 MIN_ORDER_NOTIONAL_USD = 10.0
 
 
-def _margin_cost(hourly: pd.DataFrame, leverage: float) -> np.ndarray:
-    return hourly["held"].abs().to_numpy(dtype=float) * hourly["r_8h"].to_numpy() / 8 / leverage
+def margin_cost(held: np.ndarray, r_8h: np.ndarray, leverage: float) -> np.ndarray:
+    """Per row, the financing cost of the perp margin per unit notional: |held| r_8h / 8 / L."""
+    return np.abs(held).astype(float) * r_8h / 8 / leverage
 
 
 def capital_returns(hourly: pd.DataFrame, leverage: float) -> pd.Series:
@@ -33,7 +34,8 @@ def capital_returns(hourly: pd.DataFrame, leverage: float) -> pd.Series:
     Applied to every row: an exit row has held 0 but carries the exit convergence and fee, and rows flat before
     and after are exactly 0.
     """
-    values = (hourly["total"].to_numpy() - _margin_cost(hourly, leverage)) / (1 + 1 / leverage)
+    margin = margin_cost(hourly["held"].to_numpy(), hourly["r_8h"].to_numpy(dtype=float), leverage)
+    values = (hourly["total"].to_numpy() - margin) / (1 + 1 / leverage)
     return pd.Series(values, index=pd.DatetimeIndex(hourly["time"]))
 
 
@@ -104,28 +106,44 @@ def leg_notional_usd(capital_usd: float, leverage: float) -> float:
     return capital_usd * leverage / (1 + leverage)
 
 
-def _trade_returns(returns: pd.Series, trades: pd.DataFrame) -> np.ndarray:
-    """Each trade's capital return: the sum over its rows entry..exit (an open trade runs to the last row). An
-    exit and the next entry in the same hour put that row in both trades."""
-    cumulative = np.concatenate([[0.0], np.cumsum(returns.to_numpy())])
-    first = returns.index.searchsorted(pd.DatetimeIndex(trades["entry_time"]), side="left")
+def trade_rows(times: pd.DatetimeIndex, trades: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Each trade's rows [first, last) in times: entry row .. exit row inclusive (an open trade runs to the end)."""
+    if trades.empty:
+        return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
+    first = times.searchsorted(pd.DatetimeIndex(trades["entry_time"]), side="left")
     still_open = trades["exit_time"].isna().to_numpy()
-    last = returns.index.searchsorted(pd.DatetimeIndex(trades["exit_time"].fillna(trades["entry_time"])), side="right")
-    return cumulative[np.where(still_open, len(returns), last)] - cumulative[first]
+    last = times.searchsorted(pd.DatetimeIndex(trades["exit_time"].fillna(trades["entry_time"])), side="right")
+    return first, np.where(still_open, len(times), last)
 
 
 def summarise(returns: pd.Series, hourly: pd.DataFrame, trades: pd.DataFrame, *, leverage: float,
               maintenance_margin: float, adverse: pd.Series, bootstrap: bool) -> dict:
     """One period's metrics. returns/hourly are the period's rows, trades the trades to count (the caller picks
-    them), adverse their worst adverse moves (index-aligned with trades). The six component sums and margin_pnl
-    (the perp margin's financing cost) are on capital and add up to the period's total return. Sharpe is annualised; a period of fewer than 2 rows, or a flat one, has NaN
+    them), adverse their worst adverse moves (index-aligned with trades). See summarise_arrays."""
+    first, last = trade_rows(returns.index, trades)
+    return summarise_arrays(returns.to_numpy(dtype=float),
+                            {name: hourly[name].to_numpy(dtype=float) for name in COMPONENTS},
+                            hourly["held"].to_numpy(),
+                            margin_cost(hourly["held"].to_numpy(), hourly["r_8h"].to_numpy(dtype=float), leverage),
+                            trades["hours"].to_numpy(dtype=float), trades["perp_side"].to_numpy(), first, last,
+                            adverse.to_numpy(dtype=float), leverage=leverage, maintenance_margin=maintenance_margin,
+                            bootstrap=bootstrap)
+
+
+def summarise_arrays(values: np.ndarray, components: dict[str, np.ndarray], held: np.ndarray, margin: np.ndarray,
+                     hold_hours: np.ndarray, perp_side: np.ndarray, trade_first: np.ndarray, trade_last: np.ndarray,
+                     adverse_moves: np.ndarray, *, leverage: float, maintenance_margin: float, bootstrap: bool) -> dict:
+    """summarise on numpy arrays (the ladder's hot path): values the period's capital returns, components and held
+    and margin (margin_cost) its hourly rows, the trades as arrays with their rows [trade_first, trade_last) in
+    the period.
+
+    The six component sums and margin_pnl (the perp margin's financing cost) are on capital and add up to the
+    period's total return. Sharpe is annualised; a period of fewer than 2 rows, or a flat one, has NaN
     Sharpe/SE/CI. bootstrap_dropped_fraction: share of bootstrap resamples without a Sharpe ratio (zero
     variance), left out of the interval; NaN unless bootstrap ran. n_adverse_unknown: trades without a known
     adverse move; worst_adverse_move is NaN if any is unknown and n_liquidated counts only the known ones."""
-    values = returns.to_numpy(dtype=float)
     n = len(values)
-    n_trades = len(trades)
-    hold_hours = trades["hours"].to_numpy(dtype=float)
+    n_trades = len(hold_hours)
     mean_hold = float(hold_hours.mean()) if n_trades else math.nan
     typical_hold = mean_hold if n_trades else 0.0
     hac_lags = max(0, min(n - 1, max(default_hac_lags(n), math.ceil(typical_hold))))
@@ -141,9 +159,8 @@ def summarise(returns: pd.Series, hourly: pd.DataFrame, trades: pd.DataFrame, *,
     cumulative = np.concatenate([[0.0], np.cumsum(values)])
     mean_return = float(values.mean()) if n else math.nan
     short_distance = liquidation_distance(leverage, maintenance_margin, -1)
-    distance = np.where(trades["perp_side"].to_numpy() == -1, short_distance,
-                        liquidation_distance(leverage, maintenance_margin, 1))
-    adverse_moves = adverse.to_numpy(dtype=float)
+    distance = np.where(perp_side == -1, short_distance, liquidation_distance(leverage, maintenance_margin, 1))
+    adverse_unknown = np.isnan(adverse_moves)
     capital_per_notional = 1 + 1 / leverage
     out = {
         "ann_return": mean_return * HOURS_PER_YEAR,
@@ -154,14 +171,14 @@ def summarise(returns: pd.Series, hourly: pd.DataFrame, trades: pd.DataFrame, *,
         "n_trades": n_trades, "mean_hold_hours": mean_hold,
         "p90_hold_hours": percentile(list(hold_hours), 90) if n_trades else math.nan,
         "longest_hold_hours": float(hold_hours.max()) if n_trades else math.nan,
-        "worst_trade": float(_trade_returns(returns, trades).min()) if n_trades else 0.0,
-        "time_in_trade": float((hourly["held"] != 0).mean()) if n else math.nan,
-        **{name: float(hourly[name].sum()) / capital_per_notional for name in COMPONENTS},
-        "margin_pnl": -float(_margin_cost(hourly, leverage).sum()) / capital_per_notional,
+        "worst_trade": float((cumulative[trade_last] - cumulative[trade_first]).min()) if n_trades else 0.0,
+        "time_in_trade": float((held != 0).mean()) if n else math.nan,
+        **{name: float(components[name].sum()) / capital_per_notional for name in COMPONENTS},
+        "margin_pnl": -float(margin.sum()) / capital_per_notional,
         "liquidation_distance": short_distance,
-        "worst_adverse_move": float(adverse.max(skipna=False)) if n_trades else 0.0,
+        "worst_adverse_move": (math.nan if adverse_unknown.any() else float(adverse_moves.max())) if n_trades else 0.0,
         "n_liquidated": int((adverse_moves > distance).sum()),
-        "n_adverse_unknown": int(np.isnan(adverse_moves).sum()),
+        "n_adverse_unknown": int(adverse_unknown.sum()),
     }
     for capital in CAPITALS_USD:
         label = f"{capital // 1000}k"

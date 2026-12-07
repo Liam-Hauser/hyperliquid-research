@@ -114,16 +114,19 @@ def hourly_pnl(frame: pd.DataFrame, held: np.ndarray, fee_per_fill: float, *, ma
         "fee_pnl": (-fills * fee_per_fill, fills > 0),
         "spread_pnl": (-fills * half_spread, fills > 0),
     }
-    hourly = pd.DataFrame({"time": frame["time"].to_numpy(), "coin": frame["coin"].to_numpy(),
-                           "held": held.astype(np.int8), "r_8h": frame["r_8h"].to_numpy(dtype=float)})
     gap = np.zeros(len(q), dtype=bool)
+    components = {}
     for name, (values, needed) in raw.items():
         missing = needed & ~np.isfinite(values)
         gap |= missing
-        hourly[name] = np.where(needed & ~missing, values, 0.0)
-    hourly["total"] = hourly[COMPONENTS].sum(axis=1)
-    hourly["gap"] = gap
-    return hourly[HOURLY_COLUMNS]
+        components[name] = np.where(needed & ~missing, values, 0.0)
+    total = components[COMPONENTS[0]].copy()
+    for name in COMPONENTS[1:]:      # left to right, as a row sum
+        total += components[name]
+    # .array keeps the tz-aware times as one typed array (to_numpy() would box every row as a Timestamp object)
+    return pd.DataFrame({"time": frame["time"].array, "coin": frame["coin"].array, "held": held.astype(np.int8),
+                         "r_8h": frame["r_8h"].to_numpy(dtype=float), **components, "total": total, "gap": gap},
+                        columns=HOURLY_COLUMNS)
 
 
 def _coin_trades(hourly: pd.DataFrame) -> pd.DataFrame:
