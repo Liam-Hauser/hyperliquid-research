@@ -41,14 +41,16 @@ def funding_frame(coins: Sequence[str], start, end, r: float | pd.Series, *, sou
     """The L0/L1 market frame: full hourly grid per coin from its first to its last funding record.
 
     r is an annual constant or an hourly r_annual Series (load_rate_csv). Holes get NaN premium and funding,
-    fits False, tradable False and the previous row's regime_id.
+    fits False, tradable False and the previous row's regime_id. Each coin's grid ends at its own last record
+    (trailing gaps are not padded), so coins' grids are not aligned: later code must not assume they are.
     # shortcut: legacy-regime hours excluded, not re-priced; upgrade if the owner wants 2023 hours priced under LEGACY_OFFSET
     """
     records = load_funding(list(coins), start, end, source=source)
-    absent = [coin for coin in coins if coin not in set(records["coin"])]
+    present = set(records["coin"])
+    absent = [coin for coin in coins if coin not in present]
     if absent:
         raise ValueError(f"no funding records for {', '.join(absent)} in [{start}, {end})")
-    records["time"] = records["time"].dt.floor("h")
+    records = records.assign(time=records["time"].dt.floor("h"))
     if records.duplicated(["coin", "time"]).any():
         raise ValueError("two funding records fall in the same hour")
     checked = check_funding_records(records)
@@ -64,6 +66,18 @@ def funding_frame(coins: Sequence[str], start, end, r: float | pd.Series, *, sou
     frame = pd.concat(per_coin, ignore_index=True)
     frame["tradable"] = frame["fits"] & frame["premium"].notna() & frame["funding_rate"].notna()
     return frame[FRAME_COLUMNS]
+
+
+def excluded_hour_counts(frame: pd.DataFrame) -> pd.DataFrame:
+    """Per coin, the hours that are not tradable and why: n_missing (no record), n_legacy (record fits the
+    pre-current rate = premium + LEGACY_OFFSET), n_mismatch (a record fitting neither formula)."""
+    present = frame[frame["premium"].notna()]
+    checked = check_funding_records(present[["time", "coin", "funding_rate", "premium"]])
+    legacy = ~checked["fits"] & checked["fits_legacy"]
+    mismatch = ~checked["fits"] & ~checked["fits_legacy"]
+    counts = pd.DataFrame({"coin": checked["coin"], "n_legacy": legacy, "n_mismatch": mismatch}).groupby("coin").sum()
+    counts.insert(0, "n_missing", frame["premium"].isna().groupby(frame["coin"]).sum())
+    return counts.reindex(sorted(frame["coin"].unique()), fill_value=0).astype(int).reset_index()
 
 
 def daily_extremes(client, coins: Sequence[str], start_ms: int, end_ms: int) -> pd.DataFrame:

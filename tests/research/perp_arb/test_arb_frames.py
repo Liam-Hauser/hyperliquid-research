@@ -4,7 +4,7 @@ import pytest
 
 from research.perp_arb import frames
 from research.perp_arb.frames import (
-    daily_extremes, funding_frame, load_rate_csv, maintenance_margins, rate_on_grid,
+    daily_extremes, excluded_hour_counts, funding_frame, load_rate_csv, maintenance_margins, rate_on_grid,
 )
 from arb_fakes import FakeClient, candle, funding_frame_rows
 
@@ -94,3 +94,38 @@ def test_maintenance_margins():
     assert maintenance_margins(client, ["BTC", "HYPE"]) == {"BTC": 0.0125, "HYPE": 0.05}
     with pytest.raises(ValueError, match="ETH"):
         maintenance_margins(client, ["BTC", "ETH"])
+
+
+LEGACY_PREMIUM, LEGACY_RATE = -0.0009133368, -0.0006133368   # the 2023-05-12 BTC record: rate = premium + 3e-4
+
+
+def mixed_records():
+    """Hours 00 current, 01 legacy, 02 missing, 03 current, 04 off by 1e-9, 05 current."""
+    parts = [funding_frame_rows("BTC", "2025-01-01 00:00", [PREMIUM], [RATE]),
+             funding_frame_rows("BTC", "2025-01-01 01:00", [LEGACY_PREMIUM], [LEGACY_RATE]),
+             funding_frame_rows("BTC", "2025-01-01 03:00", [PREMIUM], [RATE]),
+             funding_frame_rows("BTC", "2025-01-01 04:00", [PREMIUM], [RATE + 1e-9]),
+             funding_frame_rows("BTC", "2025-01-01 05:00", [PREMIUM], [RATE])]
+    return pd.concat(parts, ignore_index=True)
+
+
+def test_funding_frame_legacy_hour_not_tradable(monkeypatch):
+    patch_funding(monkeypatch, mixed_records())
+    frame = funding_frame(["BTC"], "2025-01-01", "2025-01-02", 0.05)
+    assert frame["tradable"].tolist() == [True, False, False, True, False, True]
+    assert frame["r_8h"].notna().all()
+
+
+def test_excluded_hour_counts_split_missing_legacy_mismatch(monkeypatch):
+    patch_funding(monkeypatch, mixed_records())
+    frame = funding_frame(["BTC"], "2025-01-01", "2025-01-02", 0.05)
+    counts = excluded_hour_counts(frame)
+    assert counts.to_dict("records") == [{"coin": "BTC", "n_missing": 1, "n_legacy": 1, "n_mismatch": 1}]
+
+
+def test_funding_frame_does_not_mutate_the_loaded_records(monkeypatch):
+    records = two_hours()
+    before = records.copy()
+    patch_funding(monkeypatch, records)
+    funding_frame(["BTC"], "2025-01-01", "2025-01-02", 0.05)
+    pd.testing.assert_frame_equal(records, before)
