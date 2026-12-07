@@ -24,7 +24,9 @@ import pandas as pd
 
 from research.cli_types import csv_list, number, utc_time
 from research.data.hl_market_client import HyperliquidMarketClient
-from research.perp_arb.accounting import COMPONENTS, HOURLY_COLUMNS, TRADE_COLUMNS, hourly_pnl, trades_from_hourly
+from research.perp_arb.accounting import (
+    COMPONENTS, HOURLY_COLUMNS, TRADE_COLUMNS, hourly_arrays, hourly_frame, market_arrays, trade_arrays, trades_frame,
+)
 from research.perp_arb.fees import FEE_TABLE_RETRIEVED, FEE_TABLE_SOURCE_URL, FEE_TIERS, LEG_COMBOS, FeeTier, round_trip_cost
 from research.perp_arb.frames import (
     HOUR, daily_extremes, excluded_hour_counts, executable_frame, funding_frame, load_checked_funding, load_rate_csv,
@@ -32,8 +34,8 @@ from research.perp_arb.frames import (
 )
 from research.perp_arb.funding_function import deviation, funding_regimes, rate_8h_from_annual
 from research.perp_arb.metrics import (
-    BOOTSTRAP_RESAMPLES, SPLIT_DATE, capital_returns, leverage_not_run_reason, margin_cost, period_masks,
-    summarise_arrays, trade_rows, worst_adverse_moves,
+    BOOTSTRAP_RESAMPLES, SPLIT_DATE, PerpBars, capital_returns, leverage_not_run_reason, margin_cost, period_masks,
+    summarise_arrays, worst_adverse_moves,
 )
 from research.perp_arb.pairs import DEFAULT_COINS, SPOT_PAIRS, THIN_COINS, spot_basis_snapshot
 from research.perp_arb.strategy import ExitTargetAboveThreshold, StrategyParams, held_positions
@@ -108,7 +110,7 @@ class _Level:
     r_label: str
     assumed_half_spread_bp: float
     frame: pd.DataFrame
-    extremes: pd.DataFrame          # the adverse-move bars
+    extremes: PerpBars              # the adverse-move bars
     directions: str
     borrow_8h: float
     overlap_start: pd.Timestamp | None
@@ -136,10 +138,11 @@ def _is_report_cell(level: str, tier: FeeTier | None, legs: str, m: float, targe
     return level == "L0" or (tier == config.tiers[0] and legs == REPORT_LEGS and m == 1.0)
 
 
-def _adverse_bars(frame: pd.DataFrame) -> pd.DataFrame:
+def _adverse_bars(frame: pd.DataFrame) -> PerpBars:
     """L2's own hourly perp bars for worst_adverse_moves: a row's bar opens one hour before its settlement."""
-    bars = frame[["coin", "time", "perp_high", "perp_low"]].dropna(subset=["perp_high", "perp_low"])
-    return bars.rename(columns={"perp_high": "high", "perp_low": "low"}).assign(time=lambda f: f["time"] - HOUR)
+    bars = frame[["time", "perp_high", "perp_low"]].dropna(subset=["perp_high", "perp_low"])
+    return PerpBars.from_frame(bars.rename(columns={"perp_high": "high", "perp_low": "low"})
+                               .assign(time=lambda f: f["time"] - HOUR))
 
 
 def _period_ranges(masks: dict[str, np.ndarray]) -> list[tuple[str, int, int]]:
@@ -155,27 +158,25 @@ def _period_ranges(masks: dict[str, np.ndarray]) -> list[tuple[str, int, int]]:
     return ranges
 
 
-def _period_rows(hourly: pd.DataFrame, trades: pd.DataFrame, adverse: pd.Series, leverages: Sequence[float],
-                 margin: float, periods: list[tuple[str, int, int]]) -> dict[float, list[dict]]:
+def _period_rows(hourly: dict[str, np.ndarray], trades: dict[str, np.ndarray], adverse: np.ndarray,
+                 leverages: Sequence[float], margin: float,
+                 periods: list[tuple[str, int, int]]) -> dict[float, list[dict]]:
     """Per leverage, metrics.summarise_arrays per period on slices; a period counts the trades that enter in it.
     Only the capital returns and the margin financing depend on the leverage; the rest is extracted once."""
-    components = {name: hourly[name].to_numpy(dtype=float) for name in COMPONENTS}
-    held, r_8h = hourly["held"].to_numpy(), hourly["r_8h"].to_numpy(dtype=float)
-    first, last = trade_rows(pd.DatetimeIndex(hourly["time"]), trades)
-    hours, side = trades["hours"].to_numpy(dtype=float), trades["perp_side"].to_numpy()
-    moves = adverse.to_numpy(dtype=float)
-    closed_at_gap = trades["closed_at_gap"].to_numpy(dtype=bool)
-    open_at_end = trades["open_at_end"].to_numpy(dtype=bool)
+    components = {name: hourly[name] for name in COMPONENTS}
+    held, r_8h = hourly["held"], hourly["r_8h"]
+    first, last = trades["entry_row"], trades["last_row"] + 1                     # a trade's rows [first, last)
     slices = []
     for period, a, b in periods:
         own = (first >= a) & (first < b)
         slices.append((period, a, b, {name: values[a:b] for name, values in components.items()},
-                       hours[own], side[own], first[own] - a, np.minimum(last[own], b) - a, moves[own],
-                       {"n_closed_at_gap": int(closed_at_gap[own].sum()), "n_open_at_end": int(open_at_end[own].sum())}))
+                       trades["hours"][own], trades["perp_side"][own], first[own] - a, np.minimum(last[own], b) - a,
+                       adverse[own], {"n_closed_at_gap": int(trades["closed_at_gap"][own].sum()),
+                                      "n_open_at_end": int(trades["open_at_end"][own].sum())}))
     by_leverage = {}
     for leverage in leverages:
-        returns = capital_returns(hourly, leverage).to_numpy()
         financing = margin_cost(held, r_8h, leverage)
+        returns = capital_returns(hourly["total"], financing, leverage)
         by_leverage[leverage] = [
             {"period": period, **summarise_arrays(returns[a:b], period_components, held[a:b], financing[a:b], *trade,
                                                   leverage=leverage, maintenance_margin=margin,
@@ -189,7 +190,8 @@ def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
     """Every cell of one level frame and variant: rows into out["ladder"], report cells' hourly rows and trades into
     out["hourly"] / out["trades"]. held, the P&L and every metric are computed once per (m, k_fees, target), which
     fixes theta, and shared by the cells (tiers and legs) with the same round-trip fee. leverage_reasons: per
-    leverage (config order) its not-run reason or None; a not-run leverage gets one "full" row and no compute."""
+    leverage (config order) its not-run reason or None; a not-run leverage gets one "full" row and no compute.
+    Positions, P&L and trades are arrays; frames are built only for the report cells."""
     frame = level.frame
     signal = frame["exec_premium"] if variant == "decide_exec" else frame["premium"]
     delta = deviation(signal.to_numpy(dtype=float), frame["r_8h"].to_numpy(dtype=float))
@@ -203,6 +205,7 @@ def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
     # only the report cells' hourly rows and trades are kept: one 31k-row hourly frame per key would hold ~3 MB each
     report_keys = {key for _, key, report in cells if report}
     runnable = [leverage for leverage, reason in leverage_reasons.items() if reason is None]
+    market = market_arrays(frame, "prices" if level.name == "L2" else "premium") if runnable else None
     computed: dict[tuple, tuple] = {}
     for (tier, legs, m, target), key, report in cells:
         if report_only and not report:
@@ -216,12 +219,16 @@ def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
             except ExitTargetAboveThreshold as error:
                 computed[key] = (str(error), None, None, {})
             else:
-                hourly = hourly_pnl(frame, held, fees_k / 2, marks="prices" if level.name == "L2" else "premium",
-                                    borrow_8h=level.borrow_8h, short_spot_earns_r=level.name == "L0")
-                trades = trades_from_hourly(hourly)
-                adverse = worst_adverse_moves(trades, level.extremes)
+                hourly = hourly_arrays(market, held, fees_k / 2, borrow_8h=level.borrow_8h,
+                                       short_spot_earns_r=level.name == "L0")
+                trades = trade_arrays(hourly, market.time_ms)
+                adverse = worst_adverse_moves(
+                    level.extremes, market.time_ms[trades["entry_row"]], market.time_ms[trades["last_row"]],
+                    trades["open_at_end"], trades["perp_side"])
                 metrics = _period_rows(hourly, trades, adverse, runnable, margin, periods)
-                kept = (hourly, trades.assign(adverse_move=adverse)) if key in report_keys else (None, None)
+                kept = ((hourly_frame(market, hourly),
+                         trades_frame(market.times, market.coin, trades).assign(adverse_move=adverse))
+                        if key in report_keys else (None, None))
                 computed[key] = (None, *kept, metrics)
         cell = {"level": level.name, "variant": variant, "coin": level.coin, "r_label": level.r_label,
                 "tier": "none" if tier is None else tier.name, "legs": legs, "threshold_multiple": m,
@@ -313,7 +320,7 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
         if first_l2 is not None:
             tradable_times = first_l2.loc[(first_l2["coin"] == coin) & first_l2["tradable"], "time"]
             overlap_start = tradable_times.min() if len(tradable_times) else None
-        coin_extremes = extremes[extremes["coin"] == coin]
+        coin_extremes = PerpBars.from_frame(extremes[extremes["coin"] == coin])
         leverage_reasons = {leverage: leverage_not_run_reason(leverage, max_leverage[coin], margins[coin])
                             for leverage in config.leverages}
         for label, funding in funding_by_rate.items():

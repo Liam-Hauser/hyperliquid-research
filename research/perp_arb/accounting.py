@@ -35,6 +35,8 @@ A row whose needed mark or rate is missing, or that is not tradable while a trad
 closes into it, contributes 0 for that input and is flagged `gap`: the exit mark is the last tradable row's.
 A non-finite cost (fee, half-spread, borrow) is an error, never a silent 0.
 """
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 
@@ -43,81 +45,117 @@ HOURLY_COLUMNS = ["time", "coin", "held", "r_8h", "convergence_pnl", "funding_pn
 TRADE_COLUMNS = ["coin", "perp_side", "entry_time", "exit_time", "hours", "convergence_pnl", "funding_pnl",
                  "rate_pnl", "borrow_pnl", "fee_pnl", "spread_pnl", "total", "open_at_end", "closed_at_gap"]
 COMPONENTS = ["convergence_pnl", "funding_pnl", "rate_pnl", "borrow_pnl", "fee_pnl", "spread_pnl"]
-HOUR = pd.Timedelta(hours=1)
+HOUR_MS = 3_600_000
+SPREAD_COLUMNS = ("spot_half_spread", "perp_half_spread")
+
+
+@dataclass(frozen=True)
+class MarketArrays:
+    """One coin's market frame as the arrays hourly_arrays reads, extracted and validated once per frame (not once
+    per position path). times / coin are the frame's own columns for building output frames; the rest are float64
+    except time_ms (int64 epoch ms) and tradable (bool)."""
+    times: pd.DatetimeIndex
+    coin: str
+    time_ms: np.ndarray
+    tradable: np.ndarray
+    funding_rate: np.ndarray
+    r_8h: np.ndarray
+    half_spread: np.ndarray
+    marks: str
+    premium_change: np.ndarray | None = None       # premium marks: p_h - p_{h-1}
+    perp_close: np.ndarray | None = None           # price marks: the closes and their changes
+    spot_close: np.ndarray | None = None
+    perp_change: np.ndarray | None = None
+    spot_change: np.ndarray | None = None
 
 
 def _previous(values: np.ndarray, first) -> np.ndarray:
-    return np.concatenate([[first], values[:-1]])
+    """values shifted down one row (row 0 = first), in values' own dtype."""
+    previous = np.empty_like(values)
+    previous[:1] = first
+    previous[1:] = values[:-1]
+    return previous
 
 
-def _price_step(frame: pd.DataFrame, q: np.ndarray, q_prev: np.ndarray) -> np.ndarray:
-    """(F_h - F_{h-1})/F_a - (S_h - S_{h-1})/S_a, with a the entry row of the trade held at h-1."""
-    perp = frame["perp_close"].to_numpy(dtype=float)
-    spot = frame["spot_close"].to_numpy(dtype=float)
-    rows = np.arange(len(q))
-    entry_row = pd.Series(np.where((q != 0) & (q != q_prev), rows, np.nan)).ffill().fillna(0).to_numpy(dtype=int)
-    entry_of_prev = _previous(entry_row, 0)
-    return ((perp - _previous(perp, np.nan)) / perp[entry_of_prev]
-            - (spot - _previous(spot, np.nan)) / spot[entry_of_prev])
-
-
-def hourly_pnl(frame: pd.DataFrame, held: np.ndarray, fee_per_fill: float, *, marks: str = "premium",
-               borrow_8h: float = 0.0, short_spot_earns_r: bool = False) -> pd.DataFrame:
-    """Hourly P&L components of one coin's positions (frame rows in time order, held aligned with them).
-
-    fee_per_fill = round_trip_cost / 2 (fees only; half-spreads come from the frame's spot_half_spread and
-    perp_half_spread columns when present, else 0). marks: "premium" (L0/L1) or "prices" (L2, perp_close and
-    spot_close columns). short_spot_earns_r: credit +r_8h/8 to a long-perp / short-spot hour (paper-ideal) instead
-    of 0 (conservative); see the module docstring. ValueError if held is nonzero on a non-tradable row (the strategy
-    forces flat there), if times are not strictly increasing, or if a cost is not finite where it is charged.
-    """
+def market_arrays(frame: pd.DataFrame, marks: str = "premium") -> MarketArrays:
+    """The arrays of one coin's frame (rows in time order). marks: "premium" (L0/L1) or "prices" (L2, perp_close and
+    spot_close columns). ValueError if marks is unknown, the frame has several coins, its times are not strictly
+    increasing, or it has only one of the two half-spread columns (both or neither; neither means 0)."""
     if marks not in ("premium", "prices"):
         raise ValueError(f"marks must be 'premium' or 'prices', got {marks!r}")
     if frame["coin"].nunique() != 1:
         raise ValueError("hourly_pnl takes one coin's frame")
     if not (frame["time"].is_monotonic_increasing and frame["time"].is_unique):
         raise ValueError(f"{frame['coin'].iloc[0]}: frame times must be strictly increasing")
+    spread_columns = [name for name in SPREAD_COLUMNS if name in frame]
+    if len(spread_columns) == 1:
+        raise ValueError(f"only {spread_columns[0]} is present; give both half-spread columns or neither")
+    times = pd.DatetimeIndex(frame["time"])
+    half_spread = sum((frame[name].to_numpy(dtype=float) for name in spread_columns), np.zeros(len(frame)))
+    fields = {}
+    if marks == "premium":
+        premium = frame["premium"].to_numpy(dtype=float)
+        fields["premium_change"] = premium - _previous(premium, np.nan)
+    else:
+        perp, spot = frame["perp_close"].to_numpy(dtype=float), frame["spot_close"].to_numpy(dtype=float)
+        fields.update(perp_close=perp, spot_close=spot, perp_change=perp - _previous(perp, np.nan),
+                      spot_change=spot - _previous(spot, np.nan))
+    return MarketArrays(
+        times=times, coin=str(frame["coin"].iloc[0]), time_ms=times.as_unit("ms").asi8,
+        tradable=frame["tradable"].to_numpy(dtype=bool), funding_rate=frame["funding_rate"].to_numpy(dtype=float),
+        r_8h=frame["r_8h"].to_numpy(dtype=float), half_spread=half_spread, marks=marks, **fields)
+
+
+def _price_step(market: MarketArrays, opening: np.ndarray) -> np.ndarray:
+    """(F_h - F_{h-1})/F_a - (S_h - S_{h-1})/S_a, with a the entry row of the trade held at h-1."""
+    entry_row = np.maximum.accumulate(np.where(opening, np.arange(len(opening)), 0))   # rows rise: a forward fill
+    entry_of_prev = _previous(entry_row, 0)
+    return (market.perp_change / market.perp_close[entry_of_prev]
+            - market.spot_change / market.spot_close[entry_of_prev])
+
+
+def hourly_arrays(market: MarketArrays, held: np.ndarray, fee_per_fill: float, *, borrow_8h: float = 0.0,
+                  short_spot_earns_r: bool = False) -> dict[str, np.ndarray]:
+    """Hourly P&L components of one coin's positions (held aligned with the market's rows), as arrays:
+    {"held" (int8), "r_8h", the COMPONENTS, "total", "gap" (bool)}: HOURLY_COLUMNS without time and coin.
+
+    fee_per_fill = round_trip_cost / 2 (fees only; half-spreads come from the market's spot_half_spread and
+    perp_half_spread columns when present, else 0). short_spot_earns_r: credit +r_8h/8 to a long-perp / short-spot
+    hour (paper-ideal) instead of 0 (conservative); see the module docstring. ValueError if held is nonzero on a
+    non-tradable row (the strategy forces flat there) or if a cost is not finite where it is charged.
+    """
     if not (np.isfinite(fee_per_fill) and np.isfinite(borrow_8h)):
         raise ValueError(f"fee_per_fill {fee_per_fill} and borrow_8h {borrow_8h} must be finite")
     held = np.asarray(held)
-    if len(held) != len(frame):
-        raise ValueError(f"held has {len(held)} rows, the frame {len(frame)}")
+    if len(held) != len(market.time_ms):
+        raise ValueError(f"held has {len(held)} rows, the frame {len(market.time_ms)}")
     if not np.isin(held, (-1, 0, 1)).all():
         raise ValueError("held must be -1, 0 or +1")
-    tradable = frame["tradable"].to_numpy(dtype=bool)
-    if (held[~tradable] != 0).any():
+    if (held[~market.tradable] != 0).any():
         raise ValueError("held is nonzero on a non-tradable row")
 
     q = held.astype(float)
     q_prev = _previous(q, 0.0)
     fills = np.abs(q - q_prev)
-    if marks == "premium":
-        premium = frame["premium"].to_numpy(dtype=float)
-        step = premium - _previous(premium, np.nan)
-    else:
-        step = _price_step(frame, q, q_prev)
-    spread_columns = [name for name in ("spot_half_spread", "perp_half_spread") if name in frame]
-    if len(spread_columns) == 1:
-        raise ValueError(f"only {spread_columns[0]} is present; give both half-spread columns or neither")
-    half_spread = sum((frame[name].to_numpy(dtype=float) for name in spread_columns), np.zeros(len(frame)))
-    bad_cost = (fills > 0) & ~np.isfinite(half_spread)
+    bad_cost = (fills > 0) & ~np.isfinite(market.half_spread)
     if bad_cost.any():
-        raise ValueError(f"{frame['coin'].iloc[0]}: non-finite half-spread on a fill row at "
-                         f"{frame['time'].iloc[int(np.argmax(bad_cost))]}")
+        raise ValueError(f"{market.coin}: non-finite half-spread on a fill row at "
+                         f"{market.times[int(np.argmax(bad_cost))]}")
+    step = (market.premium_change if market.marks == "premium"
+            else _price_step(market, (q != 0) & (q != q_prev)))
     # (raw value, rows that need it); a needed NaN mark or rate is a gap
     raw = {
         # shortcut: a trade closed at gap row g exits at row g-1's mark, set before the gap was known (mildly
         # optimistic look-ahead; gaps are rare and closed_at_gap trades are counted), upgrade to the first mark
         # after the gap if gaps prove common
-        "convergence_pnl": (np.where(tradable, q_prev * step, np.nan), q_prev != 0),
-        "funding_pnl": (-q * frame["funding_rate"].to_numpy(dtype=float), q != 0),
+        "convergence_pnl": (np.where(market.tradable, q_prev * step, np.nan), q_prev != 0),
+        "funding_pnl": (-q * market.funding_rate, q != 0),
         # shortcut: without short_spot_earns_r the short-sale proceeds earn no r (taken as not usable as collateral),
         # upgrade if Hyperliquid spot margin lets the proceeds back the short
-        "rate_pnl": (frame["r_8h"].to_numpy(dtype=float) / 8 * (q if short_spot_earns_r else np.minimum(q, 0.0)),
-                     q != 0),
+        "rate_pnl": (market.r_8h / 8 * (q if short_spot_earns_r else np.minimum(q, 0.0)), q != 0),
         "borrow_pnl": (np.full(len(q), -borrow_8h / 8), q == 1),
         "fee_pnl": (-fills * fee_per_fill, fills > 0),
-        "spread_pnl": (-fills * half_spread, fills > 0),
+        "spread_pnl": (-fills * market.half_spread, fills > 0),
     }
     gap = np.zeros(len(q), dtype=bool)
     components = {}
@@ -128,24 +166,41 @@ def hourly_pnl(frame: pd.DataFrame, held: np.ndarray, fee_per_fill: float, *, ma
     total = components[COMPONENTS[0]].copy()
     for name in COMPONENTS[1:]:      # left to right, as a row sum
         total += components[name]
-    # .array keeps the tz-aware times as one typed array (to_numpy() would box every row as a Timestamp object)
-    return pd.DataFrame({"time": frame["time"].array, "coin": frame["coin"].array, "held": held.astype(np.int8),
-                         "r_8h": frame["r_8h"].to_numpy(dtype=float), **components, "total": total, "gap": gap},
-                        columns=HOURLY_COLUMNS)
+    return {"held": held.astype(np.int8, copy=False), "r_8h": market.r_8h, **components, "total": total, "gap": gap}
 
 
-def _coin_trades(hourly: pd.DataFrame) -> pd.DataFrame:
-    """Trades of one coin. Row h's funding, rate, borrow and opening fill go to the trade held at h; its
-    convergence and closing fill go to the trade held at h-1 (a flip row splits its two fills one each)."""
-    q = hourly["held"].to_numpy(dtype=int)
+def hourly_frame(market: MarketArrays, hourly: dict[str, np.ndarray]) -> pd.DataFrame:
+    """The HOURLY_COLUMNS frame of hourly_arrays (report cells only: the hot path stays on arrays)."""
+    return pd.DataFrame({"time": market.times, "coin": market.coin, **hourly}, columns=HOURLY_COLUMNS)
+
+
+def hourly_pnl(frame: pd.DataFrame, held: np.ndarray, fee_per_fill: float, *, marks: str = "premium",
+               borrow_8h: float = 0.0, short_spot_earns_r: bool = False) -> pd.DataFrame:
+    """hourly_arrays of one coin's frame as a HOURLY_COLUMNS frame (ValueError as market_arrays and hourly_arrays)."""
+    market = market_arrays(frame, marks)
+    return hourly_frame(market, hourly_arrays(market, held, fee_per_fill, borrow_8h=borrow_8h,
+                                              short_spot_earns_r=short_spot_earns_r))
+
+
+def trade_arrays(hourly: dict[str, np.ndarray], time_ms: np.ndarray) -> dict[str, np.ndarray]:
+    """Trades of one coin as arrays, one entry per trade in time order (hourly: hourly_arrays, time_ms: its rows).
+    Row h's funding, rate, borrow and opening fill go to the trade held at h; its convergence and closing fill go to
+    the trade held at h-1 (a flip row splits its two fills one each). A trade runs from entry_row to last_row
+    inclusive (hours = last - entry): its exit row, or for one still open at the last row (open_at_end True) the
+    last row, with no exit fill charged.
+
+    Keys: perp_side (int8), entry_row and last_row (int32), hours (float), the COMPONENTS and total (float),
+    open_at_end and closed_at_gap (bool).
+    """
+    held = hourly["held"]
+    q = held
     q_prev = _previous(q, 0)
     fills = np.abs(q - q_prev)
     opening = (q != 0) & (q != q_prev)
     closing = (q_prev != 0) & (q != q_prev)
-    n_trades = int(opening.sum())
-    if n_trades == 0:
-        return pd.DataFrame(columns=TRADE_COLUMNS)
-    trade_id = np.cumsum(opening) - 1
+    entry_row = np.flatnonzero(opening).astype(np.int32)
+    n_trades = len(entry_row)
+    trade_id = np.cumsum(opening, dtype=np.int32) - 1
     own = q != 0
     held_before = q_prev != 0
     prev_id = _previous(trade_id, 0)
@@ -156,7 +211,7 @@ def _coin_trades(hourly: pd.DataFrame) -> pd.DataFrame:
 
     sums = {}
     for name in COMPONENTS:
-        values = hourly[name].to_numpy(dtype=float)
+        values = hourly[name]
         if name in ("fee_pnl", "spread_pnl"):
             sums[name] = (to_trades(values * per_fill, opening, trade_id)
                           + to_trades(values * per_fill, closing, prev_id))
@@ -164,27 +219,35 @@ def _coin_trades(hourly: pd.DataFrame) -> pd.DataFrame:
             sums[name] = to_trades(values, held_before, prev_id)
         else:
             sums[name] = to_trades(values, own, trade_id)
+    total = sums[COMPONENTS[0]].copy()
+    for name in COMPONENTS[1:]:
+        total += sums[name]
 
-    times = hourly["time"].reset_index(drop=True)
-    entry_time = times[opening].reset_index(drop=True)
-    exit_time = pd.Series(pd.NaT, index=range(n_trades), dtype=times.dtype)
-    exit_time[prev_id[closing]] = times[closing].to_numpy()
+    closing_rows = np.flatnonzero(closing)
+    exit_row = np.full(n_trades, -1, dtype=np.int32)
+    exit_row[prev_id[closing_rows]] = closing_rows
     closed_at_gap = np.zeros(n_trades, dtype=bool)
-    closed_at_gap[prev_id[closing]] = hourly["gap"].to_numpy()[closing]
-    open_at_end = exit_time.isna().to_numpy()
-    trades = pd.DataFrame({
-        "coin": hourly["coin"].iloc[0], "perp_side": q[opening], "entry_time": entry_time, "exit_time": exit_time,
-        # an open trade's hours run to the last row (held so far)
-        "hours": (exit_time.fillna(times.iloc[-1]) - entry_time) / HOUR, **sums,
-        "open_at_end": open_at_end, "closed_at_gap": closed_at_gap,
-    })
-    trades["total"] = trades[COMPONENTS].sum(axis=1)
-    return trades[TRADE_COLUMNS]
+    closed_at_gap[prev_id[closing_rows]] = hourly["gap"][closing_rows]
+    open_at_end = exit_row < 0
+    last_row = np.where(open_at_end, len(q) - 1, exit_row).astype(np.int32)
+    return {"perp_side": q[entry_row], "entry_row": entry_row, "last_row": last_row,
+            "hours": (time_ms[last_row] - time_ms[entry_row]) / HOUR_MS, **sums, "total": total,
+            "open_at_end": open_at_end, "closed_at_gap": closed_at_gap}
+
+
+def trades_frame(times: pd.DatetimeIndex, coin: str, trades: dict[str, np.ndarray]) -> pd.DataFrame:
+    """The TRADE_COLUMNS frame of trade_arrays (report cells only; times: the rows' times); empty without trades."""
+    if not len(trades["entry_row"]):
+        return pd.DataFrame(columns=TRADE_COLUMNS)
+    return pd.DataFrame({
+        "coin": coin, "perp_side": trades["perp_side"].astype(np.int64), "entry_time": times[trades["entry_row"]],
+        "exit_time": times[trades["last_row"]].where(~trades["open_at_end"]),      # NaT for an open trade
+        **{name: trades[name] for name in ("hours", *COMPONENTS, "total", "open_at_end", "closed_at_gap")},
+    }, columns=TRADE_COLUMNS)
 
 
 def trades_from_hourly(hourly: pd.DataFrame) -> pd.DataFrame:
-    """One row per trade (entry row a to exit row b inclusive, hours = b - a); a trade still open at the last
-    row has exit_time NaT, open_at_end True and no exit fill charged."""
-    per_coin = [_coin_trades(group) for _, group in hourly.groupby("coin", sort=False)]
-    trades = [frame for frame in per_coin if not frame.empty]
-    return pd.concat(trades, ignore_index=True) if trades else pd.DataFrame(columns=TRADE_COLUMNS)
+    """trade_arrays of a one-coin HOURLY_COLUMNS frame, as a TRADE_COLUMNS frame."""
+    times = pd.DatetimeIndex(hourly["time"])
+    arrays = {name: hourly[name].to_numpy() for name in ("held", "gap", *COMPONENTS)}
+    return trades_frame(times, str(hourly["coin"].iloc[0]), trade_arrays(arrays, times.as_unit("ms").asi8))
