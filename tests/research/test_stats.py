@@ -1,7 +1,11 @@
+import math
+
+import numpy as np
 import pytest
 
-from research.stats import (bootstrap_ci_median, hit_rate, median, paired_differences,
-                                   percentile, sign_persistence, unranked_reason)
+from research.stats import (block_bootstrap_sharpe_ci, bootstrap_ci_median, default_block_length,
+                            default_hac_lags, hac_sharpe, hit_rate, median, paired_differences,
+                            percentile, sign_persistence, unranked_reason)
 
 
 def test_median():
@@ -84,3 +88,84 @@ def test_bootstrap_lower_and_upper_bounds_are_distinct_order_statistics_here():
     rng = random.Random(seed)
     meds = sorted(statistics.median([xs[rng.randrange(60)] for _ in range(60)]) for _ in range(b))
     assert meds[5] != meds[6] and meds[194] != meds[195]     # so an off-by-one index would change the result
+
+
+def test_hac_sharpe_iid_delta_method():
+    est = hac_sharpe(np.array([0., 0, 0, 4]), lags=0)
+    assert est.sharpe == pytest.approx(1 / math.sqrt(3), rel=1e-9)
+    assert est.se == pytest.approx(1 / 3, rel=1e-9)
+    assert est.lags == 0
+
+
+def test_hac_sharpe_annualises():
+    est = hac_sharpe(np.array([0., 0, 0, 4]), lags=0, periods_per_year=4)
+    assert est.sharpe == pytest.approx(2 / math.sqrt(3), rel=1e-9)
+    assert est.se == pytest.approx(2 / 3, rel=1e-9)
+
+
+def test_hac_sharpe_negative_autocorrelation_shrinks_se():
+    xs = np.array([1., -1, 1, -1])
+    no_lag = hac_sharpe(xs, lags=0)
+    one_lag = hac_sharpe(xs, lags=1)
+    assert (no_lag.sharpe, no_lag.se) == (pytest.approx(0.0, abs=1e-12), pytest.approx(0.5, rel=1e-9))
+    assert one_lag.se == pytest.approx(0.25, rel=1e-9)
+    assert one_lag.lags == 1
+
+
+def test_hac_sharpe_default_lags_are_reported():
+    xs = np.random.default_rng(3).normal(0.1, 1, 100)
+    assert hac_sharpe(xs).lags == default_hac_lags(100)
+
+
+def test_hac_sharpe_flat_series_is_nan():
+    est = hac_sharpe(np.zeros(10))
+    assert math.isnan(est.sharpe) and math.isnan(est.se)
+    est = hac_sharpe(np.full(10, 0.1))
+    assert math.isnan(est.sharpe) and math.isnan(est.se)
+
+
+def test_hac_sharpe_empty_series_is_nan():
+    est = hac_sharpe(np.array([]))
+    assert math.isnan(est.sharpe) and math.isnan(est.se)
+
+
+def test_default_hac_lags():
+    assert default_hac_lags(100) == 4
+    assert default_hac_lags(31_000) == 14
+
+
+def test_default_block_length():
+    assert default_block_length(1000) == 10
+    assert default_block_length(1) == 1
+
+
+def test_block_bootstrap_single_block_collapses():
+    lo, hi = block_bootstrap_sharpe_ci(np.array([0., 0, 0, 4]), block_length=4)
+    assert lo == pytest.approx(1 / math.sqrt(3), rel=1e-9)
+    assert hi == pytest.approx(1 / math.sqrt(3), rel=1e-9)
+
+
+def test_block_bootstrap_deterministic_and_ordered():
+    xs = np.random.default_rng(1).normal(0.1, 1, 200)
+    first = block_bootstrap_sharpe_ci(xs, block_length=5)
+    assert first == block_bootstrap_sharpe_ci(xs, block_length=5)
+    assert first[0] < hac_sharpe(xs).sharpe < first[1]
+
+
+def test_block_bootstrap_annualises():
+    xs = np.random.default_rng(1).normal(0.1, 1, 200)
+    lo, hi = block_bootstrap_sharpe_ci(xs, block_length=5)
+    lo4, hi4 = block_bootstrap_sharpe_ci(xs, block_length=5, periods_per_year=4)
+    assert (lo4, hi4) == (pytest.approx(2 * lo, rel=1e-9), pytest.approx(2 * hi, rel=1e-9))
+
+
+def test_block_bootstrap_rejects_bad_block_length():
+    xs = np.array([0., 1, 2, 3])
+    for bad in (0, 5):
+        with pytest.raises(ValueError):
+            block_bootstrap_sharpe_ci(xs, block_length=bad)
+
+
+def test_block_bootstrap_flat_series_is_nan():
+    lo, hi = block_bootstrap_sharpe_ci(np.zeros(10), block_length=2)
+    assert math.isnan(lo) and math.isnan(hi)

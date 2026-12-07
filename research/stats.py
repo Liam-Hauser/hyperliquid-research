@@ -1,5 +1,6 @@
 """Pure statistics helpers: medians, bootstrap intervals, hit rate, sign
-persistence, paired excess over a placebo, and the ranking eligibility rule."""
+persistence, paired excess over a placebo, the ranking eligibility rule, HAC Sharpe
+and a moving-block bootstrap Sharpe interval."""
 
 from __future__ import annotations
 
@@ -7,6 +8,9 @@ import math
 import random
 import statistics
 from collections import Counter
+from dataclasses import dataclass
+
+import numpy as np
 
 
 def median(xs: list[float]) -> float:
@@ -65,3 +69,86 @@ def unranked_reason(n_windows: int, min_leg_notional_usd: float, min_windows: in
     if min_leg_notional_usd < min_notional_usd:
         return f"min leg notional {min_leg_notional_usd:,.0f} < {min_notional_usd:,.0f}"
     return None
+
+
+@dataclass(frozen=True)
+class SharpeEstimate:
+    sharpe: float
+    se: float
+    lags: int  # Bartlett truncation lag used; sharpe and se are scaled by sqrt(periods_per_year)
+
+
+def default_hac_lags(n: int) -> int:
+    """Newey-West (1994) plug-in truncation lag, floor(4 (n/100)^(2/9))."""
+    return int(4 * (n / 100) ** (2 / 9))
+
+
+def default_block_length(n: int) -> int:
+    """Rule-of-thumb moving-block length, n^(1/3) (at least 1)."""
+    return max(1, round(n ** (1 / 3)))
+
+
+def hac_sharpe(xs: np.ndarray, lags: int | None = None, periods_per_year: float = 1.0) -> SharpeEstimate:
+    """Sharpe ratio SR = mu / sigma (population moments) with a HAC standard error.
+
+    Delta method on the moment vector u_t = (x_t - mu, (x_t - mu)^2 - sigma^2): SR = f(mu, sigma^2)
+    has gradient g = (1/sigma, -mu / (2 sigma^3)) and Var(SR_hat) = g' Omega g / n, where Omega is the
+    Newey-West (1987) long-run covariance of u_t with Bartlett weights w_j = 1 - j/(lags+1):
+        Omega = G_0 + sum_{j=1..lags} w_j (G_j + G_j'),   G_j = (1/n) sum_{t>=j} u_t u_{t-j}'.
+    With lags = 0 this is the i.i.d. non-normal Sharpe variance of Lo (2002); the HAC version also
+    absorbs autocorrelation (e.g. overlapping or serially dependent trade returns).
+    Default lags: `default_hac_lags(n)`. A flat (zero-variance) or empty series gives nan.
+    """
+    xs = np.asarray(xs, dtype=float)
+    n = len(xs)
+    if lags is None:
+        lags = default_hac_lags(n)
+    if n == 0 or np.ptp(xs) == 0:
+        return SharpeEstimate(math.nan, math.nan, lags)
+    mu = xs.mean()
+    centered = xs - mu
+    sigma2 = float(np.mean(centered**2))
+    sigma = math.sqrt(sigma2)
+    u = np.column_stack([centered, centered**2 - sigma2])
+    omega = u.T @ u / n
+    for j in range(1, min(lags, n - 1) + 1):
+        gamma_j = u[j:].T @ u[:-j] / n
+        omega += (1 - j / (lags + 1)) * (gamma_j + gamma_j.T)
+    g = np.array([1 / sigma, -mu / (2 * sigma**3)])
+    variance = max(float(g @ omega @ g) / n, 0.0)
+    scale = math.sqrt(periods_per_year)
+    return SharpeEstimate(float(mu) / sigma * scale, math.sqrt(variance) * scale, lags)
+
+
+def block_bootstrap_sharpe_ci(xs: np.ndarray, block_length: int, b: int = 500, seed: int = 12345,
+                              alpha: float = 0.05, periods_per_year: float = 1.0) -> tuple[float, float]:
+    """Percentile confidence interval for the Sharpe ratio from a moving-block bootstrap
+    (Kuensch 1989): each of b resamples concatenates n // block_length blocks of consecutive
+    observations, starting anywhere in 0..n-block_length (non-circular), so serial dependence
+    inside a block is preserved. Per-start block sums of x and x^2 make a resample O(n / block_length).
+    Deterministic for a fixed seed. A flat series gives (nan, nan).
+    """
+    xs = np.asarray(xs, dtype=float)
+    n = len(xs)
+    if not 1 <= block_length <= n:
+        raise ValueError(f"block_length must be in 1..{n}, got {block_length}")
+    if np.ptp(xs) == 0:
+        return math.nan, math.nan
+    cum1 = np.concatenate([[0.0], np.cumsum(xs)])
+    cum2 = np.concatenate([[0.0], np.cumsum(xs**2)])
+    block_sum_x = cum1[block_length:] - cum1[:-block_length]
+    block_sum_x2 = cum2[block_length:] - cum2[:-block_length]
+    blocks_per_sample = n // block_length
+    m = blocks_per_sample * block_length
+    starts = np.random.default_rng(seed).integers(0, n - block_length + 1, size=(b, blocks_per_sample))
+    mean = block_sum_x[starts].sum(axis=1) / m
+    mean_sq = block_sum_x2[starts].sum(axis=1) / m
+    variance = mean_sq - mean**2
+    # A resample of identical blocks has zero variance up to rounding; it has no Sharpe ratio.
+    # shortcut: such degenerate resamples are dropped, not counted; fine while rare, revisit for very short series
+    ok = variance > 1e-12 * mean_sq
+    sharpe = mean[ok] / np.sqrt(variance[ok]) * math.sqrt(periods_per_year)
+    if len(sharpe) == 0:
+        return math.nan, math.nan
+    lo, hi = np.quantile(sharpe, [alpha / 2, 1 - alpha / 2])
+    return float(lo), float(hi)
