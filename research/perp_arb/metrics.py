@@ -11,9 +11,7 @@ import numpy as np
 import pandas as pd
 
 from research.perp_arb.accounting import COMPONENTS
-from research.stats import (
-    block_bootstrap_sharpe_ci, default_block_length, default_hac_lags, hac_sharpe, long_run_variance, percentile,
-)
+from research.stats import block_bootstrap_sharpe_ci, default_block_length, default_hac_lags, hac_sharpe, percentile
 
 HOURS_PER_YEAR = 8760
 SPLIT_DATE = "2025-06-01"
@@ -149,8 +147,9 @@ def summarise_arrays(values: np.ndarray, components: dict[str, np.ndarray], held
     The six component sums and margin_pnl (the perp margin's financing cost) are on capital and add up to the
     period's total return. Two volatilities and Sharpe ratios, both annualised by HOURS_PER_YEAR: ann_vol and sharpe
     use the hourly variance as if hours were iid (sharpe_se is the HAC error of that ratio); ann_vol_lr and
-    sharpe_lr use the Bartlett long-run variance at hac_lags (stats.long_run_variance), n x the variance of the mean
-    under autocorrelation, so a persistent P&L shows a larger ann_vol_lr and a smaller sharpe_lr. A period of fewer
+    sharpe_lr use the Bartlett long-run variance at hac_lags (stats.long_run_variance, via hac_sharpe), n x the
+    variance of the mean under autocorrelation, so a persistent P&L shows a larger ann_vol_lr and a smaller
+    sharpe_lr. A period of fewer
     than 2 rows, or a flat one, has NaN Sharpe/SE/CI.
     bootstrap_dropped_fraction: share of bootstrap resamples without a Sharpe ratio (zero
     variance), left out of the interval; NaN unless bootstrap ran. n_adverse_unknown: trades without a known
@@ -163,14 +162,14 @@ def summarise_arrays(values: np.ndarray, components: dict[str, np.ndarray], held
     typical_hold = mean_hold if n_trades else 0.0
     hac_lags = max(0, min(n - 1, max(default_hac_lags(n), math.ceil(typical_hold))))
     block_length = min(n, max(default_block_length(n), math.ceil(2 * typical_hold)))
-    sharpe = se = ci_low = ci_high = dropped_fraction = sharpe_lr = math.nan
-    long_run = long_run_variance(values, hac_lags) if n else math.nan
-    if n >= 2 and np.ptp(values) > 0:
-        sharpe_lr = float(values.mean()) / math.sqrt(long_run) * math.sqrt(HOURS_PER_YEAR)
-    if n >= 2:
+    sharpe = se = ci_low = ci_high = dropped_fraction = sharpe_lr = long_run = math.nan
+    if n:
+        # one pass over the lags gives the HAC error and the long-run variance (the hot path's dominant cost)
         estimate = hac_sharpe(values, hac_lags, HOURS_PER_YEAR)
-        sharpe, se = estimate.sharpe, estimate.se
-        if bootstrap:
+        sharpe, se, long_run = estimate.sharpe, estimate.se, estimate.long_run_variance
+        if long_run > 0:
+            sharpe_lr = float(values.mean()) / math.sqrt(long_run) * math.sqrt(HOURS_PER_YEAR)
+        if bootstrap and n >= 2:
             ci_low, ci_high, n_dropped = block_bootstrap_sharpe_ci(values, block_length, BOOTSTRAP_RESAMPLES,
                                                                        periods_per_year=HOURS_PER_YEAR)
             dropped_fraction = n_dropped / BOOTSTRAP_RESAMPLES

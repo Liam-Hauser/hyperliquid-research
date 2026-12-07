@@ -77,6 +77,7 @@ class SharpeEstimate:
     sharpe: float
     se: float
     lags: int  # Bartlett truncation lag used; sharpe and se are scaled by sqrt(periods_per_year)
+    long_run_variance: float  # of the series itself at these lags (long_run_variance), per period, not annualised
 
 
 def default_hac_lags(n: int) -> int:
@@ -89,14 +90,17 @@ def default_block_length(n: int) -> int:
     return max(1, round(n ** (1 / 3)))
 
 
-def _bartlett_sum(centered: np.ndarray, lags: int) -> float:
-    """n times the Bartlett long-run variance of an already demeaned series: sum_t c_t^2 + 2 sum_{j=1..lags}
-    (1 - j/(lags+1)) sum_t c_t c_{t-j}."""
-    # einsum, not BLAS dot: measured ~6x faster on 31k-row series (no BLAS thread dispatch per call)
-    total = float(np.einsum("i,i->", centered, centered))
-    for j in range(1, min(lags, len(centered) - 1) + 1):
-        total += 2 * (1 - j / (lags + 1)) * float(np.einsum("i,i->", centered[j:], centered[:-j]))
-    return total
+def _bartlett_sums(centered: np.ndarray, lags: int) -> np.ndarray:
+    """Per row of a 2-D array of demeaned series, n times its Bartlett long-run variance: sum_t c_t^2
+    + 2 sum_{j=1..lags} (1 - j/(lags+1)) sum_t c_t c_{t+j} (lags >= n add exact zeros)."""
+    rows = centered.shape[0]
+    # every lag's sum in one einsum over a zero-padded sliding window (no copy of the windows): measured 2x faster
+    # than one einsum per lag at 3k rows and 39 lags, about equal at 31k
+    padded = np.concatenate([centered, np.zeros((rows, lags))], axis=1)
+    windows = np.lib.stride_tricks.sliding_window_view(padded, lags + 1, axis=1)     # (rows, n, lags + 1)
+    autocovariance_sums = np.einsum("ki,kij->kj", centered, windows)
+    weights = np.concatenate([[1.0], 2 * (1 - np.arange(1, lags + 1) / (lags + 1))])
+    return autocovariance_sums @ weights
 
 
 def long_run_variance(xs: np.ndarray, lags: int) -> float:
@@ -107,7 +111,7 @@ def long_run_variance(xs: np.ndarray, lags: int) -> float:
     xs = np.asarray(xs, dtype=float)
     if len(xs) == 0:
         return math.nan
-    return _bartlett_sum(xs - xs.mean(), lags) / len(xs)
+    return float(_bartlett_sums((xs - xs.mean())[np.newaxis], lags)[0]) / len(xs)
 
 
 def hac_sharpe(xs: np.ndarray, lags: int | None = None, periods_per_year: float = 1.0) -> SharpeEstimate:
@@ -120,22 +124,25 @@ def hac_sharpe(xs: np.ndarray, lags: int | None = None, periods_per_year: float 
     With lags = 0 this is the i.i.d. non-normal Sharpe variance of Lo (2002); the HAC version also
     absorbs autocorrelation (e.g. overlapping or serially dependent trade returns).
     Default lags: `default_hac_lags(n)`. A flat (zero-variance) or empty series gives nan.
+    long_run_variance is the series' own long_run_variance at the same lags, from the same pass over the lags
+    (0 for a flat series, nan for an empty one).
     """
     xs = np.asarray(xs, dtype=float)
     n = len(xs)
     if lags is None:
         lags = default_hac_lags(n)
     if n == 0 or np.ptp(xs) == 0:
-        return SharpeEstimate(math.nan, math.nan, lags)
+        return SharpeEstimate(math.nan, math.nan, lags, math.nan if n == 0 else 0.0)
     mu = xs.mean()
     centered = xs - mu
     sigma2 = float(np.mean(centered**2))
     sigma = math.sqrt(sigma2)
     # g' Omega g is the Bartlett long-run variance of the scalar series w_t = g' u_t (mean zero by construction)
     w = centered / sigma - mu / (2 * sigma**3) * (centered**2 - sigma2)
-    variance = max(_bartlett_sum(w, lags) / n / n, 0.0)
+    sum_w, sum_x = _bartlett_sums(np.vstack([w, centered]), lags)
+    variance = max(float(sum_w) / n / n, 0.0)
     scale = math.sqrt(periods_per_year)
-    return SharpeEstimate(float(mu) / sigma * scale, math.sqrt(variance) * scale, lags)
+    return SharpeEstimate(float(mu) / sigma * scale, math.sqrt(variance) * scale, lags, max(float(sum_x) / n, 0.0))
 
 
 @functools.lru_cache(maxsize=16)

@@ -121,6 +121,16 @@ def test_long_run_variance_bartlett_by_hand():
     assert math.isnan(long_run_variance(np.array([]), 1))
 
 
+def test_hac_sharpe_reports_the_long_run_variance_of_the_series():
+    xs = np.array([2., 0, 2, 0])
+    assert hac_sharpe(xs, lags=1).long_run_variance == pytest.approx(0.25, rel=1e-12)
+    rng = np.random.default_rng(5)
+    ys = rng.normal(0.1, 1, 300)
+    assert hac_sharpe(ys, lags=7).long_run_variance == pytest.approx(long_run_variance(ys, 7), rel=1e-12)
+    assert hac_sharpe(np.full(10, 0.1)).long_run_variance == 0
+    assert math.isnan(hac_sharpe(np.array([])).long_run_variance)
+
+
 def test_hac_sharpe_default_lags_are_reported():
     xs = np.random.default_rng(3).normal(0.1, 1, 100)
     assert hac_sharpe(xs).lags == default_hac_lags(100)
