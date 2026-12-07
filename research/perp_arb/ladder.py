@@ -22,7 +22,7 @@ import pandas as pd
 
 from research.cli_types import csv_list, number, utc_time
 from research.data.hl_market_client import HyperliquidMarketClient
-from research.perp_arb.accounting import hourly_pnl, trades_from_hourly
+from research.perp_arb.accounting import HOURLY_COLUMNS, TRADE_COLUMNS, hourly_pnl, trades_from_hourly
 from research.perp_arb.fees import FEE_TABLE_RETRIEVED, FEE_TABLE_SOURCE_URL, FEE_TIERS, LEG_COMBOS, FeeTier, round_trip_cost
 from research.perp_arb.frames import (
     HOUR, daily_extremes, excluded_hour_counts, executable_frame, funding_frame, load_rate_csv, maintenance_margins,
@@ -201,8 +201,10 @@ def _rates(config: LadderConfig) -> list[tuple[str, float | pd.Series]]:
     return rates
 
 
-def _stack(frames: list[pd.DataFrame]) -> pd.DataFrame:
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+def _stack(frames: list[pd.DataFrame], columns: list[str]) -> pd.DataFrame:
+    """The report cells' rows; without report cells (no taker/taker, m 1 or target 0 in the grid) an empty table
+    with the same columns."""
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=[*columns, *REPORT_KEY_COLUMNS])
 
 
 def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderConfig(), *, source=None,
@@ -274,7 +276,8 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
     if "not_run_reason" not in ladder:
         ladder["not_run_reason"] = None
     return LadderResult(
-        ladder=ladder, trades=_stack(out["trades"]), hourly=_stack(out["hourly"]), frames=frames_out,
+        ladder=ladder, trades=_stack(out["trades"], [*TRADE_COLUMNS, "adverse_move"]),
+        hourly=_stack(out["hourly"], HOURLY_COLUMNS), frames=frames_out,
         funding_check=excluded_hour_counts(base),
         regimes=funding_regimes(check_funding_records(present[["time", "coin", "funding_rate", "premium"]])),
         extremes=extremes, basis=spot_basis_snapshot(client, coins), margins=margins, coins=tuple(coins),
@@ -286,17 +289,41 @@ def _json_time(value) -> str | None:
     return None if pd.isna(value) else pd.Timestamp(value).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _json_safe(value):
+    """NaN/inf -> None (JSON null) and numpy scalars -> Python, so the dump cannot fail at the end of a long run."""
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _first_grid_point(rows: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
+    """The rows of the first value of each column (one r label / assumed spread) so spans count hours once."""
+    for name in columns:
+        if len(rows):
+            rows = rows[rows[name] == rows[name].iloc[0]]
+    return rows
+
+
 def _summary(result: LadderResult, config: LadderConfig, generated_at: str) -> dict:
     counts = result.funding_check.set_index("coin")
     trades = result.trades
+    ladder = result.ladder
     per_coin = {}
     for coin in result.coins:
-        coin_trades = trades[trades["coin"] == coin] if len(trades) else trades
+        coin_trades = trades[trades["coin"] == coin]
+        coin_ladder = ladder[ladder["coin"] == coin]
+        ran_full = coin_ladder[coin_ladder["not_run_reason"].isna() & (coin_ladder["period"] == "full")
+                               & (coin_ladder["leverage"] == config.leverages[0])]
         spans = {}
         for level, frame in result.frames.items():
-            rows = frame[(frame["coin"] == coin) & (frame["r_label"] == frame["r_label"].iloc[0])]
-            if level == "L2":
-                rows = rows[rows["assumed_half_spread_bp"] == rows["assumed_half_spread_bp"].iloc[0]]
+            rows = _first_grid_point(frame[frame["coin"] == coin],
+                                     ["r_label", "assumed_half_spread_bp"] if level == "L2" else ["r_label"])
             spans[level] = {"first": _json_time(rows["time"].min()), "last": _json_time(rows["time"].max()),
                             "rows": len(rows), "tradable_rows": int(rows["tradable"].sum())}
         spread_assumed_share = None
@@ -306,8 +333,16 @@ def _summary(result: LadderResult, config: LadderConfig, generated_at: str) -> d
             spread_assumed_share = float(tradable["spread_assumed"].mean()) if len(tradable) else None
         per_coin[coin] = {
             "excluded_hours": {name: int(counts.loc[coin, name]) for name in ("n_missing", "n_legacy", "n_mismatch")},
-            "report_cell_trades": {"n_closed_at_gap": int(coin_trades["closed_at_gap"].sum()) if len(coin_trades) else 0,
-                                   "n_open_at_end": int(coin_trades["open_at_end"].sum()) if len(coin_trades) else 0},
+            "report_cell_trades": {"n_closed_at_gap": int(coin_trades["closed_at_gap"].sum()),
+                                   "n_open_at_end": int(coin_trades["open_at_end"].sum())},
+            "grid_trades_full_period": {name: int(ran_full[name].sum()) if name in ran_full else 0
+                                        for name in ("n_trades", "n_closed_at_gap", "n_open_at_end")},
+            "ladder_risk": {
+                "max_bootstrap_dropped_fraction": coin_ladder["bootstrap_dropped_fraction"].max()
+                if "bootstrap_dropped_fraction" in coin_ladder else None,
+                "sum_n_adverse_unknown": int(coin_ladder["n_adverse_unknown"].sum())
+                if "n_adverse_unknown" in coin_ladder else 0,
+            },
             "data_spans": spans,
             "spread_assumed_share_of_l2_tradable_hours": spread_assumed_share,
             "maintenance_margin": result.margins.get(coin),
@@ -321,6 +356,11 @@ def _summary(result: LadderResult, config: LadderConfig, generated_at: str) -> d
         "out_of_sample_from": SPLIT_DATE,
         "report_cells": f"first tier ({config.tiers[0].name}), {REPORT_LEGS}, m 1, exit target 0 (L0: target 0); "
                         "hourly.parquet and trades.csv hold only these; report_cell_trades counts them",
+        "per_coin_counts": "report_cell_trades: the report cells' trades (trades.csv). grid_trades_full_period: summed "
+                           f"over every run ladder row with period full at leverage {config.leverages[0]} (every "
+                           "level, variant and cell; cells that share a round-trip fee repeat the same trades). "
+                           "ladder_risk: max of bootstrap_dropped_fraction and sum of n_adverse_unknown over all "
+                           "of the coin's ladder rows (every period and leverage, so the sum repeats trades)",
         "assumptions": {
             "l2_long_spot_only": not config.allow_short_spot,
             "short_spot_borrow_annual": config.borrow_annual if config.allow_short_spot else None,
@@ -351,7 +391,7 @@ def write_arb_report(out_dir: str, result: LadderResult, config: LadderConfig, g
         frame.to_parquet(os.path.join(out_dir, "frames", f"{level}.parquet"), index=False)
     result.extremes.to_parquet(os.path.join(out_dir, "frames", "daily_extremes.parquet"), index=False)
     with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as handle:
-        json.dump(_summary(result, config, generated_at), handle, indent=2, allow_nan=False, default=str)
+        json.dump(_json_safe(_summary(result, config, generated_at)), handle, indent=2, allow_nan=False, default=str)
     with open(os.path.join(out_dir, "DISCLAIMER.txt"), "w", encoding="utf-8") as handle:
         handle.write(DISCLAIMER + "\n")
 

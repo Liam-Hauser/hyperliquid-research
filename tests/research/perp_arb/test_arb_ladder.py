@@ -7,6 +7,7 @@ notional the trade earns convergence .002, funding .0006, rate -.0003, fees -.00
 (1 + 1/L = 1.5): (.0003 - 3 x .0001/2 margin cost) / 1.5 = .0001 -> $0.10 at 1k; components are on capital too
 (convergence .002/1.5, fees -.002/1.5).
 """
+import dataclasses
 import json
 
 import numpy as np
@@ -140,4 +141,29 @@ def test_write_arb_report_files(l1_result, tmp_path):
     coin = summary["per_coin"]["BTC"]
     assert coin["excluded_hours"] == {"n_missing": 0, "n_legacy": 0, "n_mismatch": 0}
     assert coin["report_cell_trades"] == {"n_closed_at_gap": 0, "n_open_at_end": 0}
+    assert coin["grid_trades_full_period"]["n_trades"] == 2          # decide_premium + no_lag, leverage 2
+    assert coin["ladder_risk"]["max_bootstrap_dropped_fraction"] == pytest.approx(
+        l1_result.ladder["bootstrap_dropped_fraction"].max())
+    assert coin["ladder_risk"]["sum_n_adverse_unknown"] == 0
     assert len(pd.read_csv(tmp_path / "ladder.csv")) == len(l1_result.ladder)
+
+
+def test_write_arb_report_without_report_cells(funding_loads, tmp_path):
+    # no taker/taker legs: no report cells, so trades and hourly are empty but keep their columns
+    config = dataclasses.replace(L1_CONFIG, legs=("maker/maker",))
+    result = run_ladder(["BTC"], "2025-01-01", "2025-01-02", config, client=fake_client())
+    assert result.trades.empty and "perp_side" in result.trades and "held" in result.hourly
+    write_arb_report(str(tmp_path), result, config, "20250102T000000Z")
+    summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert summary["per_coin"]["BTC"]["report_cell_trades"] == {"n_closed_at_gap": 0, "n_open_at_end": 0}
+    assert len(pd.read_parquet(tmp_path / "hourly.parquet")) == 0
+
+
+def test_write_arb_report_empty_level_frame_and_nan_become_null(l1_result, tmp_path):
+    result = dataclasses.replace(l1_result, frames={"L1": l1_result.frames["L1"].iloc[:0]},
+                                 margins={"BTC": float("nan")})
+    write_arb_report(str(tmp_path), result, L1_CONFIG, "20250102T000000Z")
+    text = (tmp_path / "summary.json").read_text(encoding="utf-8")
+    coin = json.loads(text)["per_coin"]["BTC"]
+    assert coin["data_spans"]["L1"] == {"first": None, "last": None, "rows": 0, "tradable_rows": 0}
+    assert coin["maintenance_margin"] is None and "NaN" not in text
