@@ -8,7 +8,7 @@ Bar `t` is the bar OPEN time (epoch ms); see the basis-screener spec §6.1."""
 
 from __future__ import annotations
 
-INTERVAL_MS = {"1h": 3_600_000}   # Phase A supports 1h only (parent spec §10.7)
+INTERVAL_MS = {"1h": 3_600_000, "1d": 86_400_000}
 MAX_BARS_PER_REQUEST = 4_000
 API_BAR_CAP = 5_000
 
@@ -32,7 +32,7 @@ def fetch_candles_chunked(client, dex: str, ticker: str, start_ms: int, end_ms: 
     """Raw API candle records for [start_ms, end_ms], oldest first, de-duplicated
     on open time. An empty chunk is normal (range before the market listed)."""
     if interval not in INTERVAL_MS:
-        raise ValueError(f"unsupported interval {interval!r}; Phase A supports {sorted(INTERVAL_MS)}")
+        raise ValueError(f"unsupported interval {interval!r}; supported: {sorted(INTERVAL_MS)}")
     by_open: dict[int, dict] = {}
     for s, e in chunk_ranges(start_ms, end_ms, INTERVAL_MS[interval]):
         records = client.fetch_candles(dex, ticker, s, e, interval=interval)

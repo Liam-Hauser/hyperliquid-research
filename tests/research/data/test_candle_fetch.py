@@ -59,3 +59,19 @@ def test_hitting_the_api_cap_inside_a_chunk_is_an_error():
 def test_unsupported_interval_is_a_hard_error():
     with pytest.raises(ValueError):
         fetch_candles_chunked(CappedFakeClient(0, H), "xyz", "X", 0, H, interval="15m")
+
+
+def test_daily_interval_supported():
+    day = 86_400_000
+
+    class Recorder:
+        def __init__(self):
+            self.calls = []
+
+        def fetch_candles(self, dex, ticker, start_ms, end_ms, interval="1h"):
+            self.calls.append((start_ms, end_ms, interval))
+            return []
+
+    client = Recorder()
+    fetch_candles_chunked(client, "", "BTC", 0, 5_000 * day, interval="1d")
+    assert client.calls == [(0, 4_000 * day, "1d"), (4_000 * day, 5_000 * day, "1d")]
