@@ -52,7 +52,7 @@ def rate_on_grid(rate: pd.Series, times: pd.DatetimeIndex) -> np.ndarray:
 def load_checked_funding(coins: Sequence[str], start, end, *, source=None) -> pd.DataFrame:
     """The funding records of coins in [start, end) (load_funding), time floored to the hour, checked against Phi
     (funding_function.check_funding_records: fits, fits_legacy, regime_id). Load and check once per run; every r
-    assumption reuses them (funding_frame). ValueError if a coin has no record or two records share an hour."""
+    assumption reuses them (funding_base). ValueError if a coin has no record or two records share an hour."""
     records = load_funding(list(coins), start, end, source=source)
     present = set(records["coin"])
     absent = [coin for coin in coins if coin not in present]
@@ -100,13 +100,8 @@ def with_rate(base: pd.DataFrame, r: float | pd.Series) -> pd.DataFrame:
     return frame
 
 
-def funding_frame(checked: pd.DataFrame, r: float | pd.Series) -> pd.DataFrame:
-    """The L0/L1 market frame (FRAME_COLUMNS) of one r assumption: with_rate(funding_base(checked), r)."""
-    return with_rate(funding_base(checked), r)
-
-
 def excluded_hour_counts(frame: pd.DataFrame, checked: pd.DataFrame) -> pd.DataFrame:
-    """Per coin, the hours that are not tradable and why: n_missing (a hole in the funding_frame grid), n_legacy
+    """Per coin, the hours that are not tradable and why: n_missing (a hole in the funding_base grid), n_legacy
     (record fits the pre-current rate = premium + LEGACY_OFFSET), n_mismatch (a record fitting neither formula);
     checked: the load_checked_funding records the frame was built from."""
     legacy = ~checked["fits"] & checked["fits_legacy"]
@@ -162,7 +157,8 @@ def _measured_half_spread(spreads: pd.DataFrame, names: pd.Series, bar_open: pd.
 
 
 def executable_base(funding: pd.DataFrame, client, spreads: pd.DataFrame) -> pd.DataFrame:
-    """The L2 market frame before the assumed half-spread: a funding frame plus Hyperliquid hourly perp and spot bars
+    """The L2 market frame before the assumed half-spread: a funding_base frame (it must not carry r_8h: with_rate adds
+    it after, ValueError otherwise) plus Hyperliquid hourly perp and spot bars
     (fetched once per coin and leg) and the measured half-spreads.
 
     Row h takes the bar that opens at h - 1h and closes at settlement h, so with the one-hour lag the entry mark is
@@ -176,6 +172,8 @@ def executable_base(funding: pd.DataFrame, client, spreads: pd.DataFrame) -> pd.
     # shortcut: a window ending near now may join the still-open bar's non-final close; irrelevant for historical
     runs, upgrade (drop the last bar) when the frame is built live
     """
+    if "r_8h" in funding:
+        raise ValueError("executable_base takes a funding_base frame without r_8h (with_rate adds it afterwards)")
     per_coin = []
     for coin, rows in funding.groupby("coin", sort=True):
         pair = spot_pair_of(coin).pair
@@ -187,6 +185,8 @@ def executable_base(funding: pd.DataFrame, client, spreads: pd.DataFrame) -> pd.
             raise ValueError(f"no hourly perp candles for {coin} in the funding frame's span")
         rows = rows.assign(bar_open=rows["time"] - HOUR).set_index("bar_open")
         rows = rows.loc[perp.index.min():perp.index.max()]
+        if rows.empty:
+            raise ValueError(f"no L2 rows for {coin}: its perp bars do not overlap the funding frame's span")
         rows = rows.join(perp[["open", "high", "low", "close"]].add_prefix("perp_")).join(spot["close"].rename("spot_close"))
         per_coin.append(rows.reset_index())
     frame = pd.concat(per_coin, ignore_index=True)
@@ -200,6 +200,7 @@ def executable_base(funding: pd.DataFrame, client, spreads: pd.DataFrame) -> pd.
 
 
 def check_assumed_half_spread(assumed_half_spread: float) -> None:
+    """ValueError unless the assumed half-spread (a fraction of price) is finite and >= 0."""
     if not (np.isfinite(assumed_half_spread) and assumed_half_spread >= 0):
         raise ValueError(f"assumed_half_spread must be finite and >= 0, got {assumed_half_spread}")
 
@@ -215,12 +216,6 @@ def with_assumed_half_spread(base: pd.DataFrame, assumed_half_spread: float) -> 
         measured = base[f"{leg}_measured_half_spread"].to_numpy()
         frame.insert(at, f"{leg}_half_spread", np.where(np.isnan(measured), assumed_half_spread, measured))
     return frame
-
-
-def executable_frame(funding: pd.DataFrame, client, spreads: pd.DataFrame, assumed_half_spread: float) -> pd.DataFrame:
-    """The L2 market frame of one assumed half-spread: with_assumed_half_spread(executable_base(...)). A grid
-    builds the base once instead (run_ladder)."""
-    return with_assumed_half_spread(executable_base(funding, client, spreads), assumed_half_spread)
 
 
 def max_leverages(client, coins: Sequence[str]) -> dict[str, float]:

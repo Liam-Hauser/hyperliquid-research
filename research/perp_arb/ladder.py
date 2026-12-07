@@ -282,6 +282,7 @@ def _levels(unit: _Unit):
         if name in config.levels:
             yield _Level(name, unit.coin, unit.r_label, math.nan, funding, unit.extremes, "both", 0.0,
                          unit.overlap_start)
+    del funding
     if unit.executable is not None:
         executable = with_rate(unit.executable, unit.r)
         directions = "both" if config.allow_short_spot else "long_spot"
@@ -385,11 +386,12 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
             frames_out[name] = pd.concat([with_rate(funding_by_coin[coin], r).assign(r_label=label)
                                           for label, r in rates for coin in sorted(coins)], ignore_index=True)
     if executable_by_coin:
-        frames_out["L2"] = pd.concat([
-            with_assumed_half_spread(with_rate(executable_by_coin[coin], r), bp / 1e4)
-            .assign(r_label=label, assumed_half_spread_bp=bp)
-            for label, r in rates for bp in config.assumed_half_spreads_bp for coin in sorted(coins)],
-            ignore_index=True)
+        pieces = []
+        for label, r in rates:
+            rated = {coin: with_rate(executable_by_coin[coin], r) for coin in sorted(coins)}
+            pieces += [with_assumed_half_spread(rated[coin], bp / 1e4).assign(r_label=label, assumed_half_spread_bp=bp)
+                       for bp in config.assumed_half_spreads_bp for coin in sorted(coins)]
+        frames_out["L2"] = pd.concat(pieces, ignore_index=True)
     ladder = pd.DataFrame(out["ladder"])
     ladder = ladder[[*CELL_COLUMNS, *[name for name in ladder.columns if name not in CELL_COLUMNS]]]
     if "not_run_reason" not in ladder:
