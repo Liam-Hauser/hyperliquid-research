@@ -149,9 +149,10 @@ def summarise_arrays(values: np.ndarray, components: dict[str, np.ndarray], held
     The six component sums and margin_pnl (the perp margin's financing cost) are on capital and add up to the
     period's total return. Two volatilities and Sharpe ratios, both annualised by HOURS_PER_YEAR: ann_vol and sharpe
     use the hourly variance as if hours were iid (sharpe_se is the HAC error of that ratio); ann_vol_lr and
-    sharpe_lr use the Bartlett long-run variance at hac_lags (stats.long_run_variance), the variance of the mean
+    sharpe_lr use the Bartlett long-run variance at hac_lags (stats.long_run_variance), n x the variance of the mean
     under autocorrelation, so a persistent P&L shows a larger ann_vol_lr and a smaller sharpe_lr. A period of fewer
-    than 2 rows, or a flat one, has NaN Sharpe/SE/CI. bootstrap_dropped_fraction: share of bootstrap resamples without a Sharpe ratio (zero
+    than 2 rows, or a flat one, has NaN Sharpe/SE/CI.
+    bootstrap_dropped_fraction: share of bootstrap resamples without a Sharpe ratio (zero
     variance), left out of the interval; NaN unless bootstrap ran. n_adverse_unknown: trades without a known
     adverse move; worst_adverse_move is NaN if any is unknown and n_liquidated counts only the known ones.
     returns_conditional_on_survival is True when n_liquidated > 0: the period's returns assume those trades

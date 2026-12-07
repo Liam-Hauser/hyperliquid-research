@@ -1,9 +1,10 @@
 """The realism ladder: every cell of the grid over coins x levels x r x fee tier x legs x threshold multiple x exit
 target x leverage (x assumed half-spread at L2), its report folder and the `arb-backtest` command.
 
-Levels (spec "The realism ladder"): L0 no fees, theta = 0, both directions; L1 fee tier per leg, theta = m k, both
-directions; L2 hourly perp and spot closes as marks, theta_h = m k(tier, legs, spreads_h), long spot only unless
-short spot is allowed (then with a borrow fee). Variants: decide_premium (delta from the published premium),
+Levels (spec "The realism ladder"): L0 no fees, theta = 0, both directions, short spot earns r (the paper's Table 1);
+L1 fee tier per leg, theta = m k, both directions, short spot earns no r (as at L2); L2 hourly perp and spot closes
+as marks, theta_h = m k(tier, legs, spreads_h), long spot only unless short spot is allowed (then with a borrow fee,
+and no r). Variants: decide_premium (delta from the published premium),
 decide_exec (L2 only, delta from the executable perp/spot spread, a diagnostic) and no_lag (the look-ahead
 diagnostic, report cells only, never ranked). No cell is selected: the whole grid is reported.
 """
@@ -216,7 +217,7 @@ def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
                 computed[key] = (str(error), None, None, {})
             else:
                 hourly = hourly_pnl(frame, held, fees_k / 2, marks="prices" if level.name == "L2" else "premium",
-                                    borrow_8h=level.borrow_8h)
+                                    borrow_8h=level.borrow_8h, short_spot_earns_r=level.name == "L0")
                 trades = trades_from_hourly(hourly)
                 adverse = worst_adverse_moves(trades, level.extremes)
                 metrics = _period_rows(hourly, trades, adverse, runnable, margin, periods)
@@ -444,6 +445,7 @@ def _summary(result: LadderResult, config: LadderConfig, generated_at: str) -> d
             "short_spot_borrow_annual": config.borrow_annual if config.allow_short_spot else None,
             "maker_legs_filled_at_touch_without_adverse_selection": True,
             "short_spot_proceeds_not_used_as_collateral": True,
+            "short_spot_earns_r_at_l0_only": True,
             "legacy_regime_hours_excluded_not_repriced": True,
             "l2_spreads_assumed_where_spread_assumed": True,
             "l0_l1_first_order_in_premium_on_hourly_average": True,

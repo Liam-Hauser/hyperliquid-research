@@ -56,7 +56,8 @@ def test_leverage_not_run_reason():
     assert leverage_not_run_reason(40, 40, 0.0125) is None
     assert leverage_not_run_reason(50, 40, 0.0125) == "leverage above maxLeverage 40"
     # a margin above 1/L (a higher margin tier than 1/(2 maxLeverage)) is liquidated on entry, never a crash later
-    assert leverage_not_run_reason(40, 50, 0.03) == "leverage 40 is liquidated on entry: 1/leverage <= maintenance margin 0.03"
+    assert (leverage_not_run_reason(40, 50, 0.03)
+            == "leverage 40 is liquidated on entry: 1/leverage <= maintenance margin 0.03")
 
 
 def daily_bars():

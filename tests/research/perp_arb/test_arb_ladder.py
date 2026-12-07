@@ -93,6 +93,9 @@ def test_run_ladder_l0_has_no_fees_and_both_directions(funding_loads):
     assert set(ran["tier"]) == {"none"} and set(ran["legs"]) == {"none"}
     # theta = 0, target 0: delta_4 = -.0001 closes the short and flips to long perp in the same row
     assert 1 in set(result.trades["perp_side"])
+    # L0 is paper-ideal: the long perp held at row 5 earns r_8h/8 = .0008/8 on its short spot, the short pays it 3 h
+    trades = result.trades[result.trades["variant"] == "decide_premium"].set_index("perp_side")
+    assert trades.loc[1, "rate_pnl"] == pytest.approx(0.0001) and trades.loc[-1, "rate_pnl"] == pytest.approx(-0.0003)
     # target +2 bp is above theta = 0: listed as not run, never dropped
     not_run = result.ladder[result.ladder["exit_target"] == 0.0002]
     assert len(not_run) == 1 and "exit_target" in not_run["not_run_reason"].iloc[0]
@@ -236,7 +239,8 @@ def test_ladder_numbers_are_pinned(monkeypatch, tmp_path):
     """ladder and trades equal the output of commit e77ee44 (before the performance work) to 1e-12, compared after
     the same CSV round trip (17 significant digits: exact for float64). Regenerated since only for intended changes:
     the ladder columns ann_vol_lr, sharpe_lr, returns_conditional_on_survival added and meets_min_order_1k dropped
-    (every other value unchanged)."""
+    (every other value unchanged); then L0's long-perp trades credited +r (rate_pnl and total of those trades, and
+    the return-derived L0 ladder columns moved; L1 and L2 unchanged)."""
     result = golden_run(monkeypatch, workers=1)
     for table, golden in ((result.ladder, GOLDEN), (result.trades, GOLDEN_TRADES)):
         write_golden(table, tmp_path / "now.csv.gz")

@@ -141,6 +141,16 @@ def test_rate_is_paid_on_long_spot_and_not_earned_on_short_spot():
     assert gapped["gap"].tolist() == [False, True, False, False] and gapped["total"].notna().all()
 
 
+def test_paper_ideal_short_spot_earns_r():
+    """short_spot_earns_r (L0, the paper's Table 1): long perp / short spot earns +r_8h/8 = +1e-4 per held hour;
+    the long-spot side still pays -1e-4."""
+    frame = market_frame([0.001] * 4, [0] * 4, r_8h=0.0008)
+    long_perp = hourly_pnl(frame, np.array([0, 1, 1, 0]), 0.0, short_spot_earns_r=True)
+    short_perp = hourly_pnl(frame, np.array([0, -1, -1, 0]), 0.0, short_spot_earns_r=True)
+    assert long_perp["rate_pnl"].to_numpy() == pytest.approx([0, 1e-4, 1e-4, 0], abs=1e-15)
+    assert short_perp["rate_pnl"].to_numpy() == pytest.approx([0, -1e-4, -1e-4, 0], abs=1e-15)
+
+
 def test_never_trading_gives_empty_trades():
     frame = market_frame([0.001] * 3, [0] * 3)
     trades = trades_from_hourly(hourly_pnl(frame, np.zeros(3, dtype=np.int8), 0.001))
