@@ -35,7 +35,7 @@ from research.perp_arb.metrics import (
     BOOTSTRAP_RESAMPLES, SPLIT_DATE, capital_returns, leverage_not_run_reason, margin_cost, period_masks,
     summarise_arrays, trade_rows, worst_adverse_moves,
 )
-from research.perp_arb.pairs import DEFAULT_COINS, SPOT_PAIRS, THIN_COINS, spot_basis_snapshot, validate_spot_pairs
+from research.perp_arb.pairs import DEFAULT_COINS, SPOT_PAIRS, THIN_COINS, spot_basis_snapshot
 from research.perp_arb.strategy import ExitTargetAboveThreshold, StrategyParams, held_positions
 from research.timeutil import format_utc, parse_time
 
@@ -288,7 +288,8 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
     """
     client = client or HyperliquidMarketClient(max_retries=2, max_weight_per_min=600, cache=True)
     coins = list(coins)
-    validate_spot_pairs(client.spot_meta(), coins)
+    # first: validates the pairs (fail fast) and takes the snapshot before the long compute
+    basis = spot_basis_snapshot(client, coins)
     max_leverage = max_leverages(client, coins)
     margins = {coin: maintenance_margin(max_leverage[coin]) for coin in coins}
     start_ms, end_ms = parse_time(start), parse_time(end)
@@ -354,7 +355,7 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
         hourly=_stack(out["hourly"], HOURLY_COLUMNS), frames=frames_out,
         funding_check=excluded_hour_counts(base),
         regimes=funding_regimes(check_funding_records(present[["time", "coin", "funding_rate", "premium"]])),
-        extremes=extremes, basis=spot_basis_snapshot(client, coins), margins=margins, coins=tuple(coins),
+        extremes=extremes, basis=basis, margins=margins, coins=tuple(coins),
         start=format_utc(start_ms, "%Y-%m-%dT%H:%M:%SZ"), end=format_utc(end_ms, "%Y-%m-%dT%H:%M:%SZ"),
     )
 

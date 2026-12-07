@@ -57,6 +57,27 @@ def test_validate_spot_pairs_rejects_a_pair_not_quoted_in_usdc():
         validate_spot_pairs(odd, ["BTC"])
 
 
+def test_validate_spot_pairs_names_a_pair_whose_token_is_missing():
+    missing = copy.deepcopy(SPOT_META)
+    missing["universe"][0]["tokens"] = [999, 0]
+    with pytest.raises(ValueError, match=r"BTC: spot pair @142 lists token index 999, which is not in spotMeta tokens"):
+        validate_spot_pairs(missing, ["BTC"])
+
+
+def test_validate_spot_pairs_reports_a_wrapped_flag_mismatch_as_such(monkeypatch):
+    # the name matches the table (UBTC/USDC); only the table's wrapped flag is wrong
+    monkeypatch.setitem(pairs.SPOT_PAIRS, "BTC", pairs.SpotPair("BTC", "@142", "UBTC", False))
+    with pytest.raises(ValueError, match=r"BTC: spot pair @142 base UBTC is a wrapper match .* wrapped=False"):
+        validate_spot_pairs(SPOT_META, ["BTC"])
+
+
+def test_spot_basis_snapshot_missing_spot_ctx_is_nan():
+    client = FakeClient(meta=PERP_META, spot_meta_and_ctxs=[SPOT_META, SPOT_CTXS[:1]], perp_ctxs=PERP_CTXS)
+    frame = spot_basis_snapshot(client, ["BTC", "HYPE"]).set_index("coin")
+    assert pd.isna(frame.loc["BTC", "spot_mid"]) and pd.isna(frame.loc["BTC", "basis_bp"])
+    assert frame.loc["HYPE", "spot_mid"] == 30.5
+
+
 def test_spot_basis_snapshot_keys_ctx_by_coin():
     client = FakeClient(meta=PERP_META, spot_meta_and_ctxs=[SPOT_META, SPOT_CTXS], perp_ctxs=PERP_CTXS)
     frame = spot_basis_snapshot(client, ["BTC", "HYPE"]).set_index("coin")

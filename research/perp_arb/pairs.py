@@ -53,9 +53,10 @@ def spot_pair_of(coin: str) -> SpotPair:
 
 
 def validate_spot_pairs(spot_meta: dict, coins: Sequence[str]) -> None:
-    """Raise ValueError naming the coin whose table row disagrees with spotMeta: pair missing, base token not
-    the expected name (nor related to the perp name the way `wrapped` says), or quote not USDC (the table is
-    curated by hand and token indices can be re-listed)."""
+    """Raise ValueError naming the coin and pair whose table row disagrees with spotMeta: pair missing, a token
+    index missing from spotMeta tokens, base/quote not the expected names (quote USDC), or the base related to the
+    perp name otherwise than the table's `wrapped` flag says (the table is curated by hand and token indices can be
+    re-listed)."""
     token_name = {token["index"]: token["name"] for token in spot_meta["tokens"]}
     universe = {entry["name"]: entry for entry in spot_meta["universe"]}
     for coin in coins:
@@ -63,17 +64,25 @@ def validate_spot_pairs(spot_meta: dict, coins: Sequence[str]) -> None:
         entry = universe.get(row.pair)
         if entry is None:
             raise ValueError(f"{coin}: spot pair {row.pair} is not in spotMeta")
-        base, quote = (token_name.get(index) for index in entry["tokens"])
-        matched = _match_base_token(coin, base)
-        expected_match = "wrapper" if row.wrapped else "exact"
-        if (base, quote) != (row.base_token, QUOTE_TOKEN) or matched is None or matched[0] != expected_match:
+        missing = [index for index in entry["tokens"] if index not in token_name]
+        if missing:
+            raise ValueError(f"{coin}: spot pair {row.pair} lists token index {missing[0]}, which is not in "
+                             "spotMeta tokens")
+        base, quote = (token_name[index] for index in entry["tokens"])
+        if (base, quote) != (row.base_token, QUOTE_TOKEN):
             raise ValueError(f"{coin}: spot pair {row.pair} is {base}/{quote} in spotMeta, "
                              f"expected {row.base_token}/{QUOTE_TOKEN}")
+        matched = _match_base_token(coin, base)
+        if matched is None or matched[0] != ("wrapper" if row.wrapped else "exact"):
+            how = "an unrelated" if matched is None else f"a {matched[0]}"
+            raise ValueError(f"{coin}: spot pair {row.pair} base {base} is {how} match for {coin}, but the table "
+                             f"says wrapped={row.wrapped}")
 
 
 def spot_basis_snapshot(client, coins: Sequence[str]) -> pd.DataFrame:
     """Now: spot mid vs perp oracle price per coin. Columns: coin, pair, base_token, wrapped, spot_mid, oracle_px,
-    basis_bp = (spot_mid / oracle_px - 1) * 1e4. Read-only; floats (a display snapshot, nothing is stored)."""
+    basis_bp = (spot_mid / oracle_px - 1) * 1e4. Read-only; floats (a display snapshot, nothing is stored). A pair
+    without a spot context has NaN spot_mid and basis_bp."""
     spot_meta, spot_ctxs = client.spot_meta_and_asset_ctxs()
     validate_spot_pairs(spot_meta, coins)
     spot_ctx = {ctx["coin"]: ctx for ctx in spot_ctxs}
@@ -82,8 +91,8 @@ def spot_basis_snapshot(client, coins: Sequence[str]) -> pd.DataFrame:
     rows = []
     for coin in coins:
         row = spot_pair_of(coin)
-        ctx = spot_ctx[row.pair]
-        spot_mid = _mid_px(ctx)
+        ctx = spot_ctx.get(row.pair)
+        spot_mid = _mid_px(ctx) if ctx else float("nan")
         oracle_px = float(perp_ctx[coin]["oraclePx"])
         rows.append({"coin": coin, "pair": row.pair, "base_token": row.base_token, "wrapped": row.wrapped,
                      "spot_mid": spot_mid, "oracle_px": oracle_px, "basis_bp": (spot_mid / oracle_px - 1) * 1e4})

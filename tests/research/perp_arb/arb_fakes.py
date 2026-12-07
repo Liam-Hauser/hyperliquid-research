@@ -19,10 +19,6 @@ class FakeClient:
         self.calls.append(("meta", dex))
         return self._meta
 
-    def spot_meta(self):
-        self.calls.append(("spot_meta",))
-        return self._spot_meta_and_ctxs[0]
-
     def spot_meta_and_asset_ctxs(self):
         self.calls.append(("spot_meta_and_asset_ctxs",))
         return self._spot_meta_and_ctxs

@@ -137,6 +137,22 @@ def test_leverage_above_max_is_not_run_and_liquidated_cells_are_flagged(funding_
     assert only_too_high.trades.empty and only_too_high.hourly.empty
 
 
+def test_run_ladder_takes_the_basis_snapshot_before_any_compute(funding_loads, monkeypatch):
+    def broken(client, coins):
+        raise RuntimeError("spot contexts unavailable")
+    monkeypatch.setattr(ladder, "spot_basis_snapshot", broken)
+    with pytest.raises(RuntimeError, match="spot contexts unavailable"):
+        run_ladder(["BTC"], "2025-01-01", "2025-01-02", L1_CONFIG, client=fake_client())
+    assert funding_loads == []
+
+
+def test_run_ladder_without_spot_ctx_has_nan_basis(funding_loads):
+    client = fake_client()
+    client._spot_meta_and_ctxs = [SPOT_META, []]
+    result = run_ladder(["BTC"], "2025-01-01", "2025-01-02", L1_CONFIG, client=client)
+    assert result.basis["spot_mid"].isna().all() and result.basis["basis_bp"].isna().all()
+
+
 def test_run_ladder_rejects_coin_without_spot_pair(funding_loads):
     with pytest.raises(ValueError, match="xyz:NVDA"):
         run_ladder(["xyz:NVDA"], "2025-01-01", "2025-01-02", L1_CONFIG, client=fake_client())
