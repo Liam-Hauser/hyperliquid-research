@@ -3,12 +3,23 @@
 Spot pairs are wire names "@<index>" quoted in USDC; Unit-wrapped bases (UBTC, ...) are the spot leg of the
 native perp of the same coin. HYPE is native on spot (not wrapped).
 """
+import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import pandas as pd
 
+from research.data.candle_fetch import INTERVAL_MS, fetch_candles_chunked
+from research.data.hl_market_client import default_client
+from research.timeutil import now_ms, parse_time
+
 QUOTE_TOKEN = "USDC"
+WRAPPER_PREFIXES = ("U", "H", "O", "X")
+K_SCALE = 1000                     # a `k` perp (kPEPE) quotes 1000 units of the token
+MAX_MID_DEVIATION = 0.01
+SPOT_HISTORY_START = "2023-01-01"  # daily spot candles are requested from here to find a pair's first bar
+DISCOVERY_COLUMNS = ["coin", "pair", "base_token", "quote", "match", "scale", "perp_mid", "spot_mid", "deviation_bp",
+                     "perp_volume_usd_24h", "spot_volume_usd_24h", "first_spot_bar", "spot_age_days", "in_curated"]
 
 
 @dataclass(frozen=True)
@@ -74,3 +85,74 @@ def spot_basis_snapshot(client, coins: Sequence[str]) -> pd.DataFrame:
         rows.append({"coin": coin, "pair": row.pair, "base_token": row.base_token, "wrapped": row.wrapped,
                      "spot_mid": spot_mid, "oracle_px": oracle_px, "basis_bp": (spot_mid / oracle_px - 1) * 1e4})
     return pd.DataFrame(rows)
+
+
+def _match_base_token(perp_name: str, base_token: str) -> tuple[str, int] | None:
+    """How a spot base token relates to a perp name: (match, scale) or None."""
+    if base_token == perp_name:
+        return "exact", 1
+    if base_token[:1] in WRAPPER_PREFIXES and base_token[1:] == perp_name:
+        return "wrapper", 1
+    if perp_name.startswith("k") and len(perp_name) > 1:
+        unit = perp_name[1:]
+        if base_token == unit or (base_token[:1] in WRAPPER_PREFIXES and base_token[1:] == unit):
+            return "k", K_SCALE
+    return None
+
+
+def _mid_and_volume(ctx: dict) -> tuple[float, float] | None:
+    mid_px = float(ctx.get("midPx") or ctx.get("markPx") or 0)
+    return (mid_px, float(ctx.get("dayNtlVlm") or 0)) if mid_px > 0 else None
+
+
+def discover_pairs(client) -> pd.DataFrame:
+    """Every live native perp x every Hyperliquid spot pair whose base token matches its name and whose spot mid is
+    within MAX_MID_DEVIATION of the perp mid (DISCOVERY_COLUMNS; sorted by spot 24 h volume, descending). `quote` is
+    the spot pair's quote token: USDC pairs trade like the curated ones, others (USDT0, USDE, ...) need a conversion
+    the backtester does not do. Read-only; promoting a candidate is an edit to SPOT_PAIRS."""
+    spot_meta, spot_ctxs = client.spot_meta_and_asset_ctxs()
+    spot_ctx = {ctx["coin"]: ctx for ctx in spot_ctxs}      # never index-aligned with the spot universe
+    token_name = {token["index"]: token["name"] for token in spot_meta["tokens"]}
+    perp_meta, perp_ctxs = client.meta_and_asset_ctxs()
+    now = now_ms()
+    rows = []
+    for asset, perp in zip(perp_meta["universe"], perp_ctxs):
+        perp_mid_volume = None if asset.get("isDelisted") else _mid_and_volume(perp)
+        if perp_mid_volume is None:
+            continue
+        for entry in spot_meta["universe"]:
+            base_token, quote = (token_name[index] for index in entry["tokens"])
+            matched = _match_base_token(asset["name"], base_token)
+            spot_mid_volume = _mid_and_volume(spot_ctx[entry["name"]]) if entry["name"] in spot_ctx else None
+            if matched is None or spot_mid_volume is None:
+                continue
+            (match, scale), (perp_mid, perp_volume), (spot_mid, spot_volume) = matched, perp_mid_volume, spot_mid_volume
+            ratio = scale * spot_mid / perp_mid
+            if abs(ratio - 1) > MAX_MID_DEVIATION:
+                continue
+            bars = fetch_candles_chunked(client, "", entry["name"], parse_time(SPOT_HISTORY_START), now, interval="1d")
+            first_bar_ms = int(bars[0]["t"]) if bars else None
+            curated = SPOT_PAIRS.get(asset["name"])
+            rows.append({
+                "coin": asset["name"], "pair": entry["name"], "base_token": base_token, "quote": quote,
+                "match": match, "scale": scale, "perp_mid": perp_mid, "spot_mid": spot_mid,
+                "deviation_bp": (ratio - 1) * 1e4, "perp_volume_usd_24h": perp_volume,
+                "spot_volume_usd_24h": spot_volume,
+                "first_spot_bar": pd.NaT if first_bar_ms is None else pd.Timestamp(first_bar_ms, unit="ms", tz="UTC"),
+                "spot_age_days": float("nan") if first_bar_ms is None else (now - first_bar_ms) / INTERVAL_MS["1d"],
+                "in_curated": curated is not None and curated.pair == entry["name"]})
+    frame = pd.DataFrame(rows, columns=DISCOVERY_COLUMNS)
+    return frame.sort_values("spot_volume_usd_24h", ascending=False, kind="stable").reset_index(drop=True)
+
+
+def run_arb_pairs(args: argparse.Namespace) -> None:
+    frame = discover_pairs(default_client())
+    print(frame.to_string(index=False))
+    if args.csv:
+        frame.to_csv(args.csv, index=False)
+
+
+def add_arb_pairs_parser(subparsers) -> None:
+    p = subparsers.add_parser("arb-pairs", help="list every perp vs Hyperliquid spot pair candidate (read only)")
+    p.add_argument("--csv", help="also write the table to this CSV file")
+    p.set_defaults(func=run_arb_pairs)

@@ -10,7 +10,7 @@ import pytest
 import research.cli as cli
 from research.cli import IDEA_REGISTRY, build_arg_parser, main
 from research.marketdata import funding_sync, viewer_cli
-from research.perp_arb import ladder
+from research.perp_arb import ladder, pairs
 from research.marketdata.assets import UnavailableCoins
 from research.ideas.simple_quoter import SimpleQuoterIdea
 
@@ -63,7 +63,7 @@ def test_main_dispatches_every_command_via_func():
     subcommands = next(a for a in build_arg_parser()._actions if isinstance(a, argparse._SubParsersAction))
     assert set(subcommands.choices) == {"backfill", "run", "sweep", "screen", "collect", "backfill-funding",
                                         "export", "inventory", "watch", "status-page", "backup", "restore",
-                                        "arb-backtest"}
+                                        "arb-backtest", "arb-pairs"}
     for name, sub in subcommands.choices.items():
         assert callable(sub.get_default("func")), name
 
@@ -171,6 +171,20 @@ def test_arb_backtest_parses():
                                           "--end", "2025-02-01", "--levels", "L0,L1"])
     assert args.levels == ["L0", "L1"] and args.coins == ["BTC"]
     assert args.source is None and args.out_dir == "arb_output" and not args.allow_short_spot
+
+
+def test_arb_pairs_parses():
+    assert build_arg_parser().parse_args(["arb-pairs", "--csv", "out.csv"]).csv == "out.csv"
+    assert build_arg_parser().parse_args(["arb-pairs"]).csv is None
+
+
+def test_arb_pairs_prints_the_frame_and_writes_the_csv(monkeypatch, tmp_path, capsys):
+    frame = pd.DataFrame({"coin": ["BTC"], "pair": ["@142"], "spot_volume_usd_24h": [1.5e7]})
+    monkeypatch.setattr(pairs, "default_client", lambda: "client")
+    monkeypatch.setattr(pairs, "discover_pairs", lambda client: frame if client == "client" else None)
+    csv_path = tmp_path / "pairs.csv"
+    main(["arb-pairs", "--csv", str(csv_path)])
+    assert "@142" in capsys.readouterr().out and pd.read_csv(csv_path)["coin"].tolist() == ["BTC"]
 
 
 def test_arb_backtest_dispatches_to_run_ladder_and_writes_the_report(monkeypatch, tmp_path, capsys):
