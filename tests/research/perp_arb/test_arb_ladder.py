@@ -184,6 +184,44 @@ def test_run_ladder_l2_is_long_spot_only_with_assumed_spreads(funding_loads):
     assert result.frames["L2"]["spread_assumed"].all()
 
 
+def test_rate_csv_label_and_values_reach_ladder_csv(funding_loads, tmp_path):
+    # csv r 109.5 %/yr -> r_8h .001 > i, x* = .0015, delta = p - .0015 = [-.0002, .0028, .0018, .0003, -.0003, -.0002]:
+    # the same trade (rows 2-4 short). Per notional: convergence .002 + funding .0006 - rate 3 x .001/8 - fees .002
+    # = .000225; on capital at L 2: (.000225 - 3 x .001/8/2) / 1.5 = .000025 -> $0.025 at 1k
+    rate_path = tmp_path / "r.csv"
+    rate_path.write_text("time,r_annual\n2025-01-01 00:00,1.095\n", encoding="utf-8")
+    config = dataclasses.replace(L1_CONFIG, rate_csv=str(rate_path))
+    result = run_ladder(["BTC"], "2025-01-01", "2025-01-02", config, client=fake_client())
+    write_arb_report(str(tmp_path / "out"), result, config, "20250102T000000Z")
+    written = pd.read_csv(tmp_path / "out" / "ladder.csv")
+    csv_row = one_row(written, r_label="csv", variant="decide_premium", period="full")
+    assert csv_row["n_trades"] == 1
+    assert csv_row["rate_pnl"] == pytest.approx(-0.000375 / 1.5)
+    assert csv_row["pnl_usd_1k"] == pytest.approx(0.025)
+    assert one_row(written, r_label="x", variant="decide_premium", period="full")["pnl_usd_1k"] == pytest.approx(0.1)
+
+
+def test_short_spot_allowed_at_l2_pays_the_borrow_fee(monkeypatch):
+    # mirror of the one-trade case: delta = p - .0013 = [0, -.003, -.002, -.0005, .0001, 0] -> long perp / short spot
+    # held at rows 2-4. Borrow 10.95 %/yr = .0001 per 8 h: 3 x -.0001/8 = -.0000375 per notional, -.000025 on capital
+    # at L 2; flat prices -> no convergence; L2 credits no r to the short spot
+    premiums = [0.0013, -0.0017, -0.0007, 0.0008, 0.0014, 0.0013]
+    records = funding_frame_rows("BTC", "2025-01-01", premiums, funding_rate_hourly(np.array(premiums)))
+    monkeypatch.setattr(frames, "load_funding", lambda coins, s, e, *, source=None: records)
+    monkeypatch.setattr(frames, "load_trades", lambda name, s, e, *, source=None: (_ for _ in ()).throw(
+        ValueError(f"{UNKNOWN_COIN_PREFIX}: {name}")))
+    first_open = DAY0_MS - HOUR_MS
+    client = fake_client(hourly_candles(first_open, [100] * 6), hourly_candles(first_open, [100] * 6))
+    config = dataclasses.replace(L1_CONFIG, levels=("L2",), assumed_half_spreads_bp=(0,), allow_short_spot=True,
+                                 borrow_annual=0.1095)
+    result = run_ladder(["BTC"], "2025-01-01", "2025-01-02", config, client=client)
+    full = one_row(result.ladder, variant="decide_premium", period="full")
+    assert full["n_trades"] == 1 and pd.isna(full["not_run_reason"])
+    assert full["borrow_pnl"] == pytest.approx(-0.000025) and full["rate_pnl"] == 0
+    trade = one_row(result.trades, variant="decide_premium")
+    assert trade["perp_side"] == 1 and trade["borrow_pnl"] == pytest.approx(-0.0000375)
+
+
 def test_write_arb_report_files(l1_result, tmp_path):
     write_arb_report(str(tmp_path), l1_result, L1_CONFIG, "20250102T000000Z")
     for name in ("ladder.csv", "trades.csv", "hourly.parquet", "funding_check.csv", "basis.csv", "summary.json",
