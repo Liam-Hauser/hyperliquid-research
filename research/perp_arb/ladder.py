@@ -27,10 +27,10 @@ from research.data.hl_market_client import HyperliquidMarketClient
 from research.perp_arb.accounting import COMPONENTS, HOURLY_COLUMNS, TRADE_COLUMNS, hourly_pnl, trades_from_hourly
 from research.perp_arb.fees import FEE_TABLE_RETRIEVED, FEE_TABLE_SOURCE_URL, FEE_TIERS, LEG_COMBOS, FeeTier, round_trip_cost
 from research.perp_arb.frames import (
-    HOUR, daily_extremes, excluded_hour_counts, executable_frame, funding_frame, load_rate_csv, maintenance_margin,
-    max_leverages, measured_spreads,
+    HOUR, daily_extremes, excluded_hour_counts, executable_frame, funding_frame, load_checked_funding, load_rate_csv,
+    maintenance_margin, max_leverages, measured_spreads,
 )
-from research.perp_arb.funding_function import check_funding_records, deviation, funding_regimes, rate_8h_from_annual
+from research.perp_arb.funding_function import deviation, funding_regimes, rate_8h_from_annual
 from research.perp_arb.metrics import (
     BOOTSTRAP_RESAMPLES, SPLIT_DATE, capital_returns, leverage_not_run_reason, margin_cost, period_masks,
     summarise_arrays, trade_rows, worst_adverse_moves,
@@ -294,7 +294,8 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
     margins = {coin: maintenance_margin(max_leverage[coin]) for coin in coins}
     start_ms, end_ms = parse_time(start), parse_time(end)
     extremes = daily_extremes(client, coins, start_ms - DAY_MS, end_ms)
-    funding_by_rate = {label: funding_frame(coins, start, end, r, source=source) for label, r in _rates(config)}
+    checked = load_checked_funding(coins, start, end, source=source)
+    funding_by_rate = {label: funding_frame(checked, r) for label, r in _rates(config)}
 
     l2_frames: dict[tuple[str, float], pd.DataFrame] = {}
     if "L2" in config.levels:
@@ -336,8 +337,6 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
         done = [_run_unit(*unit) for unit in units]
     out = {name: [item for unit_out in done for item in unit_out[name]] for name in ("ladder", "hourly", "trades")}
 
-    base = next(iter(funding_by_rate.values()))
-    present = base[base["premium"].notna()]
     frames_out = {}
     for name in ("L0", "L1"):
         if name in config.levels:
@@ -353,8 +352,8 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
     return LadderResult(
         ladder=ladder, trades=_stack(out["trades"], [*TRADE_COLUMNS, "adverse_move"]),
         hourly=_stack(out["hourly"], HOURLY_COLUMNS), frames=frames_out,
-        funding_check=excluded_hour_counts(base),
-        regimes=funding_regimes(check_funding_records(present[["time", "coin", "funding_rate", "premium"]])),
+        funding_check=excluded_hour_counts(next(iter(funding_by_rate.values())), checked),
+        regimes=funding_regimes(checked),
         extremes=extremes, basis=basis, margins=margins, coins=tuple(coins),
         start=format_utc(start_ms, "%Y-%m-%dT%H:%M:%SZ"), end=format_utc(end_ms, "%Y-%m-%dT%H:%M:%SZ"),
     )

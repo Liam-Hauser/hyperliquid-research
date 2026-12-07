@@ -4,8 +4,8 @@ import pytest
 
 from research.perp_arb import frames
 from research.perp_arb.frames import (
-    FRAME_COLUMNS, daily_extremes, excluded_hour_counts, executable_frame, funding_frame, load_rate_csv,
-    maintenance_margin, max_leverages, measured_spreads, rate_on_grid,
+    FRAME_COLUMNS, daily_extremes, excluded_hour_counts, executable_frame, funding_frame, load_checked_funding,
+    load_rate_csv, maintenance_margin, max_leverages, measured_spreads, rate_on_grid,
 )
 from arb_fakes import FakeClient, candle, funding_frame_rows, hourly_candles, market_frame, trade_rows
 
@@ -18,13 +18,17 @@ def patch_funding(monkeypatch, records: pd.DataFrame):
     monkeypatch.setattr(frames, "load_funding", lambda coins, start, end, *, source=None: records)
 
 
+def checked(coins=("BTC",)) -> pd.DataFrame:
+    return load_checked_funding(list(coins), "2025-01-01", "2025-01-02")
+
+
 def two_hours(rate_of_second=RATE):
     return funding_frame_rows("BTC", "2025-01-01", [PREMIUM, PREMIUM], [RATE, rate_of_second])
 
 
 def test_funding_frame_columns_and_floor(monkeypatch):
     patch_funding(monkeypatch, two_hours())
-    frame = funding_frame(["BTC"], "2025-01-01", "2025-01-02", 0.05)
+    frame = funding_frame(checked(), 0.05)
     assert list(frame.columns) == ["time", "coin", "premium", "funding_rate", "fits", "regime_id", "r_8h", "tradable"]
     assert list(frame["time"]) == [pd.Timestamp("2025-01-01 00:00", tz="UTC"), pd.Timestamp("2025-01-01 01:00", tz="UTC")]
     assert frame["tradable"].tolist() == [True, True]
@@ -35,7 +39,7 @@ def test_funding_frame_fills_a_missing_hour(monkeypatch):
     records = pd.concat([funding_frame_rows("BTC", "2025-01-01 00:00", [PREMIUM], [RATE]),
                          funding_frame_rows("BTC", "2025-01-01 02:00", [PREMIUM], [RATE])], ignore_index=True)
     patch_funding(monkeypatch, records)
-    frame = funding_frame(["BTC"], "2025-01-01", "2025-01-02", 0.05)
+    frame = funding_frame(checked(), 0.05)
     assert len(frame) == 3
     hole = frame.iloc[1]
     assert np.isnan(hole["premium"]) and np.isnan(hole["funding_rate"])
@@ -49,21 +53,21 @@ def test_funding_frame_fills_a_missing_hour(monkeypatch):
 def test_funding_frame_mismatch_hour_not_tradable(monkeypatch):
     records = funding_frame_rows("BTC", "2025-01-01", [PREMIUM] * 3, [RATE, RATE + 1e-6, RATE])
     patch_funding(monkeypatch, records)
-    frame = funding_frame(["BTC"], "2025-01-01", "2025-01-02", 0.05)
+    frame = funding_frame(checked(), 0.05)
     assert frame["tradable"].tolist() == [True, False, True]
     assert frame["r_8h"].notna().all()
 
 
-def test_funding_frame_coin_without_records_is_an_error(monkeypatch):
+def test_load_checked_funding_coin_without_records_is_an_error(monkeypatch):
     patch_funding(monkeypatch, two_hours())
     with pytest.raises(ValueError, match="ETH"):
-        funding_frame(["BTC", "ETH"], "2025-01-01", "2025-01-02", 0.05)
+        checked(("BTC", "ETH"))
 
 
 def test_funding_frame_hourly_rate_series(monkeypatch):
     patch_funding(monkeypatch, two_hours())
     rate = pd.Series([0.05, 0.10], index=pd.DatetimeIndex(["2025-01-01 00:00", "2025-01-01 01:00"], tz="UTC"))
-    frame = funding_frame(["BTC"], "2025-01-01", "2025-01-02", rate)
+    frame = funding_frame(checked(), rate)
     assert frame["r_8h"].to_numpy() == pytest.approx(np.array([0.05, 0.10]) / 1095)
 
 
@@ -113,15 +117,15 @@ def mixed_records():
 
 def test_funding_frame_legacy_hour_not_tradable(monkeypatch):
     patch_funding(monkeypatch, mixed_records())
-    frame = funding_frame(["BTC"], "2025-01-01", "2025-01-02", 0.05)
+    frame = funding_frame(checked(), 0.05)
     assert frame["tradable"].tolist() == [True, False, False, True, False, True]
     assert frame["r_8h"].notna().all()
 
 
 def test_excluded_hour_counts_split_missing_legacy_mismatch(monkeypatch):
     patch_funding(monkeypatch, mixed_records())
-    frame = funding_frame(["BTC"], "2025-01-01", "2025-01-02", 0.05)
-    counts = excluded_hour_counts(frame)
+    frame = funding_frame(checked(), 0.05)
+    counts = excluded_hour_counts(frame, checked())
     assert counts.to_dict("records") == [{"coin": "BTC", "n_missing": 1, "n_legacy": 1, "n_mismatch": 1}]
 
 
@@ -129,8 +133,17 @@ def test_funding_frame_does_not_mutate_the_loaded_records(monkeypatch):
     records = two_hours()
     before = records.copy()
     patch_funding(monkeypatch, records)
-    funding_frame(["BTC"], "2025-01-01", "2025-01-02", 0.05)
+    funding_frame(checked(), 0.05)
     pd.testing.assert_frame_equal(records, before)
+
+
+def test_load_checked_funding_flags_and_regimes(monkeypatch):
+    patch_funding(monkeypatch, mixed_records())
+    records = checked()
+    assert records["time"].tolist() == list(pd.date_range("2025-01-01", periods=6, freq="h", tz="UTC").delete(2))
+    assert records["fits"].tolist() == [True, False, True, False, True]
+    assert records["fits_legacy"].tolist() == [False, True, False, False, False]
+    assert records["regime_id"].tolist() == [0, 1, 2, 3, 4]
 
 
 # ---- L2: measured spreads and the executable frame ----

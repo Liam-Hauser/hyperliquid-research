@@ -44,14 +44,10 @@ def rate_on_grid(rate: pd.Series, times: pd.DatetimeIndex) -> np.ndarray:
     return rate_8h_from_annual(on_grid.to_numpy())
 
 
-def funding_frame(coins: Sequence[str], start, end, r: float | pd.Series, *, source=None) -> pd.DataFrame:
-    """The L0/L1 market frame: full hourly grid per coin from its first to its last funding record.
-
-    r is an annual constant or an hourly r_annual Series (load_rate_csv). Holes get NaN premium and funding,
-    fits False, tradable False and the previous row's regime_id. Each coin's grid ends at its own last record
-    (trailing gaps are not padded), so coins' grids are not aligned: later code must not assume they are.
-    # shortcut: legacy-regime hours excluded, not re-priced; upgrade if the owner wants 2023 hours priced under LEGACY_OFFSET
-    """
+def load_checked_funding(coins: Sequence[str], start, end, *, source=None) -> pd.DataFrame:
+    """The funding records of coins in [start, end) (load_funding), time floored to the hour, checked against Phi
+    (funding_function.check_funding_records: fits, fits_legacy, regime_id). Load and check once per run; every r
+    assumption reuses them (funding_frame). ValueError if a coin has no record or two records share an hour."""
     records = load_funding(list(coins), start, end, source=source)
     present = set(records["coin"])
     absent = [coin for coin in coins if coin not in present]
@@ -60,7 +56,19 @@ def funding_frame(coins: Sequence[str], start, end, r: float | pd.Series, *, sou
     records = records.assign(time=records["time"].dt.floor("h"))
     if records.duplicated(["coin", "time"]).any():
         raise ValueError("two funding records fall in the same hour")
-    checked = check_funding_records(records)
+    return check_funding_records(records)
+
+
+def funding_frame(checked: pd.DataFrame, r: float | pd.Series) -> pd.DataFrame:
+    """The L0/L1 market frame from load_checked_funding records: full hourly grid per coin from its first to its
+    last funding record.
+
+    r is an annual constant or an hourly r_annual Series (load_rate_csv). Holes get NaN premium and funding,
+    fits False, tradable False and the previous row's regime_id. Each coin's grid ends at its own last record
+    (trailing gaps are not padded), so coins' grids are not aligned: later code must not assume they are.
+    # shortcut: legacy-regime hours excluded, not re-priced; upgrade if the owner wants 2023 hours priced under
+    LEGACY_OFFSET
+    """
     per_coin = []
     for coin, group in checked.groupby("coin", sort=True):
         grid = pd.date_range(group["time"].min(), group["time"].max(), freq="h", name="time")
@@ -75,11 +83,10 @@ def funding_frame(coins: Sequence[str], start, end, r: float | pd.Series, *, sou
     return frame[FRAME_COLUMNS]
 
 
-def excluded_hour_counts(frame: pd.DataFrame) -> pd.DataFrame:
-    """Per coin, the hours that are not tradable and why: n_missing (no record), n_legacy (record fits the
-    pre-current rate = premium + LEGACY_OFFSET), n_mismatch (a record fitting neither formula)."""
-    present = frame[frame["premium"].notna()]
-    checked = check_funding_records(present[["time", "coin", "funding_rate", "premium"]])
+def excluded_hour_counts(frame: pd.DataFrame, checked: pd.DataFrame) -> pd.DataFrame:
+    """Per coin, the hours that are not tradable and why: n_missing (a hole in the funding_frame grid), n_legacy
+    (record fits the pre-current rate = premium + LEGACY_OFFSET), n_mismatch (a record fitting neither formula);
+    checked: the load_checked_funding records the frame was built from."""
     legacy = ~checked["fits"] & checked["fits_legacy"]
     mismatch = ~checked["fits"] & ~checked["fits_legacy"]
     counts = pd.DataFrame({"coin": checked["coin"], "n_legacy": legacy, "n_mismatch": mismatch}).groupby("coin").sum()

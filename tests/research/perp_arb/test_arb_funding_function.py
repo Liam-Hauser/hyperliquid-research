@@ -25,10 +25,11 @@ def test_funding_rate_hourly_current_regime():
     assert out == pytest.approx([1.25e-05, 6.25e-05], abs=ABS)
 
 
-def test_implied_premium_point():
-    assert implied_premium(0.0) == pytest.approx(-5e-4, abs=ABS)
-    assert implied_premium(rate_8h_from_annual(0.10)) == pytest.approx(0.10 / 1095 - 5e-4, abs=ABS)
-    assert implied_premium(rate_8h_from_annual(0.15)) == pytest.approx(0.15 / 1095 + 5e-4, abs=ABS)
+def test_implied_premium_point_is_a_degenerate_band():
+    assert implied_premium(0.0) == (pytest.approx(-5e-4, abs=ABS), pytest.approx(-5e-4, abs=ABS))
+    for r_annual, x_star in ((0.10, 0.10 / 1095 - 5e-4), (0.15, 0.15 / 1095 + 5e-4)):
+        low, high = implied_premium(rate_8h_from_annual(r_annual))
+        assert low == high == pytest.approx(x_star, abs=ABS)
 
 
 def test_implied_premium_band_at_interest():
@@ -39,7 +40,7 @@ def test_implied_premium_band_at_interest():
 
 def test_phi_of_implied_premium_returns_r():
     for r in [0.0, 0.10 / 1095, 0.15 / 1095]:
-        assert 8 * funding_rate_hourly(implied_premium(r)) == pytest.approx(r, abs=ABS)
+        assert 8 * funding_rate_hourly(implied_premium(r)[0]) == pytest.approx(r, abs=ABS)
 
 
 def test_phi_is_flat_across_the_band_at_interest():
@@ -50,7 +51,7 @@ def test_phi_is_flat_across_the_band_at_interest():
 
 
 def test_fair_value():
-    assert fair_value(100.0, 0.0) == pytest.approx(99.95, abs=ABS)
+    assert fair_value(100.0, 0.0) == (pytest.approx(99.95, abs=ABS), pytest.approx(99.95, abs=ABS))
     low, high = fair_value(100.0, 1e-4)
     assert (low, high) == (pytest.approx(99.96, abs=ABS), pytest.approx(100.06, abs=ABS))
 

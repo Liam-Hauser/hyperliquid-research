@@ -66,25 +66,26 @@ def _is_at_interest(r_8h):
     return np.abs(np.asarray(r_8h, dtype=float) - INTEREST_8H) <= RATE_TOLERANCE
 
 
-def implied_premium(r_8h: float) -> float | tuple[float, float]:
-    """x*(r): the premium at which Phi pays r. A point, or the band (i - c, i + c) when r = i (Prop. 2)."""
+def implied_premium(r_8h: float) -> tuple[float, float]:
+    """x*(r) as a band (low, high): the premiums at which Phi pays r. (i - c, i + c) when r = i (Prop. 2), else the
+    single point x* = r + c sgn(r - i) as low == high, so callers never branch on the type."""
     if _is_at_interest(r_8h):
         return INTEREST_8H - CLAMP_8H, INTEREST_8H + CLAMP_8H
-    return float(r_8h + CLAMP_8H * np.sign(r_8h - INTEREST_8H))
+    x_star = float(r_8h + CLAMP_8H * np.sign(r_8h - INTEREST_8H))
+    return x_star, x_star
 
 
-def fair_value(oracle_px: float, r_8h: float) -> float | tuple[float, float]:
-    """F* = (1 + x*) S; the interval of prices when r = i."""
-    x_star = implied_premium(r_8h)
-    if isinstance(x_star, tuple):
-        return (1 + x_star[0]) * oracle_px, (1 + x_star[1]) * oracle_px
-    return (1 + x_star) * oracle_px
+def fair_value(oracle_px: float, r_8h: float) -> tuple[float, float]:
+    """The market maker's fair-value API: the no-arbitrage perp price band F* = ((1 + x_low) S, (1 + x_high) S) for
+    oracle price S and rate r_8h; low == high (a single price) unless r = i, where every price in the band is
+    arbitrage-free."""
+    x_low, x_high = implied_premium(r_8h)
+    return (1 + x_low) * oracle_px, (1 + x_high) * oracle_px
 
 
 def cost_band(oracle_px: float, r_8h: float, round_trip_cost: float) -> tuple[float, float]:
     """No-trade band ((1 + x_low - k) S, (1 + x_high + k) S): Prop. 3 to first order in k."""
-    x_star = implied_premium(r_8h)
-    x_low, x_high = x_star if isinstance(x_star, tuple) else (x_star, x_star)
+    x_low, x_high = implied_premium(r_8h)
     return (1 + x_low - round_trip_cost) * oracle_px, (1 + x_high + round_trip_cost) * oracle_px
 
 

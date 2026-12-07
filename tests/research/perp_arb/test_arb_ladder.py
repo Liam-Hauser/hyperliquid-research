@@ -85,6 +85,14 @@ def test_run_ladder_l1_cell_matches_accounting_example(l1_result):
     assert len(l1_result.hourly[l1_result.hourly["variant"] == "decide_premium"]) == 6
 
 
+def test_run_ladder_loads_and_checks_funding_once_per_run(funding_loads):
+    config = dataclasses.replace(L1_CONFIG, rates_annual=(("x", 0.876), ("0%", 0.0)))
+    result = run_ladder(["BTC"], "2025-01-01", "2025-01-02", config, client=fake_client())
+    assert funding_loads == [["BTC"]]
+    assert set(result.ladder["r_label"]) == {"x", "0%"}
+    assert set(result.frames["L1"].groupby("r_label")["r_8h"].first().round(12)) == {0.0008, 0.0}
+
+
 def test_run_ladder_l0_has_no_fees_and_both_directions(funding_loads):
     config = LadderConfig(levels=("L0",), rates_annual=(("x", 0.876),), leverages=(2,))
     result = run_ladder(["BTC"], "2025-01-01", "2025-01-02", config, client=fake_client())
