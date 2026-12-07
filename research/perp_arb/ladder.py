@@ -416,9 +416,9 @@ def _summary(result: LadderResult, config: LadderConfig, generated_at: str) -> d
                 if "bootstrap_dropped_fraction" in coin_ladder else None,
                 "sum_n_adverse_unknown": int(coin_ladder["n_adverse_unknown"].sum())
                 if "n_adverse_unknown" in coin_ladder else 0,
-                "n_cells_returns_conditional_on_survival":
-                    int(coin_ladder.loc[coin_ladder["period"] == "full", "returns_conditional_on_survival"].eq(True).sum())
-                    if "returns_conditional_on_survival" in coin_ladder else 0,
+                "n_cells_returns_conditional_on_survival": int(
+                    coin_ladder.loc[coin_ladder["period"] == "full", "returns_conditional_on_survival"].eq(True).sum())
+                if "returns_conditional_on_survival" in coin_ladder else 0,
             },
             "data_spans": spans,
             "spread_assumed_share_of_l2_tradable_hours": spread_assumed_share,
