@@ -1,0 +1,77 @@
+"""State-machine tests, each hand-traced (theta = 0.001, target 0, all tradable unless stated).
+
+Decision at row h uses delta_h only; with lag, held[h+1] is that decision.
+* entry/exit: delta [0, .003, .002, .0005, -.0001, 0]: row 1 enters (pos -1, held from row 2); rows 2-3 stay
+  (delta > 0); row 4 closes (delta <= 0, held[4] still -1 as the exit mark is the next hour); row 5 flat.
+  lag -> [0,0,-1,-1,-1,0]; no lag shows the decision at its own row -> [0,-1,-1,-1,0,0].
+* long perp: delta [0,-.003,-.002,0]: row 1 enters pos +1; row 3 delta 0 >= -0 closes -> held [0,0,1,1];
+  long_spot never takes pos +1 -> all 0.
+* flip: [.003,-.003,-.003]: row 0 enters -1; row 1 closes (delta <= 0) and re-enters +1 in the same row
+  -> held [0,-1,1].
+* max hold 2 on delta .003 x5: row 0 enters (age 0); row 1 age 1; row 2 age 2 -> expired, closes, no re-entry
+  that row; row 3 enters again -> held [0,-1,-1,0,-1].
+* untradable row 2 of [T,T,F,T]: row 0 enters, held[1] = -1, row 2 forced flat (held 0, pos reset), row 3 held 0
+  (the pre-gap position is gone) and enters -> [0,-1,0,0].
+* threshold array [.003,.001,.001] on delta .002: row 0 below its threshold, row 1 enters -> [0,0,-1].
+"""
+import numpy as np
+import pytest
+
+from research.perp_arb.strategy import StrategyParams, held_positions
+
+THETA = 0.001
+
+
+def run(delta, params=StrategyParams(), tradable=None, threshold=THETA):
+    delta = np.array(delta, dtype=float)
+    tradable = np.ones(len(delta), dtype=bool) if tradable is None else np.array(tradable)
+    return held_positions(delta, tradable, threshold, params).tolist()
+
+
+def test_lagged_entry_and_exit():
+    assert run([0, 0.003, 0.002, 0.0005, -0.0001, 0]) == [0, 0, -1, -1, -1, 0]
+
+
+def test_no_lag_diagnostic_is_one_hour_earlier():
+    assert run([0, 0.003, 0.002, 0.0005, -0.0001, 0], StrategyParams(lag=False)) == [0, -1, -1, -1, 0, 0]
+
+
+def test_long_spot_only_blocks_long_perp():
+    delta = [0, -0.003, -0.002, 0]
+    assert run(delta, StrategyParams(directions="both")) == [0, 0, 1, 1]
+    assert run(delta, StrategyParams(directions="long_spot")) == [0, 0, 0, 0]
+
+
+def test_flip_in_one_hour():
+    assert run([0.003, -0.003, -0.003]) == [0, -1, 1]
+
+
+def test_max_hold_closes_without_same_hour_reentry():
+    assert run([0.003] * 5, StrategyParams(max_hold_hours=2)) == [0, -1, -1, 0, -1]
+
+
+def test_untradable_hour_forces_flat():
+    assert run([0.003] * 4, tradable=[True, True, False, True]) == [0, -1, 0, 0]
+
+
+def test_untradable_hour_is_flat_without_lag_too():
+    assert run([0.003] * 4, StrategyParams(lag=False), tradable=[True, True, False, True]) == [-1, -1, 0, -1]
+
+
+def test_threshold_array():
+    assert run([0.002] * 3, threshold=np.array([0.003, 0.001, 0.001])) == [0, 0, -1]
+
+
+def test_positive_exit_target_closes_short_earlier():
+    # short enters at row 0; delta .0004 <= target .0005 closes at row 1
+    assert run([0.003, 0.0004, 0.0004], StrategyParams(exit_target=0.0005)) == [0, -1, 0]
+
+
+def test_nan_delta_on_a_tradable_row_is_an_error():
+    with pytest.raises(ValueError, match="NaN"):
+        run([0.0, float("nan")])
+
+
+def test_unknown_direction_is_an_error():
+    with pytest.raises(ValueError, match="directions"):
+        StrategyParams(directions="short_spot")
