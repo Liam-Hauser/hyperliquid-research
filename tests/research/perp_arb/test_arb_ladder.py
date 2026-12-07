@@ -110,6 +110,30 @@ def test_run_ladder_reports_cells_with_target_above_threshold_as_not_run(funding
     assert decided.loc[decided["exit_target"] == -0.0002, "not_run_reason"].isna().all()
 
 
+def test_leverage_above_max_is_not_run_and_liquidated_cells_are_flagged(funding_loads, tmp_path):
+    # maxLeverage 40 -> m = 1/80. The short trade's adverse move on the daily bar is 103/98 - 1 = .0510: inside the
+    # liquidation distance at L 2 ((1/2 - m)/(1 + m) = .4815), beyond it at L 30 ((1/30 - m)/(1 + m) = .0206)
+    config = dataclasses.replace(L1_CONFIG, leverages=(2, 30, 50))
+    result = run_ladder(["BTC"], "2025-01-01", "2025-01-02", config, client=fake_client())
+    decided = result.ladder[result.ladder["variant"] == "decide_premium"]
+    too_high = decided[decided["leverage"] == 50]
+    assert len(too_high) == 1 and too_high["period"].iloc[0] == "full"
+    assert too_high["not_run_reason"].iloc[0] == "leverage above maxLeverage 40"
+    assert too_high["sharpe"].isna().all()
+    safe, liquidated = (one_row(decided, leverage=leverage, period="full") for leverage in (2, 30))
+    assert safe["n_liquidated"] == 0 and not safe["returns_conditional_on_survival"]
+    assert liquidated["n_liquidated"] == 1 and liquidated["returns_conditional_on_survival"]
+    assert safe["pnl_usd_1k"] == pytest.approx(0.1)          # the feasible cells are unchanged
+    write_arb_report(str(tmp_path), result, config, "20250102T000000Z")
+    risk = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))["per_coin"]["BTC"]["ladder_risk"]
+    assert risk["n_cells_returns_conditional_on_survival"] == 2      # decide_premium and no_lag at L 30, period full
+    # no runnable leverage: nothing is computed, every row says why
+    only_too_high = run_ladder(["BTC"], "2025-01-01", "2025-01-02", dataclasses.replace(L1_CONFIG, leverages=(50,)),
+                               client=fake_client())
+    assert (only_too_high.ladder["not_run_reason"] == "leverage above maxLeverage 40").all()
+    assert only_too_high.trades.empty and only_too_high.hourly.empty
+
+
 def test_run_ladder_rejects_coin_without_spot_pair(funding_loads):
     with pytest.raises(ValueError, match="xyz:NVDA"):
         run_ladder(["xyz:NVDA"], "2025-01-01", "2025-01-02", L1_CONFIG, client=fake_client())
@@ -210,7 +234,9 @@ def write_golden(table: pd.DataFrame, path) -> None:
 
 def test_ladder_numbers_are_pinned(monkeypatch, tmp_path):
     """ladder and trades equal the output of commit e77ee44 (before the performance work) to 1e-12, compared after
-    the same CSV round trip (17 significant digits: exact for float64)."""
+    the same CSV round trip (17 significant digits: exact for float64). Regenerated since only for intended changes:
+    the ladder columns ann_vol_lr, sharpe_lr, returns_conditional_on_survival added and meets_min_order_1k dropped
+    (every other value unchanged)."""
     result = golden_run(monkeypatch, workers=1)
     for table, golden in ((result.ladder, GOLDEN), (result.trades, GOLDEN_TRADES)):
         write_golden(table, tmp_path / "now.csv.gz")

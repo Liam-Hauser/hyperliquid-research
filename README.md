@@ -139,7 +139,7 @@ bbo = load_bbo("BTC", "2026-11-13", "2026-11-14", source="export/run_17")       
 gaps = load_gaps("BTC", "2026-11-13", "2026-11-14")
 ```
 
-The arbitrage backtester has the same plain-Python entry: `research.perp_arb.ladder.run_ladder(coins, start, end, config, source=...)` returns the ladder, trades and hourly frames that `arb-backtest` writes.
+The arbitrage backtester has the same plain-Python entry: `research.perp_arb.ladder.run_ladder(coins, start, end, config, source=...)` returns the ladder, trades and hourly frames that `arb-backtest` writes. Reading `ladder.csv`: a row with `returns_conditional_on_survival` True had a trade whose worst adverse move went beyond the perp leg's liquidation distance, so its returns assume that trade survived; leverages above a coin's `maxLeverage` are listed as not run; `ann_vol`/`sharpe` treat hours as iid, `ann_vol_lr`/`sharpe_lr` use the long-run (autocorrelation-aware) variance.
 
 From a shell:
 

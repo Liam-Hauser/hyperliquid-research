@@ -5,7 +5,7 @@ import pytest
 from research.perp_arb import frames
 from research.perp_arb.frames import (
     FRAME_COLUMNS, daily_extremes, excluded_hour_counts, executable_frame, funding_frame, load_rate_csv,
-    maintenance_margins, measured_spreads, rate_on_grid,
+    maintenance_margin, max_leverages, measured_spreads, rate_on_grid,
 )
 from arb_fakes import FakeClient, candle, funding_frame_rows, hourly_candles, market_frame, trade_rows
 
@@ -90,11 +90,12 @@ def test_daily_extremes_uses_daily_candles():
     assert {call[5] for call in client.calls if call[0] == "fetch_candles"} == {"1d"}
 
 
-def test_maintenance_margins():
+def test_max_leverages_and_maintenance_margin():
     client = FakeClient(meta={"universe": [{"name": "BTC", "maxLeverage": 40}, {"name": "HYPE", "maxLeverage": 10}]})
-    assert maintenance_margins(client, ["BTC", "HYPE"]) == {"BTC": 0.0125, "HYPE": 0.05}
+    assert max_leverages(client, ["BTC", "HYPE"]) == {"BTC": 40, "HYPE": 10}
+    assert (maintenance_margin(40), maintenance_margin(10)) == (0.0125, 0.05)
     with pytest.raises(ValueError, match="ETH"):
-        maintenance_margins(client, ["BTC", "ETH"])
+        max_leverages(client, ["BTC", "ETH"])
 
 
 LEGACY_PREMIUM, LEGACY_RATE = -0.0009133368, -0.0006133368   # the 2023-05-12 BTC record: rate = premium + 3e-4

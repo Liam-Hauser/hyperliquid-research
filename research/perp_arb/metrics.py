@@ -1,6 +1,6 @@
-"""Metrics of one coin's hourly P&L as returns on capital: annualised return and volatility, HAC Sharpe with a
-block-bootstrap interval, drawdown, trade statistics, liquidation risk, dollar columns, and the period masks
-(full, in/out of sample, per year, per Phi regime, overlap).
+"""Metrics of one coin's hourly P&L as returns on capital: annualised return and volatility (iid and long-run), HAC
+Sharpe with a block-bootstrap interval, drawdown, trade statistics, liquidation risk, dollar columns, and the period
+masks (full, in/out of sample, per year, per Phi regime, overlap).
 
 Capital per unit perp notional is 1 + 1/L (the spot leg's notional plus the perp margin 1/L). Dollar P&L is
 additive in the returns: a fixed capital, no reinvestment.
@@ -11,15 +11,14 @@ import numpy as np
 import pandas as pd
 
 from research.perp_arb.accounting import COMPONENTS
-from research.stats import block_bootstrap_sharpe_ci, default_block_length, default_hac_lags, hac_sharpe, percentile
+from research.stats import (
+    block_bootstrap_sharpe_ci, default_block_length, default_hac_lags, hac_sharpe, long_run_variance, percentile,
+)
 
 HOURS_PER_YEAR = 8760
 SPLIT_DATE = "2025-06-01"
 CAPITALS_USD = (1_000, 10_000)
 BOOTSTRAP_RESAMPLES = 500
-# Hyperliquid rejects orders below $10: the example error "Order must have minimum value of $10." under "Place an
-# order" in https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint (read 2026-12-07)
-MIN_ORDER_NOTIONAL_USD = 10.0
 
 
 def margin_cost(held: np.ndarray, r_8h: np.ndarray, leverage: float) -> np.ndarray:
@@ -37,6 +36,16 @@ def capital_returns(hourly: pd.DataFrame, leverage: float) -> pd.Series:
     margin = margin_cost(hourly["held"].to_numpy(), hourly["r_8h"].to_numpy(dtype=float), leverage)
     values = (hourly["total"].to_numpy() - margin) / (1 + 1 / leverage)
     return pd.Series(values, index=pd.DatetimeIndex(hourly["time"]))
+
+
+def leverage_not_run_reason(leverage: float, max_leverage: float, maintenance_margin: float) -> str | None:
+    """Why a leverage cannot be run for a coin, else None: above the coin's maxLeverage (meta()), or liquidated on
+    entry (1/L <= m, where liquidation_distance raises). Checked before any compute, so no cell fails mid-run."""
+    if leverage > max_leverage:
+        return f"leverage above maxLeverage {max_leverage:g}"
+    if 1 / leverage <= maintenance_margin:
+        return f"leverage {leverage:g} is liquidated on entry: 1/leverage <= maintenance margin {maintenance_margin:g}"
+    return None
 
 
 def liquidation_distance(leverage: float, maintenance_margin: float, perp_side: int) -> float:
@@ -138,17 +147,25 @@ def summarise_arrays(values: np.ndarray, components: dict[str, np.ndarray], held
     the period.
 
     The six component sums and margin_pnl (the perp margin's financing cost) are on capital and add up to the
-    period's total return. Sharpe is annualised; a period of fewer than 2 rows, or a flat one, has NaN
-    Sharpe/SE/CI. bootstrap_dropped_fraction: share of bootstrap resamples without a Sharpe ratio (zero
+    period's total return. Two volatilities and Sharpe ratios, both annualised by HOURS_PER_YEAR: ann_vol and sharpe
+    use the hourly variance as if hours were iid (sharpe_se is the HAC error of that ratio); ann_vol_lr and
+    sharpe_lr use the Bartlett long-run variance at hac_lags (stats.long_run_variance), the variance of the mean
+    under autocorrelation, so a persistent P&L shows a larger ann_vol_lr and a smaller sharpe_lr. A period of fewer
+    than 2 rows, or a flat one, has NaN Sharpe/SE/CI. bootstrap_dropped_fraction: share of bootstrap resamples without a Sharpe ratio (zero
     variance), left out of the interval; NaN unless bootstrap ran. n_adverse_unknown: trades without a known
-    adverse move; worst_adverse_move is NaN if any is unknown and n_liquidated counts only the known ones."""
+    adverse move; worst_adverse_move is NaN if any is unknown and n_liquidated counts only the known ones.
+    returns_conditional_on_survival is True when n_liquidated > 0: the period's returns assume those trades
+    survived, so they are not the returns of a strategy that would have been liquidated."""
     n = len(values)
     n_trades = len(hold_hours)
     mean_hold = float(hold_hours.mean()) if n_trades else math.nan
     typical_hold = mean_hold if n_trades else 0.0
     hac_lags = max(0, min(n - 1, max(default_hac_lags(n), math.ceil(typical_hold))))
     block_length = min(n, max(default_block_length(n), math.ceil(2 * typical_hold)))
-    sharpe = se = ci_low = ci_high = dropped_fraction = math.nan
+    sharpe = se = ci_low = ci_high = dropped_fraction = sharpe_lr = math.nan
+    long_run = long_run_variance(values, hac_lags) if n else math.nan
+    if n >= 2 and np.ptp(values) > 0:
+        sharpe_lr = float(values.mean()) / math.sqrt(long_run) * math.sqrt(HOURS_PER_YEAR)
     if n >= 2:
         estimate = hac_sharpe(values, hac_lags, HOURS_PER_YEAR)
         sharpe, se = estimate.sharpe, estimate.se
@@ -160,12 +177,14 @@ def summarise_arrays(values: np.ndarray, components: dict[str, np.ndarray], held
     mean_return = float(values.mean()) if n else math.nan
     short_distance = liquidation_distance(leverage, maintenance_margin, -1)
     distance = np.where(perp_side == -1, short_distance, liquidation_distance(leverage, maintenance_margin, 1))
+    n_liquidated = int((adverse_moves > distance).sum())
     adverse_unknown = np.isnan(adverse_moves)
     capital_per_notional = 1 + 1 / leverage
     out = {
         "ann_return": mean_return * HOURS_PER_YEAR,
         "ann_vol": float(values.std()) * math.sqrt(HOURS_PER_YEAR) if n else math.nan,
-        "sharpe": sharpe, "sharpe_se": se, "sharpe_ci_low": ci_low, "sharpe_ci_high": ci_high,
+        "ann_vol_lr": math.sqrt(long_run * HOURS_PER_YEAR),
+        "sharpe": sharpe, "sharpe_lr": sharpe_lr, "sharpe_se": se, "sharpe_ci_low": ci_low, "sharpe_ci_high": ci_high,
         "bootstrap_dropped_fraction": dropped_fraction, "hac_lags": hac_lags, "block_length": block_length,
         "max_drawdown": float((np.maximum.accumulate(cumulative) - cumulative).max()),
         "n_trades": n_trades, "mean_hold_hours": mean_hold,
@@ -177,7 +196,8 @@ def summarise_arrays(values: np.ndarray, components: dict[str, np.ndarray], held
         "margin_pnl": -float(margin.sum()) / capital_per_notional,
         "liquidation_distance": short_distance,
         "worst_adverse_move": (math.nan if adverse_unknown.any() else float(adverse_moves.max())) if n_trades else 0.0,
-        "n_liquidated": int((adverse_moves > distance).sum()),
+        "n_liquidated": n_liquidated,
+        "returns_conditional_on_survival": n_liquidated > 0,
         "n_adverse_unknown": int(adverse_unknown.sum()),
     }
     for capital in CAPITALS_USD:
@@ -185,5 +205,4 @@ def summarise_arrays(values: np.ndarray, components: dict[str, np.ndarray], held
         out[f"pnl_usd_{label}"] = float(values.sum()) * capital
         out[f"ann_pnl_usd_{label}"] = mean_return * HOURS_PER_YEAR * capital
     out["leg_notional_usd_1k"] = leg_notional_usd(CAPITALS_USD[0], leverage)
-    out["meets_min_order_1k"] = bool(out["leg_notional_usd_1k"] >= MIN_ORDER_NOTIONAL_USD)
     return out

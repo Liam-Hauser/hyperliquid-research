@@ -26,13 +26,13 @@ from research.data.hl_market_client import HyperliquidMarketClient
 from research.perp_arb.accounting import COMPONENTS, HOURLY_COLUMNS, TRADE_COLUMNS, hourly_pnl, trades_from_hourly
 from research.perp_arb.fees import FEE_TABLE_RETRIEVED, FEE_TABLE_SOURCE_URL, FEE_TIERS, LEG_COMBOS, FeeTier, round_trip_cost
 from research.perp_arb.frames import (
-    HOUR, daily_extremes, excluded_hour_counts, executable_frame, funding_frame, load_rate_csv, maintenance_margins,
-    measured_spreads,
+    HOUR, daily_extremes, excluded_hour_counts, executable_frame, funding_frame, load_rate_csv, maintenance_margin,
+    max_leverages, measured_spreads,
 )
 from research.perp_arb.funding_function import check_funding_records, deviation, funding_regimes, rate_8h_from_annual
 from research.perp_arb.metrics import (
-    BOOTSTRAP_RESAMPLES, SPLIT_DATE, capital_returns, margin_cost, period_masks, summarise_arrays, trade_rows,
-    worst_adverse_moves,
+    BOOTSTRAP_RESAMPLES, SPLIT_DATE, capital_returns, leverage_not_run_reason, margin_cost, period_masks,
+    summarise_arrays, trade_rows, worst_adverse_moves,
 )
 from research.perp_arb.pairs import DEFAULT_COINS, SPOT_PAIRS, THIN_COINS, spot_basis_snapshot, validate_spot_pairs
 from research.perp_arb.strategy import ExitTargetAboveThreshold, StrategyParams, held_positions
@@ -51,7 +51,10 @@ DISCLAIMER = (
     "selection (optimistic). L0/L1 are first order in the premium and trade a smoothed hourly average premium, "
     "not an executable price. Assumed spreads (spread_assumed) are assumptions, not measurements. No cell is "
     "selected: the whole grid is shown, and the out-of-sample split is the only guard against choosing the best "
-    "cell after the fact."
+    "cell after the fact. A row with returns_conditional_on_survival True had trades whose worst adverse move "
+    "exceeds the perp leg's liquidation distance: its returns assume those trades survived. Leverages above a "
+    "coin's maxLeverage are not run. ann_vol and sharpe treat hours as iid; ann_vol_lr and sharpe_lr use the "
+    "long-run (autocorrelation-aware) variance."
 )
 HAC_LAGS_RULE = "max(floor(4 (n/100)^(2/9)), ceil(mean hold hours)), at most n - 1 (Newey-West, Bartlett weights)"
 BLOCK_LENGTH_RULE = "max(round(n^(1/3)), ceil(2 x mean hold hours)), at most n (moving blocks, non-circular)"
@@ -180,11 +183,12 @@ def _period_rows(hourly: pd.DataFrame, trades: pd.DataFrame, adverse: pd.Series,
     return by_leverage
 
 
-def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float, report_only: bool,
-               out: dict[str, list]) -> None:
+def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
+               leverage_reasons: dict[float, str | None], report_only: bool, out: dict[str, list]) -> None:
     """Every cell of one level frame and variant: rows into out["ladder"], report cells' hourly rows and trades into
     out["hourly"] / out["trades"]. held, the P&L and every metric are computed once per (m, k_fees, target), which
-    fixes theta, and shared by the cells (tiers and legs) with the same round-trip fee."""
+    fixes theta, and shared by the cells (tiers and legs) with the same round-trip fee. leverage_reasons: per
+    leverage (config order) its not-run reason or None; a not-run leverage gets one "full" row and no compute."""
     frame = level.frame
     signal = frame["exec_premium"] if variant == "decide_exec" else frame["premium"]
     delta = deviation(signal.to_numpy(dtype=float), frame["r_8h"].to_numpy(dtype=float))
@@ -197,38 +201,39 @@ def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
              for cell in _strategy_cells(level.name, config)]
     # only the report cells' hourly rows and trades are kept: one 31k-row hourly frame per key would hold ~3 MB each
     report_keys = {key for _, key, report in cells if report}
+    runnable = [leverage for leverage, reason in leverage_reasons.items() if reason is None]
     computed: dict[tuple, tuple] = {}
     for (tier, legs, m, target), key, report in cells:
         if report_only and not report:
             continue
         multiple, fees_k, _ = key
-        if key not in computed:
+        if runnable and key not in computed:
             threshold = 0.0 if tier is None else multiple * round_trip_cost(tier, legs, *spreads)
             try:
                 held = held_positions(delta, tradable, threshold, StrategyParams(
                     exit_target=target, directions=level.directions, lag=variant != "no_lag"))
             except ExitTargetAboveThreshold as error:
-                computed[key] = (str(error),)
+                computed[key] = (str(error), None, None, {})
             else:
                 hourly = hourly_pnl(frame, held, fees_k / 2, marks="prices" if level.name == "L2" else "premium",
                                     borrow_8h=level.borrow_8h)
                 trades = trades_from_hourly(hourly)
                 adverse = worst_adverse_moves(trades, level.extremes)
-                metrics = _period_rows(hourly, trades, adverse, config.leverages, margin, periods)
+                metrics = _period_rows(hourly, trades, adverse, runnable, margin, periods)
                 kept = (hourly, trades.assign(adverse_move=adverse)) if key in report_keys else (None, None)
                 computed[key] = (None, *kept, metrics)
         cell = {"level": level.name, "variant": variant, "coin": level.coin, "r_label": level.r_label,
                 "tier": "none" if tier is None else tier.name, "legs": legs, "threshold_multiple": m,
                 "exit_target": target, "assumed_half_spread_bp": level.assumed_half_spread_bp}
-        result = computed[key]
-        if result[0] is not None:
-            out["ladder"].extend({**cell, "leverage": leverage, "period": "full", "not_run_reason": result[0]}
-                                 for leverage in config.leverages)
-            continue
-        _, hourly, trades, metrics = result
-        out["ladder"].extend({**cell, "leverage": leverage, **row}
-                             for leverage, rows in metrics.items() for row in rows)
-        if report:
+        # no runnable leverage: nothing computed, every leverage has its own reason
+        cell_reason, hourly, trades, metrics = computed.get(key, (None, None, None, {}))
+        for leverage, reason in leverage_reasons.items():
+            reason = reason or cell_reason
+            if reason is not None:
+                out["ladder"].append({**cell, "leverage": leverage, "period": "full", "not_run_reason": reason})
+            else:
+                out["ladder"].extend({**cell, "leverage": leverage, **row} for row in metrics[leverage])
+        if report and hourly is not None:
             ids = {name: cell[name] for name in REPORT_KEY_COLUMNS}
             out["hourly"].append(hourly.assign(**ids))
             out["trades"].append(trades.assign(**ids))
@@ -240,14 +245,15 @@ def default_workers() -> int:
     return max(1, (os.cpu_count() or 2) // 2)
 
 
-def _run_unit(levels: list[_Level], config: LadderConfig, margin: float) -> dict[str, list]:
+def _run_unit(levels: list[_Level], config: LadderConfig, margin: float,
+              leverage_reasons: dict[float, str | None]) -> dict[str, list]:
     """Every level frame of one coin and r label, in order (a worker process runs one unit)."""
     out: dict[str, list] = {"ladder": [], "hourly": [], "trades": []}
     for level in levels:
         variants = ("decide_premium", "decide_exec") if level.name == "L2" else ("decide_premium",)
         for variant in variants:
-            _run_level(level, variant, config, margin, False, out)
-        _run_level(level, "no_lag", config, margin, True, out)
+            _run_level(level, variant, config, margin, leverage_reasons, False, out)
+        _run_level(level, "no_lag", config, margin, leverage_reasons, True, out)
     return out
 
 
@@ -271,16 +277,19 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
     Reads funding through load_funding (source: None = the database, or an export folder) and collected trades for
     the L2 spreads; fetches candles, meta and spotMeta read-only from the API. Never writes anywhere.
     ladder: one row per cell x leverage x period (CELL_COLUMNS + every summarise key + n_closed_at_gap,
-    n_open_at_end, not_run_reason); a cell whose exit target is above its entry threshold has one "full" row per
-    leverage with not_run_reason and no metrics. hourly / trades: the report cells only (first tier, taker/taker,
-    m 1, target 0; L0 target 0), per notional, with REPORT_KEY_COLUMNS.
+    n_open_at_end, not_run_reason); a cell whose exit target is above its entry threshold, and every leverage above
+    the coin's maxLeverage (or liquidated on entry), has one "full" row per leverage with not_run_reason and no
+    metrics. returns_conditional_on_survival marks rows with liquidated trades (their returns assume survival).
+    hourly / trades: the report cells only (first tier, taker/taker, m 1, target 0; L0 target 0), per notional,
+    with REPORT_KEY_COLUMNS.
     workers: processes for the (coin, r label) units, default default_workers() (1 = in this process); the result
     does not depend on it.
     """
     client = client or HyperliquidMarketClient(max_retries=2, max_weight_per_min=600, cache=True)
     coins = list(coins)
     validate_spot_pairs(client.spot_meta(), coins)
-    margins = maintenance_margins(client, coins)
+    max_leverage = max_leverages(client, coins)
+    margins = {coin: maintenance_margin(max_leverage[coin]) for coin in coins}
     start_ms, end_ms = parse_time(start), parse_time(end)
     extremes = daily_extremes(client, coins, start_ms - DAY_MS, end_ms)
     funding_by_rate = {label: funding_frame(coins, start, end, r, source=source) for label, r in _rates(config)}
@@ -302,6 +311,8 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
             tradable_times = first_l2.loc[(first_l2["coin"] == coin) & first_l2["tradable"], "time"]
             overlap_start = tradable_times.min() if len(tradable_times) else None
         coin_extremes = extremes[extremes["coin"] == coin]
+        leverage_reasons = {leverage: leverage_not_run_reason(leverage, max_leverage[coin], margins[coin])
+                            for leverage in config.leverages}
         for label, funding in funding_by_rate.items():
             levels = []
             coin_frame = funding[funding["coin"] == coin].reset_index(drop=True)
@@ -314,7 +325,7 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
                 l2 = l2[l2["coin"] == coin].reset_index(drop=True)
                 levels.append(_Level("L2", coin, label, half_spread_bp, l2, _adverse_bars(l2),
                                      l2_directions, borrow_8h, overlap_start))
-            units.append((levels, config, margins[coin]))
+            units.append((levels, config, margins[coin], leverage_reasons))
     workers = min(workers or default_workers(), len(units))
     if workers > 1:
         with ProcessPoolExecutor(max_workers=workers) as pool:
@@ -404,6 +415,9 @@ def _summary(result: LadderResult, config: LadderConfig, generated_at: str) -> d
                 if "bootstrap_dropped_fraction" in coin_ladder else None,
                 "sum_n_adverse_unknown": int(coin_ladder["n_adverse_unknown"].sum())
                 if "n_adverse_unknown" in coin_ladder else 0,
+                "n_cells_returns_conditional_on_survival":
+                    int(coin_ladder.loc[coin_ladder["period"] == "full", "returns_conditional_on_survival"].eq(True).sum())
+                    if "returns_conditional_on_survival" in coin_ladder else 0,
             },
             "data_spans": spans,
             "spread_assumed_share_of_l2_tradable_hours": spread_assumed_share,
@@ -422,7 +436,9 @@ def _summary(result: LadderResult, config: LadderConfig, generated_at: str) -> d
                            f"over every run ladder row with period full at leverage {config.leverages[0]} (every "
                            "level, variant and cell; cells that share a round-trip fee repeat the same trades). "
                            "ladder_risk: max of bootstrap_dropped_fraction and sum of n_adverse_unknown over all "
-                           "of the coin's ladder rows (every period and leverage, so the sum repeats trades)",
+                           "of the coin's ladder rows (every period and leverage, so the sum repeats trades); "
+                           "n_cells_returns_conditional_on_survival counts the period-full rows (cell x leverage) "
+                           "with a liquidated trade, whose returns assume the trade survived",
         "assumptions": {
             "l2_long_spot_only": not config.allow_short_spot,
             "short_spot_borrow_annual": config.borrow_annual if config.allow_short_spot else None,

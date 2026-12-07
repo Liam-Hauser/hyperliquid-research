@@ -5,8 +5,8 @@ import pandas as pd
 import pytest
 
 from research.perp_arb.accounting import COMPONENTS, TRADE_COLUMNS
-from research.perp_arb.metrics import (leg_notional_usd, liquidation_distance, period_masks, summarise,
-                                       capital_returns, worst_adverse_moves)
+from research.perp_arb.metrics import (HOURS_PER_YEAR, leg_notional_usd, leverage_not_run_reason, liquidation_distance,
+                                       period_masks, summarise, capital_returns, worst_adverse_moves)
 from arb_fakes import hourly_rows
 
 NO_TRADES = pd.DataFrame(columns=TRADE_COLUMNS)
@@ -51,6 +51,14 @@ def test_liquidation_distance():
             liquidation_distance(leverage, 0.0125, -1)
 
 
+def test_leverage_not_run_reason():
+    assert leverage_not_run_reason(5, 40, 0.0125) is None
+    assert leverage_not_run_reason(40, 40, 0.0125) is None
+    assert leverage_not_run_reason(50, 40, 0.0125) == "leverage above maxLeverage 40"
+    # a margin above 1/L (a higher margin tier than 1/(2 maxLeverage)) is liquidated on entry, never a crash later
+    assert leverage_not_run_reason(40, 50, 0.03) == "leverage 40 is liquidated on entry: 1/leverage <= maintenance margin 0.03"
+
+
 def daily_bars():
     return pd.DataFrame({"time": pd.to_datetime(["2025-01-01", "2025-01-02"], utc=True), "open": [100.0, 103.0],
                          "high": [104.0, 110.0], "low": [99.0, 101.0], "close": [103.0, 105.0]})
@@ -86,8 +94,12 @@ def test_liquidation_count_uses_each_trades_own_side():
                         (1, "2025-01-01 10:00", "2025-01-02 05:00", 19, 0.0))
     adverse = worst_adverse_moves(trades, daily_bars())
     totals = [0.0] * 3
-    assert summary_of(totals, trades=trades, adverse=adverse, leverage=10)["n_liquidated"] == 1  # short 0.111 > 0.0864
-    assert summary_of(totals, trades=trades, adverse=adverse, leverage=5)["n_liquidated"] == 0
+    liquidated = summary_of(totals, trades=trades, adverse=adverse, leverage=10)
+    assert liquidated["n_liquidated"] == 1  # short 0.111 > 0.0864
+    # its returns assume the liquidated trade survived: flagged, never a clean-looking cell
+    assert liquidated["returns_conditional_on_survival"] is True
+    survived = summary_of(totals, trades=trades, adverse=adverse, leverage=5)
+    assert survived["n_liquidated"] == 0 and survived["returns_conditional_on_survival"] is False
     assert summary_of(totals, trades=trades, adverse=adverse, leverage=5)["n_adverse_unknown"] == 0
     assert summary_of(totals, trades=trades, adverse=adverse, leverage=5)["liquidation_distance"] == pytest.approx(0.18518519)
 
@@ -120,6 +132,35 @@ def test_summarise_drawdown_and_annualisation():
     assert flat_then_gain["ann_return"] == pytest.approx(0.876)
     assert flat_then_gain["pnl_usd_1k"] == pytest.approx(0.4)
     assert flat_then_gain["ann_pnl_usd_10k"] == pytest.approx(8760.0)
+
+
+def test_long_run_vol_and_sharpe_see_autocorrelation():
+    # AR(1) with phi 0.8: the long-run variance is about sigma^2 (1 + phi)/(1 - phi) = 9 sigma^2 (less with finite
+    # Bartlett lags), so the long-run vol is larger and the long-run Sharpe smaller than the iid figures
+    rng = np.random.default_rng(11)
+    totals = np.empty(2000)
+    totals[0] = 0.0
+    for t in range(1, 2000):
+        totals[t] = 0.8 * totals[t - 1] + rng.normal(0, 0.001)
+    totals += 0.0002
+    out = summary_of(totals.tolist(), leverage=1)
+    assert out["ann_vol_lr"] > 1.5 * out["ann_vol"]
+    assert 0 < out["sharpe_lr"] < out["sharpe"] / 1.5
+    # both long-run figures come from the same variance: sharpe_lr x ann_vol_lr = ann_return
+    assert out["sharpe_lr"] * out["ann_vol_lr"] == pytest.approx(out["ann_return"], rel=1e-12)
+    returns = totals / 2                     # capital 2 per unit notional at leverage 1
+    lags = out["hac_lags"]
+    centered = returns - returns.mean()
+    long_run = (centered @ centered + 2 * sum((1 - j / (lags + 1)) * (centered[j:] @ centered[:-j])
+                                              for j in range(1, lags + 1))) / len(returns)
+    assert out["ann_vol_lr"] == pytest.approx(math.sqrt(long_run * HOURS_PER_YEAR), rel=1e-9)
+
+
+def test_long_run_figures_of_a_flat_or_short_period_are_nan():
+    for totals in ([0.0] * 5, [0.001]):
+        out = summary_of(totals)
+        assert math.isnan(out["sharpe_lr"])
+    assert summary_of([0.0] * 5)["ann_vol_lr"] == 0
 
 
 def test_summarise_drawdown_peak_includes_the_start():
@@ -179,9 +220,7 @@ def test_summarise_clamps_windows_to_a_short_period():
 def test_leg_notional():
     assert leg_notional_usd(1000, 1) == 500
     assert leg_notional_usd(1000, 3) == pytest.approx(750)
-    assert summary_of([0.0] * 3, leverage=1)["meets_min_order_1k"] is True
     assert summary_of([0.0] * 3, leverage=1)["leg_notional_usd_1k"] == 500
-    assert summary_of([0.0] * 3, leverage=1e-3)["meets_min_order_1k"] is False
 
 
 def test_components_are_on_capital_and_add_up_to_the_period_return():

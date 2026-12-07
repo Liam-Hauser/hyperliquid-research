@@ -173,12 +173,17 @@ def executable_frame(funding: pd.DataFrame, client, spreads: pd.DataFrame, assum
     return frame[[*FRAME_COLUMNS, *EXECUTABLE_COLUMNS]]
 
 
-def maintenance_margins(client, coins: Sequence[str]) -> dict[str, float]:
-    """1 / (2 * maxLeverage) per coin from meta().
-    # shortcut: first margin tier only (1k-10k is far below every tier bound), upgrade when position notional
-    can reach a tier's lowerBound"""
+def max_leverages(client, coins: Sequence[str]) -> dict[str, float]:
+    """maxLeverage per coin from meta(); ValueError naming the coins meta() does not list."""
     max_leverage = {asset["name"]: asset["maxLeverage"] for asset in client.meta()["universe"]}
     absent = [coin for coin in coins if coin not in max_leverage]
     if absent:
         raise ValueError(f"not in meta(): {', '.join(absent)}")
-    return {coin: 1 / (2 * max_leverage[coin]) for coin in coins}
+    return {coin: max_leverage[coin] for coin in coins}
+
+
+def maintenance_margin(max_leverage: float) -> float:
+    """1 / (2 * maxLeverage).
+    # shortcut: first margin tier only (1k-10k is far below every tier bound), upgrade when position notional
+    can reach a tier's lowerBound"""
+    return 1 / (2 * max_leverage)
