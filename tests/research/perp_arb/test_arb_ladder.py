@@ -1,0 +1,143 @@
+"""run_ladder / write_arb_report tests on the Task 6 one-trade case.
+
+Frame: premiums [.0013,.0043,.0033,.0018,.0012,.0013] with Phi-exact hourly rates. r = 87.6 %/yr -> r_8h .0008 > i,
+so x* = r + c = .0013 and delta = p - .0013 = [0, .003, .002, .0005, -.0001, 0]. One tier with k = 2(.0007 + .0003)
+= .002, m 1 -> theta .002: row 1 enters short (held from row 2), row 4 closes (held [0,0,-1,-1,-1,0]). Per unit
+notional the trade earns convergence .002, funding .0006, rate -.0003, fees -.002: total .0003. On capital at L = 2
+(1 + 1/L = 1.5): (.0003 - 3 x .0001/2 margin cost) / 1.5 = .0001 -> $0.10 at 1k; components are on capital too
+(convergence .002/1.5, fees -.002/1.5).
+"""
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from research.perp_arb import frames, ladder
+from research.perp_arb.fees import FeeTier
+from research.perp_arb.frames import UNKNOWN_COIN_PREFIX
+from research.perp_arb.ladder import LadderConfig, run_ladder, write_arb_report
+from arb_fakes import FakeClient, candle, funding_frame_rows, hourly_candles
+
+PREMIUMS = [0.0013, 0.0043, 0.0033, 0.0018, 0.0012, 0.0013]
+RATES = [0.0001, 0.000475, 0.00035, 0.0001625, 0.0000875, 0.0001]
+DAY0_MS = 1_735_689_600_000     # 2025-01-01 00:00 UTC
+HOUR_MS = 3_600_000
+SPOT_META = {"tokens": [{"index": 0, "name": "USDC"}, {"index": 197, "name": "UBTC"}],
+             "universe": [{"name": "@142", "tokens": [197, 0], "index": 142}]}
+TIER = FeeTier("t", perp_taker=0.0003, perp_maker=0.0, spot_taker=0.0007, spot_maker=0.0)
+L1_CONFIG = LadderConfig(levels=("L1",), rates_annual=(("x", 0.876),), tiers=(TIER,), legs=("taker/taker",),
+                         threshold_multiples=(1.0,), exit_targets=(0.0,), leverages=(2,))
+
+
+def fake_client(hourly_perp=None, hourly_spot=None):
+    candles = {("BTC", "1d"): [candle(DAY0_MS, 100, 103, 98, 101)]}
+    if hourly_perp is not None:
+        candles[("BTC", "1h")] = hourly_perp
+        candles[("@142", "1h")] = hourly_spot
+    return FakeClient(meta={"universe": [{"name": "BTC", "maxLeverage": 40}]},
+                      spot_meta_and_ctxs=[SPOT_META, [{"coin": "@142", "midPx": "100.1", "markPx": "100.0"}]],
+                      perp_ctxs=[{"oraclePx": "100.0"}], candles=candles)
+
+
+@pytest.fixture
+def funding_loads(monkeypatch):
+    calls = []
+
+    def load(coins, start, end, *, source=None):
+        calls.append(coins)
+        return funding_frame_rows("BTC", "2025-01-01", PREMIUMS, RATES)
+
+    def no_trades(name, start, end, *, source=None):
+        raise ValueError(f"{UNKNOWN_COIN_PREFIX}: {name}")
+
+    monkeypatch.setattr(frames, "load_funding", load)
+    monkeypatch.setattr(frames, "load_trades", no_trades)
+    return calls
+
+
+def one_row(table: pd.DataFrame, **match) -> pd.Series:
+    rows = table[np.logical_and.reduce([table[name] == value for name, value in match.items()])]
+    assert len(rows) == 1, rows
+    return rows.iloc[0]
+
+
+@pytest.fixture
+def l1_result(funding_loads):
+    return run_ladder(["BTC"], "2025-01-01", "2025-01-02", L1_CONFIG, client=fake_client())
+
+
+def test_run_ladder_l1_cell_matches_accounting_example(l1_result):
+    full = one_row(l1_result.ladder, variant="decide_premium", period="full")
+    assert (full["level"], full["coin"], full["r_label"], full["tier"], full["legs"]) == ("L1", "BTC", "x", "t", "taker/taker")
+    assert full["n_trades"] == 1
+    assert full["convergence_pnl"] == pytest.approx(0.002 / 1.5)
+    assert full["fee_pnl"] == pytest.approx(-0.002 / 1.5)
+    assert full["pnl_usd_1k"] == pytest.approx(0.1)
+    assert pd.isna(full["not_run_reason"])
+    # the report cell keeps its hourly rows and trade, and runs the no-lag diagnostic beside it
+    assert set(l1_result.ladder["variant"]) == {"decide_premium", "no_lag"}
+    trade = one_row(l1_result.trades, variant="decide_premium")
+    assert trade["perp_side"] == -1 and trade["total"] == pytest.approx(0.0003)
+    assert len(l1_result.hourly[l1_result.hourly["variant"] == "decide_premium"]) == 6
+
+
+def test_run_ladder_l0_has_no_fees_and_both_directions(funding_loads):
+    config = LadderConfig(levels=("L0",), rates_annual=(("x", 0.876),), leverages=(2,))
+    result = run_ladder(["BTC"], "2025-01-01", "2025-01-02", config, client=fake_client())
+    ran = result.ladder[result.ladder["not_run_reason"].isna()]
+    assert (ran["fee_pnl"] == 0).all()
+    assert set(ran["tier"]) == {"none"} and set(ran["legs"]) == {"none"}
+    # theta = 0, target 0: delta_4 = -.0001 closes the short and flips to long perp in the same row
+    assert 1 in set(result.trades["perp_side"])
+    # target +2 bp is above theta = 0: listed as not run, never dropped
+    not_run = result.ladder[result.ladder["exit_target"] == 0.0002]
+    assert len(not_run) == 1 and "exit_target" in not_run["not_run_reason"].iloc[0]
+
+
+def test_run_ladder_reports_cells_with_target_above_threshold_as_not_run(funding_loads):
+    rebate = FeeTier("rebate", perp_taker=0.0003, perp_maker=-0.00003, spot_taker=0.0003, spot_maker=-0.00003)
+    config = LadderConfig(levels=("L1",), rates_annual=(("x", 0.876),), tiers=(rebate,), legs=("maker/maker",),
+                          threshold_multiples=(1.0,), exit_targets=(-0.0002, 0.0), leverages=(2, 3))
+    result = run_ladder(["BTC"], "2025-01-01", "2025-01-02", config, client=fake_client())
+    decided = result.ladder[result.ladder["variant"] == "decide_premium"]
+    # k = 4 x -.00003 = -.00012: target 0 is above theta, target -.0002 below it
+    not_run = decided[decided["exit_target"] == 0.0]
+    assert len(not_run) == 2 and not_run["not_run_reason"].notna().all() and not_run["sharpe"].isna().all()
+    assert decided.loc[decided["exit_target"] == -0.0002, "not_run_reason"].isna().all()
+
+
+def test_run_ladder_rejects_coin_without_spot_pair(funding_loads):
+    with pytest.raises(ValueError, match="xyz:NVDA"):
+        run_ladder(["xyz:NVDA"], "2025-01-01", "2025-01-02", L1_CONFIG, client=fake_client())
+    assert funding_loads == []
+
+
+def test_run_ladder_l2_is_long_spot_only_with_assumed_spreads(funding_loads):
+    # bars open 2024-12-31 23:00 .. 2025-01-01 04:00 close at settlements 00:00 .. 05:00
+    first_open = DAY0_MS - HOUR_MS
+    config = LadderConfig(levels=("L0", "L2"), rates_annual=(("x", 0.876),), tiers=(TIER,), legs=("taker/taker",),
+                          threshold_multiples=(1.0,), exit_targets=(0.0,), leverages=(2,),
+                          assumed_half_spreads_bp=(0, 1))
+    client = fake_client(hourly_candles(first_open, [100] * 6), hourly_candles(first_open, [100] * 6))
+    result = run_ladder(["BTC"], "2025-01-01", "2025-01-02", config, client=client)
+    l2 = result.ladder[result.ladder["level"] == "L2"]
+    assert set(l2["variant"]) == {"decide_premium", "decide_exec", "no_lag"}
+    assert set(l2["assumed_half_spread_bp"]) == {0, 1}
+    assert (result.trades.loc[result.trades["level"] == "L2", "perp_side"] == -1).all()
+    # the overlap period puts L0 on the L2 hours
+    assert "overlap" in set(result.ladder.loc[result.ladder["level"] == "L0", "period"])
+    assert result.frames["L2"]["spread_assumed"].all()
+
+
+def test_write_arb_report_files(l1_result, tmp_path):
+    write_arb_report(str(tmp_path), l1_result, L1_CONFIG, "20250102T000000Z")
+    for name in ("ladder.csv", "trades.csv", "hourly.parquet", "funding_check.csv", "basis.csv", "summary.json",
+                 "DISCLAIMER.txt", "frames/L1.parquet", "frames/daily_extremes.parquet"):
+        assert (tmp_path / name).exists(), name
+    summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert {"config", "disclaimer", "fee_table_source_url", "hac_lags_rule"} <= set(summary)
+    coin = summary["per_coin"]["BTC"]
+    assert coin["excluded_hours"] == {"n_missing": 0, "n_legacy": 0, "n_mismatch": 0}
+    assert coin["report_cell_trades"] == {"n_closed_at_gap": 0, "n_open_at_end": 0}
+    assert len(pd.read_csv(tmp_path / "ladder.csv")) == len(l1_result.ladder)

@@ -124,7 +124,8 @@ def _measured_half_spread(spreads: pd.DataFrame, names: pd.Series, bar_open: pd.
     """Half of the measured eq. 22 spread of each row's coin on the UTC day BEFORE the day its bar opened (the
     estimate of a day uses all its trades, so it is only known once the day is complete); NaN where none."""
     known = spreads.dropna(subset=["spread"])
-    next_day = known["day"].dt.floor("D").dt.as_unit("ns") + pd.Timedelta(days=1)
+    # to_datetime: an empty table (nothing collected) has an object "day" column
+    next_day = pd.to_datetime(known["day"], utc=True).dt.floor("D").dt.as_unit("ns") + pd.Timedelta(days=1)
     lookup = pd.Series(known["spread"].to_numpy(dtype=float) / 2,
                        index=pd.MultiIndex.from_arrays([known["coin"], next_day]))
     wanted = pd.MultiIndex.from_arrays([names, bar_open.dt.floor("D").dt.as_unit("ns")])

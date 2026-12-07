@@ -22,6 +22,7 @@ from research.marketdata.collect_cli import add_collect_parser
 from research.marketdata.export import add_export_parser
 from research.marketdata.funding_sync import add_backfill_funding_parser
 from research.marketdata.viewer_cli import add_inventory_parser, add_status_page_parser, add_watch_parser
+from research.perp_arb.ladder import add_arb_backtest_parser
 from research.reporting.report import write_report
 from research.timeutil import parse_date_ms
 
@@ -46,6 +47,8 @@ Data (Python)
   python -c "from research.marketdata.data import load_bbo; print(load_bbo('BTC', '2026-11-13', '2026-11-14'))"
 Export
   python -m research.cli export --run 17 --zip
+Arbitrage research
+  python -m research.cli arb-backtest --start 2023-05-12 --end 2026-12-06
 Backup
   python -m research.cli backup --out E:\backups
   python -m research.cli restore --from E:\backups\hl_general_2026-11-22T1830Z.dump
@@ -100,7 +103,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     for add_parser in (add_backfill_parser, add_run_parser, add_sweep_parser, add_screen_parser, add_collect_parser,
                        add_backfill_funding_parser, add_export_parser, add_inventory_parser, add_watch_parser,
-                       add_status_page_parser, add_backup_parser, add_restore_parser):
+                       add_status_page_parser, add_backup_parser, add_restore_parser, add_arb_backtest_parser):
         add_parser(subparsers)
     return parser
 

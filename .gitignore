@@ -16,3 +16,6 @@ data/plots/
 
 # research.cli backup default output
 backups/
+
+# research.cli arb-backtest output
+arb_output/

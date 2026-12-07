@@ -164,6 +164,14 @@ def test_executable_frame_aligns_bar_after_decision():
     assert {call[1:3] for call in client.calls if call[0] == "fetch_candles"} == {("", "BTC"), ("", "@142")}
 
 
+def test_executable_frame_with_no_collected_trades_assumes_every_spread():
+    # measured_spreads' result when neither leg is collected: an empty table without a datetime "day" column
+    funding = market_frame([0.0003] * 3, [RATE] * 3)
+    empty = pd.DataFrame(columns=["coin", "day", "spread", "tick_floor", "floored", "n_trades"])
+    frame = executable_frame(funding, exec_client([100, 100], [100, 100]), empty, 0.0001)
+    assert (frame[["perp_half_spread", "spot_half_spread"]] == 0.0001).all().all() and frame["spread_assumed"].all()
+
+
 def test_executable_frame_uses_the_previous_days_spread():
     funding = market_frame([0.0003] * 54, [RATE] * 54)
     client = exec_client([100] * 53, [100] * 53)

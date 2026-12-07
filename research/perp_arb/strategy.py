@@ -9,6 +9,11 @@ from dataclasses import dataclass
 import numpy as np
 
 
+class ExitTargetAboveThreshold(ValueError):
+    """The exit target exceeds the entry threshold: the cell has no well-defined position (possible when the
+    round-trip cost k <= 0, at rebate tiers)."""
+
+
 @dataclass(frozen=True)
 class StrategyParams:
     exit_target: float = 0.0   # short closes at delta <= target, long at delta >= -target
@@ -37,9 +42,11 @@ def held_positions(delta: np.ndarray, tradable: np.ndarray, entry_threshold: np.
         raise ValueError("delta has NaN on a tradable row")
     if np.isnan(threshold[tradable]).any():
         raise ValueError("entry threshold has NaN on a tradable row (it would never enter)")
-    if tradable.any() and params.exit_target >= threshold[tradable].min():
-        # the exit and the entry condition would hold in the same hour: held stays -1 and hides the trade boundary
-        raise ValueError(f"exit_target {params.exit_target} must be below the entry threshold {threshold[tradable].min()}")
+    if tradable.any() and params.exit_target > threshold[tradable].min():
+        # theta < delta <= target would satisfy the exit and the entry condition in the same hour (mirrored for a
+        # long): held stays -1 and hides the trade boundary. target == theta is fine (entry is strict).
+        raise ExitTargetAboveThreshold(f"exit_target {params.exit_target} is above the entry threshold "
+                                       f"{threshold[tradable].min()}")
     max_hold = params.max_hold_hours
     held = np.zeros(n, dtype=np.int8)
     pos, age = 0, 0

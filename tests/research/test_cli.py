@@ -1,12 +1,16 @@
 import argparse
 import re
 from pathlib import Path
+from types import SimpleNamespace
+
+import pandas as pd
 
 import pytest
 
 import research.cli as cli
 from research.cli import IDEA_REGISTRY, build_arg_parser, main
 from research.marketdata import funding_sync, viewer_cli
+from research.perp_arb import ladder
 from research.marketdata.assets import UnavailableCoins
 from research.ideas.simple_quoter import SimpleQuoterIdea
 
@@ -58,7 +62,8 @@ def test_backfill_subcommand_parses_dates():
 def test_main_dispatches_every_command_via_func():
     subcommands = next(a for a in build_arg_parser()._actions if isinstance(a, argparse._SubParsersAction))
     assert set(subcommands.choices) == {"backfill", "run", "sweep", "screen", "collect", "backfill-funding",
-                                        "export", "inventory", "watch", "status-page", "backup", "restore"}
+                                        "export", "inventory", "watch", "status-page", "backup", "restore",
+                                        "arb-backtest"}
     for name, sub in subcommands.choices.items():
         assert callable(sub.get_default("func")), name
 
@@ -159,6 +164,30 @@ def test_backfill_funding_refuses_bad_input(monkeypatch, flags, message):
     argv = ["backfill-funding", "--start", "2026-11-01", "--end", "2026-11-02", *flags]
     with pytest.raises(SystemExit, match=message):
         main(argv)
+
+
+def test_arb_backtest_parses():
+    args = build_arg_parser().parse_args(["arb-backtest", "--coins", "BTC", "--start", "2025-01-01",
+                                          "--end", "2025-02-01", "--levels", "L0,L1"])
+    assert args.levels == ["L0", "L1"] and args.coins == ["BTC"]
+    assert args.source is None and args.out_dir == "arb_output" and not args.allow_short_spot
+
+
+def test_arb_backtest_dispatches_to_run_ladder_and_writes_the_report(monkeypatch, tmp_path, capsys):
+    calls = []
+
+    def fake_run_ladder(coins, start, end, config, *, source=None):
+        calls.append((coins, config, source))
+        return SimpleNamespace(ladder=pd.DataFrame({"not_run_reason": [None, "exit_target above"]}), trades=pd.DataFrame())
+
+    monkeypatch.setattr(ladder, "run_ladder", fake_run_ladder)
+    monkeypatch.setattr(ladder, "write_arb_report", lambda out_dir, result, config, generated_at: calls.append(out_dir))
+    main(["arb-backtest", "--coins", "BTC", "--thin", "--start", "2025-01-01", "--end", "2025-02-01",
+          "--allow-short-spot", "--borrow-annual-pct", "10", "--source", "export/run_1", "--out-dir", str(tmp_path)])
+    (coins, config, source), out_dir = calls
+    assert coins == ["BTC", "XMR", "NEAR", "PUMP", "XPL"] and source == "export/run_1"
+    assert config.allow_short_spot and config.borrow_annual == pytest.approx(0.10)
+    assert out_dir.startswith(str(tmp_path)) and "2 ladder rows (1 not run)" in capsys.readouterr().out
 
 
 README = Path(__file__).resolve().parents[2] / "README.md"

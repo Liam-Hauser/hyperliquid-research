@@ -83,6 +83,7 @@ Every example starts with `python -m research.cli`.
 | `inventory` | Per coin: rows, first/last time, gaps, hourly timeline | none | `inventory` |
 | `status-page` | Read-only web page of the same status file, for a phone (loopback or Tailscale address only) | `--host`, `--port` | `status-page --host 100.64.0.1` |
 | `export` | Writes a run, or a time range across runs, to Parquet + CSV | `--run N` or `--start`/`--end`; `--coins`; `--zip`; `--out` | `export --run 17 --zip` |
+| `arb-backtest` | Perp vs Hyperliquid spot arbitrage backtest: every cell of the realism ladder (L0 paper-ideal, L1 fees, L2 executable) to `arb_output/<UTC time>/`; reads only ([spec](docs/superpowers/specs/2026-12-06-random-maturity-arb-backtester-design.md)) | `--coins` (default BTC,ETH,SOL,HYPE,ZEC), `--thin`; `--start`, `--end`; `--levels`; `--rate-csv`; `--allow-short-spot --borrow-annual-pct`; `--source` | `arb-backtest --start 2023-05-12 --end 2026-12-06` |
 | `backup` | Dumps the whole database to one file (works while a collector runs) | `--out DIR` (default `backups/`) | `backup --out E:\backups` |
 | `restore` | Loads a dump into an empty database | `--from FILE`; `--replace <database name>` | `restore --from E:\backups\hl_general_2026-11-22T1830Z.dump` |
 | `backfill` | Downloads candles of one market into the reference database (funding: `backfill-funding`) | `--dex`, `--ticker`, `--start`, `--end` | `backfill --dex para --ticker BIRD --start 2026-01-01 --end 2026-03-01` |
@@ -136,6 +137,8 @@ bbo = load_bbo(["BTC", "ETH"], "2026-11-13", "2026-11-14")                      
 bbo = load_bbo("BTC", "2026-11-13", "2026-11-14", source="export/run_17")       # from an export folder
 gaps = load_gaps("BTC", "2026-11-13", "2026-11-14")
 ```
+
+The arbitrage backtester has the same plain-Python entry: `research.perp_arb.ladder.run_ladder(coins, start, end, config, source=...)` returns the ladder, trades and hourly frames that `arb-backtest` writes.
 
 From a shell:
 

@@ -17,7 +17,7 @@ Decision at row h uses delta_h only; with lag, held[h+1] is that decision.
 import numpy as np
 import pytest
 
-from research.perp_arb.strategy import StrategyParams, held_positions
+from research.perp_arb.strategy import ExitTargetAboveThreshold, StrategyParams, held_positions
 
 THETA = 0.001
 
@@ -77,12 +77,17 @@ def test_unknown_direction_is_an_error():
         StrategyParams(directions="short_spot")
 
 
-def test_exit_target_at_or_above_the_threshold_is_an_error():
-    for target in (THETA, 0.002):
-        with pytest.raises(ValueError, match="exit_target"):
-            run([0.0, 0.003], StrategyParams(exit_target=target))
-    with pytest.raises(ValueError, match="exit_target"):  # the smallest threshold in an array counts
+def test_exit_target_above_the_threshold_is_an_error():
+    with pytest.raises(ExitTargetAboveThreshold, match="exit_target"):
+        run([0.0, 0.003], StrategyParams(exit_target=0.002))
+    with pytest.raises(ExitTargetAboveThreshold, match="exit_target"):  # the smallest threshold in an array counts
         run([0.0, 0.003], StrategyParams(exit_target=0.002), threshold=np.array([0.003, 0.001]))
+
+
+def test_exit_target_equal_to_the_threshold_is_well_defined():
+    # theta = target = 0 (L0): row 0 enters short; row 1 closes (delta -.001 <= 0) and enters long (-.001 < -0) in
+    # the same row; row 2 closes the long (delta 0 >= -0) and does not re-enter (0 is not > 0)
+    assert run([0.003, -0.001, 0.0, 0.0], threshold=0.0) == [0, -1, 1, 0]
 
 
 def test_nan_threshold_on_a_tradable_row_is_an_error():
