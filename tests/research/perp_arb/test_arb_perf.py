@@ -34,7 +34,7 @@ def test_benchmark_one_coin_one_year_default_grid(benchmark, monkeypatch):
     benchmark.pedantic(run, rounds=1, iterations=1)
 
 
-@pytest.mark.xfail(strict=True, reason="Task 5")
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Task 5")
 def test_ladder_peak_memory_does_not_grow_with_grid(monkeypatch, peak_traced_bytes):
     one_tier = dataclasses.replace(MEMORY_GRID, tiers=FEE_TIERS[:1])
     four_tiers = dataclasses.replace(MEMORY_GRID, tiers=FEE_TIERS[:4])
