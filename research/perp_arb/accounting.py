@@ -23,8 +23,13 @@ assumption, not an identity). At L2 (marks="prices") the convergence is the exac
 with perp_close / spot_close; funding and financing stay first order (unit notional).
 
 Per row h: convergence = q_{h-1}(p_h - p_{h-1}) (L2: q_{h-1}[(F_h - F_{h-1})/F_a - (S_h - S_{h-1})/S_a]);
-funding = -q_h Phi_h; rate = q_h r_8h/8; borrow = -borrow_8h/8 when q_h = +1 (short spot); fee and spread
-= -|q_h - q_{h-1}| per fill. A row whose needed mark or rate is missing, or that is not tradable while a trade
+funding = -q_h Phi_h; rate = -r_8h/8 when q_h = -1, else 0; borrow = -borrow_8h/8 when q_h = +1 (short spot); fee and spread
+= -|q_h - q_{h-1}| per fill. Rate convention (symmetric, conservative): capital is 1 + 1/L in both directions. Long spot (q = -1) pays r on
+the spot notional it finances. Short spot (q = +1) earns no r: the r on the short-sale proceeds is taken to be
+offset by the opportunity cost of the posted short-sale collateral (the paper's frictionless Table 1 credits +r
+there); any borrow fee stays its own explicit charge. The perp margin's own cost r/L is in metrics.capital_returns.
+
+A row whose needed mark or rate is missing, or that is not tradable while a trade
 closes into it, contributes 0 for that input and is flagged `gap`: the exit mark is the last tradable row's.
 A non-finite cost (fee, half-spread, borrow) is an error, never a silent 0.
 """
@@ -103,7 +108,8 @@ def hourly_pnl(frame: pd.DataFrame, held: np.ndarray, fee_per_fill: float, *, ma
         # after the gap if gaps prove common
         "convergence_pnl": (np.where(tradable, q_prev * step, np.nan), q_prev != 0),
         "funding_pnl": (-q * frame["funding_rate"].to_numpy(dtype=float), q != 0),
-        "rate_pnl": (q * frame["r_8h"].to_numpy(dtype=float) / 8, q != 0),
+        # shortcut: short-sale proceeds assumed not usable as collateral; upgrade if Hyperliquid spot margin lets proceeds back the short
+        "rate_pnl": (-frame["r_8h"].to_numpy(dtype=float) / 8 * (q == -1), q != 0),
         "borrow_pnl": (np.full(len(q), -borrow_8h / 8), q == 1),
         "fee_pnl": (-fills * fee_per_fill, fills > 0),
         "spread_pnl": (-fills * half_spread, fills > 0),

@@ -1,6 +1,6 @@
 """Two-leg P&L tests, every value hand-computed (q_h = held[h], q_{h-1} the previous row, row 0 has q_{-1} = 0).
 
-convergence_h = q_{h-1}(p_h - p_{h-1}); funding_h = -q_h Phi_h; rate_h = q_h r_8h / 8; fee_h = -|q_h - q_{h-1}| fee.
+convergence_h = q_{h-1}(p_h - p_{h-1}); funding_h = -q_h Phi_h; rate_h = -r_8h / 8 if q_h = -1 else 0; fee_h = -|q_h - q_{h-1}| fee.
 """
 import numpy as np
 import pandas as pd
@@ -126,6 +126,19 @@ def test_borrow_charged_on_short_spot():
     frame = market_frame([0.001] * 3, [0] * 3)
     hourly = hourly_pnl(frame, np.array([0, 1, 1]), 0.0, borrow_8h=0.0008)
     assert hourly["borrow_pnl"].to_numpy() == pytest.approx([0, -1e-4, -1e-4], abs=1e-15)
+
+
+def test_rate_is_paid_on_long_spot_and_not_earned_on_short_spot():
+    """r_8h .0008 -> -1e-4 per held hour for short perp / long spot; long perp / short spot earns no r (the proceeds'
+    r is offset by the collateral's opportunity cost); a NaN r on a held row is a gap, never a NaN in the P&L."""
+    frame = market_frame([0.001] * 4, [0] * 4, r_8h=0.0008)
+    short_perp = hourly_pnl(frame, np.array([0, -1, -1, 0]), 0.0)
+    long_perp = hourly_pnl(frame, np.array([0, 1, 1, 0]), 0.0)
+    assert short_perp["rate_pnl"].to_numpy() == pytest.approx([0, -1e-4, -1e-4, 0], abs=1e-15)
+    assert long_perp["rate_pnl"].tolist() == [0, 0, 0, 0]
+    frame.loc[1, "r_8h"] = np.nan
+    gapped = hourly_pnl(frame, np.array([0, 1, 1, 0]), 0.0)
+    assert gapped["gap"].tolist() == [False, True, False, False] and gapped["total"].notna().all()
 
 
 def test_never_trading_gives_empty_trades():
