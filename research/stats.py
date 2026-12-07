@@ -90,16 +90,41 @@ def default_block_length(n: int) -> int:
     return max(1, round(n ** (1 / 3)))
 
 
+def _next_smooth_length(minimum: int) -> int:
+    """Smallest 2^a 3^b 5^c >= minimum (a length the FFT handles fast)."""
+    length = minimum
+    while True:
+        rest = length
+        for prime in (2, 3, 5):
+            while rest % prime == 0:
+                rest //= prime
+        if rest == 1:
+            return length
+        length += 1
+
+
+# measured crossover (n = 300..31000, 2 rows): the FFT is 2-10x slower than the direct sums below ~40 lags, equal
+# around 40-60 and up to 6x faster at 300 lags
+FFT_MIN_LAGS = 64
+
+
 def _bartlett_sums(centered: np.ndarray, lags: int) -> np.ndarray:
     """Per row of a 2-D array of demeaned series, n times its Bartlett long-run variance: sum_t c_t^2
     + 2 sum_{j=1..lags} (1 - j/(lags+1)) sum_t c_t c_{t+j} (lags >= n add exact zeros)."""
-    rows = centered.shape[0]
-    # every lag's sum in one einsum over a zero-padded sliding window (no copy of the windows): measured 2x faster
-    # than one einsum per lag at 3k rows and 39 lags, about equal at 31k
-    padded = np.concatenate([centered, np.zeros((rows, lags))], axis=1)
-    windows = np.lib.stride_tricks.sliding_window_view(padded, lags + 1, axis=1)     # (rows, n, lags + 1)
-    autocovariance_sums = np.einsum("ki,kij->kj", centered, windows)
-    weights = np.concatenate([[1.0], 2 * (1 - np.arange(1, lags + 1) / (lags + 1))])
+    rows, n = centered.shape
+    max_lag = min(lags, n - 1)
+    if max_lag < FFT_MIN_LAGS:
+        # every lag's sum in one einsum over a zero-padded sliding window (no copy of the windows)
+        padded = np.concatenate([centered, np.zeros((rows, max_lag))], axis=1)
+        windows = np.lib.stride_tricks.sliding_window_view(padded, max_lag + 1, axis=1)     # (rows, n, max_lag + 1)
+        autocovariance_sums = np.einsum("ki,kij->kj", centered, windows)
+    else:
+        # the sums over t of c_t c_{t+j} are the autocorrelation, by one real FFT per row; padding to n + max_lag + 1
+        # makes the circular wrap-around miss every lag up to max_lag
+        fft_length = _next_smooth_length(n + max_lag + 1)
+        spectrum = np.fft.rfft(centered, fft_length, axis=1)
+        autocovariance_sums = np.fft.irfft(spectrum.real**2 + spectrum.imag**2, fft_length, axis=1)[:, : max_lag + 1]
+    weights = np.concatenate([[1.0], 2 * (1 - np.arange(1, max_lag + 1) / (lags + 1))])
     return autocovariance_sums @ weights
 
 

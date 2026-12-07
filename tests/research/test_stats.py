@@ -3,7 +3,7 @@ import math
 import numpy as np
 import pytest
 
-from research.stats import (block_bootstrap_sharpe_ci, bootstrap_ci_median, default_block_length,
+from research.stats import (_bartlett_sums, block_bootstrap_sharpe_ci, bootstrap_ci_median, default_block_length,
                             default_hac_lags, hac_sharpe, hit_rate, long_run_variance, median, paired_differences,
                             percentile, sign_persistence, unranked_reason)
 
@@ -200,3 +200,27 @@ def test_block_bootstrap_counts_degenerate_resamples():
     assert math.isfinite(lo) and math.isfinite(hi)
     ordinary = np.random.default_rng(1).normal(0.1, 1, 200)
     assert block_bootstrap_sharpe_ci(ordinary, block_length=5)[2] == 0
+
+
+@pytest.mark.parametrize("n", [1, 2, 5, 1000, 31_000])
+def test_bartlett_sums_match_the_direct_double_sum(n):
+    row = np.random.default_rng(n).normal(size=n)
+    centered = (row - row.mean())[np.newaxis]
+    direct_sums = np.correlate(centered[0], centered[0], "full")[n - 1 :]     # every lag's sum of products, no FFT
+    for lags in sorted({0, 1, 39, n - 1, n + 5}):
+        weights = [1.0] + [2 * (1 - j / (lags + 1)) for j in range(1, min(lags, n - 1) + 1)]
+        np.testing.assert_allclose(_bartlett_sums(centered, lags), [direct_sums[: len(weights)] @ weights],
+                                   rtol=1e-10, atol=1e-12 * direct_sums[0])
+
+
+def test_bartlett_sums_rows_are_independent():
+    rows = np.random.default_rng(4).normal(size=(4, 50))
+    centered = rows - rows.mean(axis=1, keepdims=True)
+    np.testing.assert_allclose(_bartlett_sums(centered, 6),
+                               [_bartlett_sums(row[np.newaxis], 6)[0] for row in centered], rtol=1e-12)
+
+
+@pytest.mark.perf
+def test_benchmark_hac_sharpe_one_series_of_31000_hours(benchmark):
+    xs = np.random.default_rng(0).normal(1e-4, 1e-3, 31_000)
+    benchmark(hac_sharpe, xs, lags=300)

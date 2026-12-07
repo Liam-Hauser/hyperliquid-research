@@ -249,6 +249,7 @@ def test_write_arb_report_empty_level_frame_and_nan_become_null(l1_result, tmp_p
 
 
 GOLDEN = Path(__file__).parent / "data" / "ladder_golden.csv.gz"
+HAC_COLUMNS = ["sharpe_se", "ann_vol_lr", "sharpe_lr"]
 GOLDEN_TRADES = Path(__file__).parent / "data" / "ladder_golden_trades.csv.gz"
 GOLDEN_CONFIG = LadderConfig(   # small on purpose (the pinned files stay a few KB); still every level and variant
     rates_annual=(("5%", 0.05),), tiers=(FEE_TIERS[0],), legs=("taker/taker",),
@@ -276,8 +277,12 @@ def test_ladder_numbers_are_pinned(monkeypatch, tmp_path):
     result = golden_run(monkeypatch, workers=1)
     for table, golden in ((result.ladder, GOLDEN), (result.trades, GOLDEN_TRADES)):
         write_golden(table, tmp_path / "now.csv.gz")
-        pd.testing.assert_frame_equal(pd.read_csv(tmp_path / "now.csv.gz"), pd.read_csv(golden),
+        now, pinned = pd.read_csv(tmp_path / "now.csv.gz"), pd.read_csv(golden)
+        # the HAC columns come from FFT autocovariances: equal to the pinned direct sums only to rounding
+        hac = [column for column in HAC_COLUMNS if column in now]
+        pd.testing.assert_frame_equal(now.drop(columns=hac), pinned.drop(columns=hac),
                                       check_dtype=False, rtol=1e-12, atol=1e-15)
+        pd.testing.assert_frame_equal(now[hac], pinned[hac], check_dtype=False, rtol=1e-9, atol=1e-15)
 
 
 def test_worker_processes_give_the_same_result(monkeypatch):
