@@ -84,7 +84,7 @@ def market_arrays(frame: pd.DataFrame, marks: str = "premium") -> MarketArrays:
     if marks not in ("premium", "prices"):
         raise ValueError(f"marks must be 'premium' or 'prices', got {marks!r}")
     if frame["coin"].nunique() != 1:
-        raise ValueError("hourly_pnl takes one coin's frame")
+        raise ValueError("market_arrays takes one coin's frame")
     if not (frame["time"].is_monotonic_increasing and frame["time"].is_unique):
         raise ValueError(f"{frame['coin'].iloc[0]}: frame times must be strictly increasing")
     spread_columns = [name for name in SPREAD_COLUMNS if name in frame]
@@ -247,7 +247,9 @@ def trades_frame(times: pd.DatetimeIndex, coin: str, trades: dict[str, np.ndarra
 
 
 def trades_from_hourly(hourly: pd.DataFrame) -> pd.DataFrame:
-    """trade_arrays of a one-coin HOURLY_COLUMNS frame, as a TRADE_COLUMNS frame."""
+    """trade_arrays of a one-coin HOURLY_COLUMNS frame, as a TRADE_COLUMNS frame (ValueError for several coins)."""
+    if hourly["coin"].nunique() != 1:
+        raise ValueError("trades_from_hourly takes one coin's frame")
     times = pd.DatetimeIndex(hourly["time"])
     arrays = {name: hourly[name].to_numpy() for name in ("held", "gap", *COMPONENTS)}
     return trades_frame(times, str(hourly["coin"].iloc[0]), trade_arrays(arrays, times.as_unit("ms").asi8))

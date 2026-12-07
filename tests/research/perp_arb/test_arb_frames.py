@@ -4,8 +4,9 @@ import pytest
 
 from research.perp_arb import frames
 from research.perp_arb.frames import (
-    FRAME_COLUMNS, daily_extremes, excluded_hour_counts, executable_frame, funding_frame, load_checked_funding,
-    load_rate_csv, maintenance_margin, max_leverages, measured_spreads, rate_on_grid,
+    FRAME_COLUMNS, daily_extremes, excluded_hour_counts, executable_base, executable_frame, funding_base,
+    funding_frame, load_checked_funding, load_rate_csv, maintenance_margin, max_leverages, measured_spreads,
+    rate_on_grid, with_assumed_half_spread, with_rate,
 )
 from arb_fakes import FakeClient, candle, funding_frame_rows, hourly_candles, market_frame, trade_rows
 
@@ -69,6 +70,19 @@ def test_funding_frame_hourly_rate_series(monkeypatch):
     rate = pd.Series([0.05, 0.10], index=pd.DatetimeIndex(["2025-01-01 00:00", "2025-01-01 01:00"], tz="UTC"))
     frame = funding_frame(checked(), rate)
     assert frame["r_8h"].to_numpy() == pytest.approx(np.array([0.05, 0.10]) / 1095)
+
+
+def test_with_rate_sets_r_8h_on_a_copy_of_the_base(monkeypatch):
+    patch_funding(monkeypatch, two_hours())
+    base = funding_base(checked())
+    assert "r_8h" not in base
+    frame = with_rate(base, 0.05)
+    assert list(frame.columns) == FRAME_COLUMNS and frame["r_8h"].tolist() == [0.05 / 1095] * 2
+    assert "r_8h" not in base
+    hourly = pd.Series([0.05, 0.10], index=pd.date_range("2025-01-01", periods=2, freq="h", tz="UTC"))
+    assert with_rate(base, hourly)["r_8h"].to_numpy() == pytest.approx(np.array([0.05, 0.10]) / 1095)
+    with pytest.raises(ValueError, match="precedes the first rate row"):
+        with_rate(base, hourly.iloc[1:])
 
 
 def test_rate_on_grid_and_csv(tmp_path):
@@ -176,6 +190,26 @@ def test_executable_frame_aligns_bar_after_decision():
     assert frame["exec_premium"].to_numpy() == pytest.approx([0.01, 0.02, 0.03])
     assert frame["tradable"].all()
     assert {call[1:3] for call in client.calls if call[0] == "fetch_candles"} == {("", "BTC"), ("", "@142")}
+
+
+def test_executable_base_fetches_each_leg_once_and_takes_any_assumed_spread():
+    funding = market_frame([0.0003] * 3, [RATE] * 3)
+    client = exec_client([100, 100], [100, 100])
+    spreads = spreads_frame([["BTC", "2024-12-31", 0.0004], ["@142", "2024-12-31", 0.0002]])
+    base = executable_base(funding, client, spreads)
+    assert [call[1:3] for call in client.calls if call[0] == "fetch_candles"] == [("", "BTC"), ("", "@142")]
+    assert "perp_half_spread" not in base
+    for assumed in (0.0, 0.0001, 0.0005):
+        frame = with_assumed_half_spread(base, assumed)
+        assert list(frame.columns) == [*FRAME_COLUMNS, "perp_open", "perp_close", "perp_high", "perp_low",
+                                       "spot_close", "exec_premium", "spot_half_spread", "perp_half_spread",
+                                       "spread_assumed"]
+        # day 2024-12-31 is measured for both legs: the assumption never applies, and the label does not depend on it
+        assert (frame["perp_half_spread"] == 0.0002).all() and (frame["spot_half_spread"] == 0.0001).all()
+        assert not frame["spread_assumed"].any()
+    assert len(client.calls) == 2
+    with pytest.raises(ValueError, match="assumed_half_spread"):
+        with_assumed_half_spread(base, -1e-4)
 
 
 def test_executable_frame_with_no_collected_trades_assumes_every_spread():

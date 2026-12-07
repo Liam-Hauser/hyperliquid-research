@@ -285,6 +285,30 @@ def test_ladder_numbers_are_pinned(monkeypatch, tmp_path):
         pd.testing.assert_frame_equal(now[hac], pinned[hac], check_dtype=False, rtol=1e-9, atol=1e-15)
 
 
+def test_default_grid_fetches_each_coin_leg_candles_once(monkeypatch):
+    """5 r labels x 4 assumed spreads = 20 L2 grid points, one fetch per (coin, leg): 300 hours fit one 4000-bar chunk,
+    so fetch_candles_chunked issues exactly one request per leg."""
+    n, start = 300, pd.Timestamp("2025-05-20", tz="UTC")
+    client = synthetic_btc_client(monkeypatch, n, start)
+    config = dataclasses.replace(GOLDEN_CONFIG, levels=("L2",), rates_annual=LadderConfig().rates_annual,
+                                 assumed_half_spreads_bp=LadderConfig().assumed_half_spreads_bp)
+    assert len(config.rates_annual) * len(config.assumed_half_spreads_bp) == 20
+    result = run_ladder(["BTC"], start, start + pd.Timedelta(hours=n), config, client=client, workers=1)
+    hourly = [call[2] for call in client.calls if call[0] == "fetch_candles" and call[5] == "1h"]
+    assert sorted(hourly) == sorted(["BTC", "@142"])
+    assert result.frames["L2"].groupby(["r_label", "assumed_half_spread_bp"]).ngroups == 20
+
+
+def test_rate_csv_starting_after_the_window_fails_before_any_hourly_candle_fetch(funding_loads, tmp_path):
+    rate_path = tmp_path / "r.csv"
+    rate_path.write_text("time,r_annual\n2025-01-01 03:00,1.095\n", encoding="utf-8")
+    config = dataclasses.replace(L1_CONFIG, levels=("L1", "L2"), rate_csv=str(rate_path), assumed_half_spreads_bp=(0,))
+    client = fake_client(hourly_candles(DAY0_MS - HOUR_MS, [100] * 6), hourly_candles(DAY0_MS - HOUR_MS, [100] * 6))
+    with pytest.raises(ValueError, match="precedes the first rate row"):
+        run_ladder(["BTC"], "2025-01-01", "2025-01-02", config, client=client)
+    assert not [call for call in client.calls if call[0] == "fetch_candles" and call[5] == "1h"]
+
+
 def test_worker_processes_give_the_same_result(monkeypatch):
     config = dataclasses.replace(GOLDEN_CONFIG, rates_annual=(("interest", 0.1095), ("5%", 0.05)))
     serial, pooled = golden_run(monkeypatch, config, workers=1), golden_run(monkeypatch, config, workers=2)

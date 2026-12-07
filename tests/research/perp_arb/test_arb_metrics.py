@@ -113,6 +113,15 @@ def test_worst_adverse_moves_no_trades_and_no_bars():
     assert math.isnan(adverse_of(trades, daily_bars().iloc[:0])[0])
 
 
+def test_perp_bars_reject_several_coins_and_unordered_times():
+    bars = daily_bars().assign(coin="BTC")
+    assert len(PerpBars.from_frame(bars)) == len(bars)
+    with pytest.raises(ValueError, match="one coin"):
+        PerpBars.from_frame(pd.concat([bars, bars.assign(coin="ETH")], ignore_index=True))
+    with pytest.raises(ValueError, match="increasing"):
+        PerpBars.from_frame(bars.iloc[::-1])
+
+
 def test_liquidation_count_uses_each_trades_own_side():
     trades = trade_rows((-1, "2025-01-01 10:00", "2025-01-02 05:00", 19, 0.0),
                         (1, "2025-01-01 10:00", "2025-01-02 05:00", 19, 0.0))

@@ -29,8 +29,9 @@ from research.perp_arb.accounting import (
 )
 from research.perp_arb.fees import FEE_TABLE_RETRIEVED, FEE_TABLE_SOURCE_URL, FEE_TIERS, LEG_COMBOS, FeeTier, round_trip_cost
 from research.perp_arb.frames import (
-    HOUR, daily_extremes, excluded_hour_counts, executable_frame, funding_frame, load_checked_funding, load_rate_csv,
-    maintenance_margin, max_leverages, measured_spreads,
+    HOUR, check_assumed_half_spread, daily_extremes, excluded_hour_counts, executable_base, funding_base,
+    load_checked_funding, load_rate_csv, maintenance_margin, max_leverages, measured_spreads, with_assumed_half_spread,
+    with_rate,
 )
 from research.perp_arb.funding_function import deviation, funding_regimes, rate_8h_from_annual
 from research.perp_arb.metrics import (
@@ -84,6 +85,8 @@ class LadderConfig:
             raise ValueError(f"levels must be a non-empty subset of {', '.join(LEVELS)}, got {self.levels}")
         if self.borrow_annual and not self.allow_short_spot:
             raise ValueError("borrow_annual applies only with allow_short_spot")
+        for half_spread_bp in self.assumed_half_spreads_bp:
+            check_assumed_half_spread(half_spread_bp / 1e4)
 
 
 @dataclass
@@ -100,6 +103,23 @@ class LadderResult:
     coins: tuple[str, ...]
     start: str                       # the run window, UTC ISO
     end: str
+
+
+@dataclass(frozen=True)
+class _Unit:
+    """What a worker needs for one coin and r label: the coin's input frames before the r assumption and the assumed
+    spread (frames.funding_base / executable_base rows), from which the worker builds each level's frame in turn."""
+    coin: str
+    r_label: str
+    r: float | pd.Series                     # annual constant or hourly r_annual series (the "csv" label)
+    funding: pd.DataFrame                    # L0 and L1 base
+    executable: pd.DataFrame | None          # L2 base, None when L2 is not run
+    executable_bars: PerpBars | None         # L2's own adverse-move bars
+    extremes: PerpBars                       # daily adverse-move bars (L0, L1)
+    overlap_start: pd.Timestamp | None
+    margin: float
+    leverage_reasons: dict[float, str | None]
+    config: LadderConfig
 
 
 @dataclass(frozen=True)
@@ -253,15 +273,32 @@ def default_workers() -> int:
     return max(1, (os.cpu_count() or 2) // 2)
 
 
-def _run_unit(levels: list[_Level], config: LadderConfig, margin: float,
-              leverage_reasons: dict[float, str | None]) -> dict[str, list]:
+def _levels(unit: _Unit):
+    """The unit's level frames one at a time, in order (L0, L1, then L2 per assumed spread): each is built from the
+    unit's base frames by column assignment on a copy and dropped before the next."""
+    config = unit.config
+    funding = with_rate(unit.funding, unit.r)
+    for name in ("L0", "L1"):
+        if name in config.levels:
+            yield _Level(name, unit.coin, unit.r_label, math.nan, funding, unit.extremes, "both", 0.0,
+                         unit.overlap_start)
+    if unit.executable is not None:
+        executable = with_rate(unit.executable, unit.r)
+        directions = "both" if config.allow_short_spot else "long_spot"
+        for half_spread_bp in config.assumed_half_spreads_bp:
+            yield _Level("L2", unit.coin, unit.r_label, half_spread_bp,
+                         with_assumed_half_spread(executable, half_spread_bp / 1e4), unit.executable_bars, directions,
+                         rate_8h_from_annual(config.borrow_annual), unit.overlap_start)
+
+
+def _run_unit(unit: _Unit) -> dict[str, list]:
     """Every level frame of one coin and r label, in order (a worker process runs one unit)."""
     out: dict[str, list] = {"ladder": [], "hourly": [], "trades": []}
-    for level in levels:
+    for level in _levels(unit):
         variants = ("decide_premium", "decide_exec") if level.name == "L2" else ("decide_premium",)
         for variant in variants:
-            _run_level(level, variant, config, margin, leverage_reasons, False, out)
-        _run_level(level, "no_lag", config, margin, leverage_reasons, True, out)
+            _run_level(level, variant, unit.config, unit.margin, unit.leverage_reasons, False, out)
+        _run_level(level, "no_lag", unit.config, unit.margin, unit.leverage_reasons, True, out)
     return out
 
 
@@ -270,6 +307,11 @@ def _rates(config: LadderConfig) -> list[tuple[str, float | pd.Series]]:
     if config.rate_csv is not None:
         rates.append(("csv", load_rate_csv(config.rate_csv)))
     return rates
+
+
+def _by_coin(frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """A funding_base / executable_base frame split into one frame per coin."""
+    return {coin: rows.reset_index(drop=True) for coin, rows in frame.groupby("coin", sort=True)}
 
 
 def _stack(frames: list[pd.DataFrame], columns: list[str]) -> pd.DataFrame:
@@ -302,56 +344,52 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
     start_ms, end_ms = parse_time(start), parse_time(end)
     extremes = daily_extremes(client, coins, start_ms - DAY_MS, end_ms)
     checked = load_checked_funding(coins, start, end, source=source)
-    funding_by_rate = {label: funding_frame(checked, r) for label, r in _rates(config)}
-
-    l2_frames: dict[tuple[str, float], pd.DataFrame] = {}
+    rates = _rates(config)
+    funding = funding_base(checked)
+    for _, r in rates:
+        if isinstance(r, pd.Series):
+            with_rate(funding, r)                    # an hour before the first r row fails here, not in a worker
+    funding_check = excluded_hour_counts(funding, checked)
+    funding_by_coin = _by_coin(funding)
+    executable_by_coin = {}
     if "L2" in config.levels:
         spreads = measured_spreads(coins, start, end, source=source)
-        for label, funding in funding_by_rate.items():
-            for half_spread_bp in config.assumed_half_spreads_bp:
-                l2_frames[label, half_spread_bp] = executable_frame(funding, client, spreads, half_spread_bp / 1e4)
-    first_l2 = next(iter(l2_frames.values()), None)
+        executable_by_coin = _by_coin(executable_base(funding, client, spreads))
+    del funding
 
-    l2_directions = "both" if config.allow_short_spot else "long_spot"
-    borrow_8h = rate_8h_from_annual(config.borrow_annual)
     units = []        # one per coin and r label: independent, so they run in parallel processes
     for coin in coins:
-        overlap_start = None
-        if first_l2 is not None:
-            tradable_times = first_l2.loc[(first_l2["coin"] == coin) & first_l2["tradable"], "time"]
+        executable = executable_by_coin[coin] if executable_by_coin else None
+        overlap_start = executable_bars = None
+        if executable is not None:
+            tradable_times = executable.loc[executable["tradable"], "time"]
             overlap_start = tradable_times.min() if len(tradable_times) else None
+            executable_bars = _adverse_bars(executable)
         coin_extremes = PerpBars.from_frame(extremes[extremes["coin"] == coin])
         leverage_reasons = {leverage: leverage_not_run_reason(leverage, max_leverage[coin], margins[coin])
                             for leverage in config.leverages}
-        for label, funding in funding_by_rate.items():
-            levels = []
-            coin_frame = funding[funding["coin"] == coin].reset_index(drop=True)
-            for name in ("L0", "L1"):
-                if name in config.levels:
-                    levels.append(_Level(name, coin, label, math.nan, coin_frame, coin_extremes,
-                                         "both", 0.0, overlap_start))
-            for half_spread_bp in config.assumed_half_spreads_bp if "L2" in config.levels else ():
-                l2 = l2_frames[label, half_spread_bp]
-                l2 = l2[l2["coin"] == coin].reset_index(drop=True)
-                levels.append(_Level("L2", coin, label, half_spread_bp, l2, _adverse_bars(l2),
-                                     l2_directions, borrow_8h, overlap_start))
-            units.append((levels, config, margins[coin], leverage_reasons))
+        for label, r in rates:
+            units.append(_Unit(coin, label, r, funding_by_coin[coin], executable, executable_bars, coin_extremes,
+                               overlap_start, margins[coin], leverage_reasons, config))
     workers = min(workers or default_workers(), len(units))
     if workers > 1:
         with ProcessPoolExecutor(max_workers=workers) as pool:
-            done = list(pool.map(_run_unit, *zip(*units)))
+            done = list(pool.map(_run_unit, units))
     else:
-        done = [_run_unit(*unit) for unit in units]
+        done = [_run_unit(unit) for unit in units]
     out = {name: [item for unit_out in done for item in unit_out[name]] for name in ("ladder", "hourly", "trades")}
 
     frames_out = {}
     for name in ("L0", "L1"):
         if name in config.levels:
-            frames_out[name] = pd.concat([frame.assign(r_label=label) for label, frame in funding_by_rate.items()],
-                                         ignore_index=True)
-    if l2_frames:
-        frames_out["L2"] = pd.concat([frame.assign(r_label=label, assumed_half_spread_bp=bp)
-                                      for (label, bp), frame in l2_frames.items()], ignore_index=True)
+            frames_out[name] = pd.concat([with_rate(funding_by_coin[coin], r).assign(r_label=label)
+                                          for label, r in rates for coin in sorted(coins)], ignore_index=True)
+    if executable_by_coin:
+        frames_out["L2"] = pd.concat([
+            with_assumed_half_spread(with_rate(executable_by_coin[coin], r), bp / 1e4)
+            .assign(r_label=label, assumed_half_spread_bp=bp)
+            for label, r in rates for bp in config.assumed_half_spreads_bp for coin in sorted(coins)],
+            ignore_index=True)
     ladder = pd.DataFrame(out["ladder"])
     ladder = ladder[[*CELL_COLUMNS, *[name for name in ladder.columns if name not in CELL_COLUMNS]]]
     if "not_run_reason" not in ladder:
@@ -359,7 +397,7 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
     return LadderResult(
         ladder=ladder, trades=_stack(out["trades"], [*TRADE_COLUMNS, "adverse_move"]),
         hourly=_stack(out["hourly"], HOURLY_COLUMNS), frames=frames_out,
-        funding_check=excluded_hour_counts(next(iter(funding_by_rate.values())), checked),
+        funding_check=funding_check,
         regimes=funding_regimes(checked),
         extremes=extremes, basis=basis, margins=margins, coins=tuple(coins),
         start=format_utc(start_ms, "%Y-%m-%dT%H:%M:%SZ"), end=format_utc(end_ms, "%Y-%m-%dT%H:%M:%SZ"),

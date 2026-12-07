@@ -66,7 +66,12 @@ class PerpBars:
 
     @classmethod
     def from_frame(cls, bars: pd.DataFrame) -> "PerpBars":
-        """bars: time (bar open, sorted, UTC), high, low."""
+        """bars: time (bar open, sorted, UTC), high, low, and optionally coin. ValueError if the bars hold several
+        coins or their times are not increasing (the arrays are searched by time)."""
+        if "coin" in bars and bars["coin"].nunique() > 1:
+            raise ValueError("PerpBars takes one coin's bars")
+        if not bars["time"].is_monotonic_increasing:
+            raise ValueError("PerpBars times must be increasing")
         return cls(pd.DatetimeIndex(bars["time"]).as_unit("ms").asi8,
                    np.append(bars["high"].to_numpy(dtype=float), -np.inf),
                    np.append(bars["low"].to_numpy(dtype=float), np.inf))
