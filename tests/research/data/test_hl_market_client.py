@@ -84,3 +84,12 @@ def test_meta_and_asset_ctxs_omits_dex_for_native():
         client.meta_and_asset_ctxs("xyz")
     assert m.request_history[0].json() == {"type": "metaAndAssetCtxs"}
     assert m.request_history[1].json() == {"type": "metaAndAssetCtxs", "dex": "xyz"}
+
+
+def test_spot_meta_and_asset_ctxs_posts_type():
+    client = HyperliquidMarketClient()
+    with requests_mock.Mocker() as m:
+        m.post(BASE_URL, json=[{"tokens": [], "universe": []}, []])
+        result = client.spot_meta_and_asset_ctxs()
+    assert result == [{"tokens": [], "universe": []}, []]
+    assert m.request_history[0].json() == {"type": "spotMetaAndAssetCtxs"}

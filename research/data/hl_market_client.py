@@ -114,6 +114,11 @@ class HyperliquidMarketClient:
         universe[i].name ("PURR/USDC" or "@<index>"); tokens[k].index is the token id."""
         return self._post({"type": "spotMeta"})
 
+    def spot_meta_and_asset_ctxs(self) -> list:
+        """[spotMeta, assetCtxs]. NOT index-aligned: key each ctx by ctx["coin"] (the pair's wire name, "@142"),
+        never by its position in spotMeta["universe"]."""
+        return self._post({"type": "spotMetaAndAssetCtxs"})
+
     def meta_and_asset_ctxs(self, dex: str | None = None) -> list:
         """[meta, assetCtxs] for one dex (None = the native perp dex, `dex` omitted
         from the payload). meta["universe"][i] lines up with assetCtxs[i]; delisted

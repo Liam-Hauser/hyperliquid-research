@@ -1,0 +1,50 @@
+"""The one set of fakes for the perp_arb tests: a client that serves canned payloads and records its calls."""
+import pandas as pd
+
+from research.marketdata.coins import wire_coin
+
+HOUR_MS = 3_600_000
+FUNDING_SETTLE_DELAY_MS = 48
+
+
+class FakeClient:
+    def __init__(self, meta=None, spot_meta_and_ctxs=None, perp_ctxs=None, candles=None):
+        self._meta = meta
+        self._spot_meta_and_ctxs = spot_meta_and_ctxs
+        self._perp_ctxs = perp_ctxs
+        self._candles = candles or {}
+        self.calls: list[tuple] = []
+
+    def meta(self, dex=None):
+        self.calls.append(("meta", dex))
+        return self._meta
+
+    def spot_meta(self):
+        self.calls.append(("spot_meta",))
+        return self._spot_meta_and_ctxs[0]
+
+    def spot_meta_and_asset_ctxs(self):
+        self.calls.append(("spot_meta_and_asset_ctxs",))
+        return self._spot_meta_and_ctxs
+
+    def meta_and_asset_ctxs(self, dex=None):
+        self.calls.append(("meta_and_asset_ctxs", dex))
+        return [self._meta, self._perp_ctxs]
+
+    def fetch_candles(self, dex, ticker, start_ms, end_ms, interval="1h"):
+        self.calls.append(("fetch_candles", dex, ticker, start_ms, end_ms, interval))
+        rows = self._candles.get((wire_coin(dex, ticker), interval), [])
+        return [row for row in rows if start_ms <= row["t"] <= end_ms]
+
+
+def funding_frame_rows(coin: str, start, premiums, funding_rates) -> pd.DataFrame:
+    """A load_funding-shaped frame: one row per hour from `start`, settled 48 ms past the hour."""
+    first = pd.Timestamp(start, tz="UTC") if pd.Timestamp(start).tzinfo is None else pd.Timestamp(start)
+    times = [first + pd.Timedelta(hours=k, milliseconds=FUNDING_SETTLE_DELAY_MS) for k in range(len(premiums))]
+    return pd.DataFrame({"time": times, "coin": coin, "funding_rate": list(map(float, funding_rates)),
+                         "premium": list(map(float, premiums))})
+
+
+def candle(t_ms: int, o, h, l, c) -> dict:
+    """A candleSnapshot wire record: string prices, hourly bar."""
+    return {"t": t_ms, "T": t_ms + HOUR_MS - 1, "o": str(o), "h": str(h), "l": str(l), "c": str(c), "v": "1.0", "n": 1}
