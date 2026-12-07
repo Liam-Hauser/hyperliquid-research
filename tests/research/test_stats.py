@@ -202,14 +202,24 @@ def test_block_bootstrap_counts_degenerate_resamples():
     assert block_bootstrap_sharpe_ci(ordinary, block_length=5)[2] == 0
 
 
-@pytest.mark.parametrize("n", [1, 2, 5, 1000, 31_000])
-def test_bartlett_sums_match_the_direct_double_sum(n):
+THRESHOLD_LAGS = {0, 1, 39, 63, 64, 65}      # around FFT_MIN_LAGS
+BARTLETT_CASES = [(n, {0, 1, 39, n - 1, n + 5}) for n in (1, 2, 5)] + [
+    (200, THRESHOLD_LAGS | {199, 205}), (1000, THRESHOLD_LAGS | {999, 1005}), (31_000, THRESHOLD_LAGS | {300})]
+
+
+@pytest.mark.parametrize("fft_min_lags", [None, 0, 10**9], ids=["default", "always_fft", "never_fft"])
+@pytest.mark.parametrize("n, lags_to_check", BARTLETT_CASES)
+def test_bartlett_sums_match_the_direct_double_sum(monkeypatch, n, lags_to_check, fft_min_lags):
+    if fft_min_lags is not None:
+        monkeypatch.setattr("research.stats.FFT_MIN_LAGS", fft_min_lags)
     row = np.random.default_rng(n).normal(size=n)
     centered = (row - row.mean())[np.newaxis]
-    direct_sums = np.correlate(centered[0], centered[0], "full")[n - 1 :]     # every lag's sum of products, no FFT
-    for lags in sorted({0, 1, 39, n - 1, n + 5}):
-        weights = [1.0] + [2 * (1 - j / (lags + 1)) for j in range(1, min(lags, n - 1) + 1)]
-        np.testing.assert_allclose(_bartlett_sums(centered, lags), [direct_sums[: len(weights)] @ weights],
+    for lags in sorted(lags_to_check):
+        max_lag = min(lags, n - 1)
+        # exact O(n x lags) sums of products over only the lags used, no FFT
+        direct_sums = [centered[0, : n - j] @ centered[0, j:] for j in range(max_lag + 1)]
+        weights = [1.0] + [2 * (1 - j / (lags + 1)) for j in range(1, max_lag + 1)]
+        np.testing.assert_allclose(_bartlett_sums(centered, lags), [direct_sums @ np.array(weights)],
                                    rtol=1e-10, atol=1e-12 * direct_sums[0])
 
 

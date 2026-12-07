@@ -123,7 +123,9 @@ def _bartlett_sums(centered: np.ndarray, lags: int) -> np.ndarray:
         # makes the circular wrap-around miss every lag up to max_lag
         fft_length = _next_smooth_length(n + max_lag + 1)
         spectrum = np.fft.rfft(centered, fft_length, axis=1)
-        autocovariance_sums = np.fft.irfft(spectrum.real**2 + spectrum.imag**2, fft_length, axis=1)[:, : max_lag + 1]
+        power = np.square(spectrum.real)
+        power += np.square(spectrum.imag)
+        autocovariance_sums = np.fft.irfft(power, fft_length, axis=1)[:, : max_lag + 1]
     weights = np.concatenate([[1.0], 2 * (1 - np.arange(1, max_lag + 1) / (lags + 1))])
     return autocovariance_sums @ weights
 
