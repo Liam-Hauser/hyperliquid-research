@@ -48,3 +48,18 @@ def funding_frame_rows(coin: str, start, premiums, funding_rates) -> pd.DataFram
 def candle(t_ms: int, o, h, l, c) -> dict:
     """A candleSnapshot wire record: string prices, hourly bar."""
     return {"t": t_ms, "T": t_ms + HOUR_MS - 1, "o": str(o), "h": str(h), "l": str(l), "c": str(c), "v": "1.0", "n": 1}
+
+
+def market_frame(premiums, funding_rates, *, r_8h=0.0, tradable=None, coin="BTC", start="2025-01-01",
+                 **extra_columns) -> pd.DataFrame:
+    """A one-coin market frame (frames.FRAME_COLUMNS) on an hourly grid; tradable defaults to premium and funding
+    both present. Extra columns (perp_close, spot_half_spread, ...) are added as given."""
+    premium = pd.Series(premiums, dtype=float)
+    funding_rate = pd.Series(funding_rates, dtype=float)
+    if tradable is None:
+        tradable = premium.notna() & funding_rate.notna()
+    tradable = pd.Series(tradable, dtype=bool)
+    times = pd.date_range(pd.Timestamp(start, tz="UTC"), periods=len(premium), freq="h", name="time")
+    return pd.DataFrame({"time": times, "coin": coin, "premium": premium, "funding_rate": funding_rate,
+                         "fits": tradable, "regime_id": 0, "r_8h": float(r_8h), "tradable": tradable,
+                         **{name: pd.Series(values, dtype=float) for name, values in extra_columns.items()}})
