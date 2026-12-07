@@ -15,8 +15,8 @@ Notation (all rates in 8-hour units; S = oracle price, F = perp price, i = INTER
   if r < i then p < i - c (p + c = r). For r = i every p in [i - c, i + c] solves it (the flat part), so
   x*(i) is that whole interval (Prop. 2); the single-point branch must therefore not be taken at r = i.
   The r = i test uses RATE_TOLERANCE because r = 0.1095 / 1095 is not bit-exactly 1e-4 in float.
-* No-arbitrage price. The perp pays r per 8 hours to the spot-holder's counterparty exactly when
-  Phi(p) = r, so F* satisfies (F* - S) / S = x*(r), i.e. F* = (1 + x*) S. At r = i, F* is the interval
+* No-arbitrage price. The long perp pays r * S per 8 hours to the short exactly when Phi(p) = r,
+  so F* satisfies (F* - S) / S = x*(r), i.e. F* = (1 + x*) S. At r = i, F* is the interval
   [(1 + i - c) S, (1 + i + c) S].
 * Cost band (Prop. 3, to first order in the round-trip proportional cost k, i.e. F ~ S in the cost term):
   F in [(1 + x_low - k) S, (1 + x_high + k) S], with x_low = x_high = x* away from r = i.
@@ -37,7 +37,9 @@ INTEREST_8H = 1e-4
 CLAMP_8H = 5e-4
 PERIODS_8H_PER_YEAR = 1095
 RATE_TOLERANCE = 1e-12
-FUNDING_CHECK_TOLERANCE = 5e-11
+# Records carry 10 decimals, Phi_h has 13: a rounding tie leaves a residual of exactly 5e-11, so the bound sits
+# just above it (and below one 1e-10 quantum) to keep float noise from deciding.
+FUNDING_CHECK_TOLERANCE = 6e-11
 # Pre-current regime: rate = premium + 3e-4 (first BTC record, 2023-05-12).
 LEGACY_OFFSET = 3e-4
 
@@ -54,10 +56,10 @@ def _scalar_or_array(values):
     return float(values) if np.ndim(values) == 0 else values
 
 
-def funding_rate_hourly(premium, interest_8h: float = INTEREST_8H, clamp_8h: float = CLAMP_8H):
+def funding_rate_hourly(premium):
     """Phi_h(p) = (p + clamp(i - p, -c, c)) / 8, the hourly funding rate for an hourly average premium p."""
     p = np.asarray(premium, dtype=float)
-    return _scalar_or_array((p + np.clip(interest_8h - p, -clamp_8h, clamp_8h)) / 8)
+    return _scalar_or_array((p + np.clip(INTEREST_8H - p, -CLAMP_8H, CLAMP_8H)) / 8)
 
 
 def _is_at_interest(r_8h):

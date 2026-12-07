@@ -124,3 +124,20 @@ def test_regime_ids_per_coin():
     assert btc_1["start"] == pd.Timestamp("2026-01-01 02:00", tz="UTC")
     assert btc_1["end"] == pd.Timestamp("2026-01-01 03:00", tz="UTC")
     assert btc_1["legacy_share"] == 0.0
+
+
+def _single_record(premium, rate):
+    return pd.DataFrame([{"time": pd.Timestamp("2026-01-01", tz="UTC"), "coin": "BTC",
+                          "funding_rate": rate, "premium": premium}])
+
+
+@pytest.mark.parametrize("rate", [-5.1667e-05, -5.16671e-05])
+def test_check_funding_records_accepts_both_roundings_of_an_exact_tie(rate):
+    # Phi_h(-0.0009133364) = -5.166705e-05 exactly: half a 1e-10 quantum from either 10-decimal rate.
+    checked = check_funding_records(_single_record(-0.0009133364, rate))
+    assert checked["fits"].tolist() == [True]
+
+
+def test_check_funding_records_rejects_a_one_quantum_mismatch():
+    checked = check_funding_records(_single_record(0.0003778, 1.25e-05 + 1e-10))
+    assert checked["fits"].tolist() == [False]
