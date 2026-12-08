@@ -9,6 +9,8 @@ notional the trade earns convergence .002, funding .0006, rate -.0003, fees -.00
 """
 import dataclasses
 import json
+import time
+from multiprocessing.pool import ThreadPool
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -253,16 +255,60 @@ def test_report_without_report_cells(funding_loads, tmp_path):
     assert summary["per_coin"]["BTC"]["report_cell_trades"] == {"n_closed_at_gap": 0, "n_open_at_end": 0}
 
 
-def test_report_files_with_empty_level_frame_and_nan_become_null(l1_result):
-    out = l1_result.out
-    frame_path = out / "frames" / "L1.parquet"
-    pd.read_parquet(frame_path).iloc[:0].to_parquet(frame_path, index=False)
-    result = dataclasses.replace(l1_result.result, margins={"BTC": float("nan")})
+def test_summary_has_nulls_for_an_empty_span_and_a_nan_margin(l1_result):
+    empty_frame = pd.read_parquet(l1_result.out / "frames" / "L1.parquet").iloc[:0]
+    per_coin = {"BTC": {**l1_result.result.per_coin["BTC"], "data_spans": {"L1": ladder._data_span(empty_frame)}}}
+    result = dataclasses.replace(l1_result.result, margins={"BTC": float("nan")}, per_coin=per_coin)
     ladder._write_report_files(result, L1_CONFIG, "20250102T000000Z")
-    text = (out / "summary.json").read_text(encoding="utf-8")
+    text = (l1_result.out / "summary.json").read_text(encoding="utf-8")
     coin = json.loads(text)["per_coin"]["BTC"]
     assert coin["data_spans"]["L1"] == {"first": None, "last": None, "rows": 0, "tradable_rows": 0}
     assert coin["maintenance_margin"] is None and "NaN" not in text
+
+
+def test_run_without_coins_writes_an_empty_typed_ladder(funding_loads, tmp_path):
+    result = run_report(tmp_path, [], "2025-01-01", "2025-01-02", L1_CONFIG, client=fake_client())
+    assert result.ladder.empty and list(result.ladder.columns) == ladder.LADDER_SCHEMA.names
+    assert json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))["per_coin"] == {}
+
+
+def test_config_needs_an_r_label():
+    with pytest.raises(ValueError, match="r label"):
+        LadderConfig(rates_annual=())
+
+
+def test_failure_in_the_summary_leaves_no_final_named_file_and_allows_a_rerun(funding_loads, monkeypatch, tmp_path):
+    def broken(*args):
+        raise RuntimeError("summary failed")
+    with monkeypatch.context() as patch:
+        patch.setattr(ladder, "_summary", broken)
+        with pytest.raises(RuntimeError, match="summary failed"):
+            run_ladder(["BTC"], "2025-01-01", "2025-01-02", L1_CONFIG, out_dir=str(tmp_path), client=fake_client())
+    for name in ("ladder.parquet", "hourly.parquet", "trades.csv", "frames/L1.parquet"):
+        assert not (tmp_path / name).exists() and (tmp_path / f"{name}.partial").exists(), name
+    rerun = run_report(tmp_path, ["BTC"], "2025-01-01", "2025-01-02", L1_CONFIG, client=fake_client())
+    assert len(rerun.ladder) and not list(tmp_path.rglob("*.partial"))
+
+
+def test_pool_keeps_at_most_workers_unit_results_in_flight(funding_loads, monkeypatch, tmp_path):
+    # threads stand in for processes so the patched unit runs; the first unit is slow: while it runs, only
+    # workers - 1 = 1 other unit may be computed (no finished results piling up behind it)
+    real_run_unit, finished, seen_by_first = ladder._run_unit, [], []
+
+    def slow_first(unit):
+        if unit.r_label == "r0":
+            time.sleep(0.5)
+            seen_by_first.append(len(finished))
+        result = real_run_unit(unit)
+        finished.append(unit.r_label)
+        return result
+
+    monkeypatch.setattr(ladder.multiprocessing, "Pool", ThreadPool)
+    monkeypatch.setattr(ladder, "_run_unit", slow_first)
+    config = dataclasses.replace(L1_CONFIG, rates_annual=tuple((f"r{k}", 0.876) for k in range(6)))
+    result = run_report(tmp_path, ["BTC"], "2025-01-01", "2025-01-02", config, client=fake_client(), workers=2)
+    assert seen_by_first == [1] and sorted(finished) == [f"r{k}" for k in range(6)]
+    assert list(dict.fromkeys(result.ladder["r_label"])) == [f"r{k}" for k in range(6)]
 
 
 def test_interrupted_run_leaves_no_complete_looking_file(funding_loads, monkeypatch, tmp_path):

@@ -38,9 +38,11 @@ def test_benchmark_one_coin_one_year_default_grid(benchmark, monkeypatch, tmp_pa
     benchmark.pedantic(run, rounds=1, iterations=1)
 
 
-def test_ladder_peak_memory_does_not_grow_with_grid(monkeypatch, tmp_path, peak_memory_bytes):
-    """Peak bytes (traced plus Arrow's allocator, conftest) of a 4x larger grid stay below 1.5x of the smaller's,
-    after an unmeasured warm-up (one-time import allocations would inflate the first run).
+def test_ladder_peak_memory_does_not_grow_with_grid_or_units(monkeypatch, tmp_path, peak_memory_bytes):
+    """Peak bytes (traced plus Arrow's allocator, conftest) stay below 1.5x of the base run's when the grid gets 4x
+    larger (4 tiers: more rows per unit) and when the units do (4 r labels: each unit is written and dropped before
+    the next, so holding every unit's results fails this), after an unmeasured warm-up (one-time import allocations
+    would inflate the first run).
 
     The bootstrap's _block_starts cache is measured apart (patched to the uncached draw here): it is bounded by
     maxsize entries of BOOTSTRAP_RESAMPLES x n/block_length int64 (the bound is printed), and on this tiny input
@@ -50,9 +52,14 @@ def test_ladder_peak_memory_does_not_grow_with_grid(monkeypatch, tmp_path, peak_
     bound_bytes = entries * BOOTSTRAP_RESAMPLES * (FULL_HOURS // stats.default_block_length(FULL_HOURS)) * 8
     print(f"_block_starts: at most {entries} entries, <= {bound_bytes / 1e6:.0f} MB at {FULL_HOURS} hours")
     monkeypatch.setattr(stats, "_block_starts", cached.__wrapped__)
-    grids = [dataclasses.replace(MEMORY_GRID, tiers=tiers) for tiers in (FEE_TIERS[:1], FEE_TIERS[:4])]
-    run_synthetic_coin(monkeypatch, tmp_path / "warm_up", MEMORY_HOURS, grids[0])()
-    peak_a, peak_b = (peak_memory_bytes(run_synthetic_coin(monkeypatch, tmp_path / name, MEMORY_HOURS, grid))[1]
-                      for name, grid in zip("ab", grids))
-    print(f"peak A (1 tier) {peak_a / 1e6:.2f} MB, peak B (4 tiers) {peak_b / 1e6:.2f} MB, ratio {peak_b / peak_a:.2f}")
-    assert peak_b < 1.5 * peak_a
+    base = dataclasses.replace(MEMORY_GRID, tiers=FEE_TIERS[:1])
+    grids = {"base (1 tier, 1 r label)": base, "4 tiers": dataclasses.replace(base, tiers=FEE_TIERS[:4]),
+             "4 r labels (4 units)": dataclasses.replace(base, rates_annual=tuple((f"r{k}", 0.05) for k in range(4)))}
+    run_synthetic_coin(monkeypatch, tmp_path / "warm_up", MEMORY_HOURS, base)()
+    peaks = {name: peak_memory_bytes(run_synthetic_coin(monkeypatch, tmp_path / str(k), MEMORY_HOURS, grid))[1]
+             for k, (name, grid) in enumerate(grids.items())}
+    base_peak = peaks.pop("base (1 tier, 1 r label)")
+    print(f"base peak {base_peak / 1e6:.2f} MB; " + ", ".join(
+        f"{name} {peak / 1e6:.2f} MB (ratio {peak / base_peak:.2f})" for name, peak in peaks.items()))
+    for name, peak in peaks.items():
+        assert peak < 1.5 * base_peak, name
