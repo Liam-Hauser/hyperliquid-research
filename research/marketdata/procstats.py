@@ -38,9 +38,11 @@ def _memory_reader() -> Callable[[], tuple[float, float] | None]:
             return counters.WorkingSetSize / 2**20, counters.PeakWorkingSetSize / 2**20
         return read
     import resource
+    import sys
+    unit = 2**20 if sys.platform == "darwin" else 1024   # ru_maxrss: bytes on macOS, KB on Linux
 
     def read_unix() -> tuple[float, float]:
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024   # Linux reports KB (peak only)
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / unit   # peak only
         return peak, peak
     return read_unix
 

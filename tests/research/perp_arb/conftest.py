@@ -4,6 +4,10 @@ import tracemalloc
 import pyarrow as pa
 import pytest
 
+# Every counting pool lives until the session ends: a failed test's traceback keeps its result (Arrow memory
+# allocated through the pool) alive past fixture teardown, and freeing it through a dropped pool crashes the process.
+_COUNTING_POOLS = []
+
 
 @pytest.fixture
 def peak_memory_bytes():
@@ -13,7 +17,7 @@ def peak_memory_bytes():
     above. Tracing slows the run several-fold, so use it on small inputs only. If tracing is already on (the
     caller's), it stays on and only the peak is reset. The counting pools live until the test ends: Arrow memory
     allocated through one (e.g. pandas' Arrow-backed strings in the result) is freed through it later."""
-    pools = []
+    pools = _COUNTING_POOLS
 
     def measure(fn):
         was_tracing = tracemalloc.is_tracing()

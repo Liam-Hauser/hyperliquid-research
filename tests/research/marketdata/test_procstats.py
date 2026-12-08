@@ -9,7 +9,7 @@ def test_rss_is_a_positive_number_of_mb():
 
 def test_peak_rss_keeps_a_freed_allocation():
     resident_before = procstats.rss_mb()
-    block = b"" * (64 * 2**20)            # written, so its pages are resident
+    block = b"\x01" * (64 * 2**20)            # written, so its pages are resident
     del block
     assert procstats.peak_rss_mb() >= resident_before + 60
 
