@@ -234,6 +234,20 @@ def test_block_bootstrap_rows_equal_one_series_at_a_time():
     assert n_dropped[3] == 500 and 0 < n_dropped[4] < 500
 
 
+@pytest.mark.parametrize("chunk_elements", [None, 1, 40_000])
+def test_block_bootstrap_gathered_in_chunks_equals_one_gather(monkeypatch, chunk_elements):
+    """The 500 resamples of 600 blocks gathered in chunks (the default: 27 resamples; 1 element: one resample per
+    chunk; 40000: 66 resamples and a remainder of 38) equal one gather of them all, bit for bit."""
+    rows = series_rows(1200)
+    monkeypatch.setattr("research.stats._GATHER_CHUNK_ELEMENTS", 10**9)
+    whole = block_bootstrap_sharpe_ci_rows(rows, 2, periods_per_year=8760)
+    monkeypatch.undo()
+    if chunk_elements is not None:
+        monkeypatch.setattr("research.stats._GATHER_CHUNK_ELEMENTS", chunk_elements)
+    for now, before in zip(block_bootstrap_sharpe_ci_rows(rows, 2, periods_per_year=8760), whole):
+        np.testing.assert_array_equal(now, before)
+
+
 THRESHOLD_LAGS = {0, 1, 39, 63, 64, 65}      # around FFT_MIN_LAGS
 BARTLETT_CASES = [(n, {0, 1, 39, n - 1, n + 5}) for n in (1, 2, 5)] + [
     (200, THRESHOLD_LAGS | {199, 205}), (1000, THRESHOLD_LAGS | {999, 1005}), (31_000, THRESHOLD_LAGS | {300})]

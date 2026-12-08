@@ -187,6 +187,11 @@ def hac_sharpe_rows(xs: np.ndarray, lags: int, periods_per_year: float = 1.0) ->
     return sharpe, se, long_run
 
 
+# gathered block sums per chunk (128 KB): measured 2-3x faster than one gather of all b resamples (1.7 MB at a year,
+# 8 MB at 31k hours), which costs fresh pages on every call
+_GATHER_CHUNK_ELEMENTS = 16_384
+
+
 # Distinct (n, block_length) per run are many (one block length per key's mean hold), so a draw is reused only
 # across keys with the same block length: measured on the one-coin year (3633 calls, 158 distinct), maxsize 8 hits
 # 9 % of calls and saves ~3 % of the run; at 31k hours an entry is <= 4 MB (500 x 1000 int64), so <= 32 MB.
@@ -235,17 +240,29 @@ def block_bootstrap_sharpe_ci_rows(xs: np.ndarray, block_length: int, b: int = 5
     cum2 = np.concatenate([np.zeros((len(x), 1)), np.cumsum(x**2, axis=1)], axis=1)
     block_sum_x = cum1[:, block_length:] - cum1[:, :-block_length]
     block_sum_x2 = cum2[:, block_length:] - cum2[:, :-block_length]
-    scale = math.sqrt(periods_per_year)
-    # one row at a time: as fast as one (rows, b, blocks) gather, a quarter of its memory, and the same summation
-    # order as a single series
-    for row, row_sum_x, row_sum_x2 in zip(live, block_sum_x, block_sum_x2):
-        mean = row_sum_x[starts].sum(axis=1) / m
-        mean_sq = row_sum_x2[starts].sum(axis=1) / m
-        variance = mean_sq - mean**2
-        # A resample of identical blocks has zero variance up to rounding; it has no Sharpe ratio.
-        ok = variance > 1e-12 * mean_sq
-        sharpe = mean[ok] / np.sqrt(variance[ok]) * scale
-        n_dropped[row] = b - len(sharpe)
-        if len(sharpe):
-            low[row], high[row] = np.quantile(sharpe, [alpha / 2, 1 - alpha / 2])
+    mean, mean_sq = np.empty((len(live), b)), np.empty((len(live), b))
+    # one series and a few resamples at a time: each resample's blocks are summed in the same order as a whole
+    # gather (identical results), and the gathered blocks stay in cache instead of a fresh multi-MB temporary
+    chunk = max(1, _GATHER_CHUNK_ELEMENTS // starts.shape[1])
+    for first in range(0, b, chunk):
+        chunk_starts = starts[first:first + chunk]
+        resamples = slice(first, first + len(chunk_starts))
+        for row in range(len(live)):
+            block_sum_x[row][chunk_starts].sum(axis=1, out=mean[row, resamples])
+            block_sum_x2[row][chunk_starts].sum(axis=1, out=mean_sq[row, resamples])
+    mean /= m
+    mean_sq /= m
+    variance = mean_sq - mean**2
+    # A resample of identical blocks has zero variance up to rounding; it has no Sharpe ratio.
+    ok = variance > 1e-12 * mean_sq
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sharpe = mean / np.sqrt(variance) * math.sqrt(periods_per_year)
+    n_dropped[live] = b - ok.sum(axis=1)
+    quantiles = [alpha / 2, 1 - alpha / 2]
+    if ok.all():
+        low[live], high[live] = np.quantile(sharpe, quantiles, axis=1)
+    else:
+        for row, row_sharpe, row_ok in zip(live, sharpe, ok):
+            if row_ok.any():
+                low[row], high[row] = np.quantile(row_sharpe[row_ok], quantiles)
     return low, high, n_dropped
