@@ -364,6 +364,10 @@ GOLDEN_SUMMARY = Path(__file__).parent / "data" / "ladder_golden_summary.json"  
 GOLDEN_CONFIG = LadderConfig(   # small on purpose (the pinned files stay a few KB); still every level and variant
     rates_annual=(("5%", 0.05),), tiers=(FEE_TIERS[0],), legs=("taker/taker",),
     threshold_multiples=(1.0,), exit_targets=(0.0, 0.0002), leverages=(2,), assumed_half_spreads_bp=(2,))
+# 4 runnable leverages and one above BTC's maxLeverage 40 (not run): the batching across leverages
+GOLDEN_LEVERAGES = Path(__file__).parent / "data" / "ladder_golden_leverages.csv.gz"
+GOLDEN_LEVERAGES_TRADES = Path(__file__).parent / "data" / "ladder_golden_leverages_trades.csv.gz"
+GOLDEN_LEVERAGES_CONFIG = dataclasses.replace(GOLDEN_CONFIG, leverages=(1, 2, 3, 5, 50))
 
 
 def golden_run(monkeypatch, out: Path, config=GOLDEN_CONFIG, workers=None) -> SimpleNamespace:
@@ -385,7 +389,21 @@ def test_ladder_numbers_are_pinned(monkeypatch, tmp_path):
     (every other value unchanged); then L0's long-perp trades credited +r (rate_pnl and total of those trades, and
     the return-derived L0 ladder columns moved; L1 and L2 unchanged)."""
     result = golden_run(monkeypatch, tmp_path / "report", workers=1)
-    for table, golden in ((result.ladder, GOLDEN), (result.trades, GOLDEN_TRADES)):
+    assert_equal_to_golden(result, GOLDEN, GOLDEN_TRADES, tmp_path)
+
+
+def test_ladder_of_several_leverages_is_pinned(monkeypatch, tmp_path):
+    """The golden run at leverages 1, 2, 3, 5 and 50 (> maxLeverage: not run) equals the output of 94b09a7, before
+    the metrics were batched across leverages, to the same tolerances."""
+    result = golden_run(monkeypatch, tmp_path / "report", GOLDEN_LEVERAGES_CONFIG, workers=1)
+    assert set(result.ladder["leverage"]) == {1, 2, 3, 5, 50}
+    assert_equal_to_golden(result, GOLDEN_LEVERAGES, GOLDEN_LEVERAGES_TRADES, tmp_path)
+
+
+def assert_equal_to_golden(result: SimpleNamespace, golden_ladder: Path, golden_trades: Path, tmp_path: Path) -> None:
+    """ladder and trades equal the pinned files after the same CSV round trip (17 significant digits: exact for
+    float64): rtol 1e-12, the HAC columns 1e-9."""
+    for table, golden in ((result.ladder, golden_ladder), (result.trades, golden_trades)):
         write_golden(table, tmp_path / "now.csv.gz")
         now, pinned = pd.read_csv(tmp_path / "now.csv.gz"), pd.read_csv(golden)
         # the HAC columns come from FFT autocovariances: equal to the pinned direct sums only to rounding
