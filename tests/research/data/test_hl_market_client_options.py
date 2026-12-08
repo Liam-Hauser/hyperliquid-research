@@ -144,13 +144,31 @@ def test_weight_budget_delays_a_request_until_the_minute_window_has_room():
     assert len(t.sleeps) == 1 and 54 < t.sleeps[0] < 56      # first request at t=100, now t=105 -> ~55 s
 
 
-def test_a_full_candle_chunk_weighs_far_more_than_a_plain_request():
+def test_a_candle_request_is_charged_for_the_bars_it_returns():
+    # Hyperliquid's rule: 20 per request plus 1 per 60 bars returned; 4,000 bars weigh 20 + ~67 = ~87
     t = FakeTime()
     client = HyperliquidMarketClient(max_weight_per_min=100, sleep=t.sleep, clock=t.clock)
     with requests_mock.Mocker() as m:
+        m.post(URL, json=[{"t": k} for k in range(4_000)])
+        client.fetch_candles("xyz", "SP500", 0, 4_000 * 3_600_000)
         m.post(URL, json=[])
-        client.fetch_candles("xyz", "SP500", 0, 4_000 * 3_600_000)     # ~4,000 bars: weight 20 + ~67 = ~87
         client.perp_dexs()                                             # 87 + 20 > 100: must wait
+    assert len(t.sleeps) == 1 and t.sleeps[0] > 55
+
+
+def test_a_wide_candle_request_returning_few_bars_is_charged_little():
+    # a range of 4,000 hours (or 4,000 days at 1d) before the market listed returns nothing: 20 each, not ~87
+    t = FakeTime()
+    client = HyperliquidMarketClient(max_weight_per_min=100, sleep=t.sleep, clock=t.clock)
+    with requests_mock.Mocker() as m:
+        m.post(URL, json=[{"t": 0}, {"t": 1}])
+        client.fetch_candles("xyz", "SP500", 0, 4_000 * 3_600_000)
+        client.fetch_candles("xyz", "SP500", 0, 4_000 * 86_400_000, interval="1d")
+        m.post(URL, json=[])
+        client.fetch_candles("xyz", "SP500", 0, 4_000 * 3_600_000)
+        client.perp_dexs()                                             # 4 x 20 + 4/60 <= 100: no wait
+        assert t.sleeps == []
+        client.perp_dexs()                                             # > 100: waits for the window
     assert len(t.sleeps) == 1 and t.sleeps[0] > 55
 
 
