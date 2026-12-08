@@ -2,9 +2,9 @@
 No pair-discovery logic here (that concept belonged to the removed live
 bot); just the raw endpoints research needs for backfill.
 
-Pacing (by request weight, candleSnapshot charged for the bars it returns), retry/backoff (429s, connection errors, timeouts) and an in-process response cache are OPT-IN
-constructor options (all off by default), so existing callers and tests keep
-their exact behaviour; the basis screener turns them on."""
+Pacing (by request weight; candleSnapshot is charged for the bars it returns), retry/backoff (429s,
+connection errors, timeouts) and an in-process response cache are OPT-IN constructor options (all off by
+default), so existing callers and tests keep their exact behaviour; the basis screener turns them on."""
 
 from __future__ import annotations
 
