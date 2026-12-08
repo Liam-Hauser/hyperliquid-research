@@ -1,4 +1,5 @@
 """The one set of fakes for the perp_arb tests: a client that serves canned payloads and records its calls."""
+import json
 import os
 
 import numpy as np
@@ -142,3 +143,9 @@ def exit_worker_process(unit):
     """A stand-in for ladder._run_unit that ends its process at once, as an out-of-memory kill would (module level,
     so a worker process can import it)."""
     os._exit(3)
+
+
+def raise_worker_thread_variables(unit):
+    """A stand-in for ladder._run_unit that fails with the worker process's BLAS/OpenMP thread variables as JSON."""
+    raise RuntimeError(json.dumps({name: os.environ.get(name) for name in
+                                   ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")}))

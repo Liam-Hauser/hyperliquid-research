@@ -26,6 +26,7 @@ from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import contextmanager
 from itertools import islice
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -383,8 +384,9 @@ def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
 
 
 def default_workers() -> int:
-    """Half the logical CPUs: about one per physical core, and each process holds ~0.4 GB at 31k hourly rows
-    (measured), so the default leaves memory for the rest of a laptop."""
+    """Half the logical CPUs: about one per physical core, and each worker process peaks at 0.35 GB private at 8760
+    hourly rows with L2 (measured on the default grid; 0.29 GB at 4380 rows), so ~0.65 GB at 31k rows by linear
+    extrapolation (not measured), which leaves memory for the rest of a laptop."""
     return max(1, (os.cpu_count() or 2) // 2)
 
 
@@ -431,12 +433,34 @@ def _by_coin(frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
     return {coin: rows.reset_index(drop=True) for coin, rows in frame.groupby("coin", sort=True)}
 
 
+# OpenBLAS commits buffers per thread when numpy is imported (measured on 12 logical CPUs: 0.46 GB private per worker
+# before any compute, 0.09 GB with one thread), and `workers` processes x every core would oversubscribe the CPUs;
+# the metrics' BLAS calls are small
+WORKER_THREAD_VARIABLES = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+
+
+@contextmanager
+def _single_threaded_blas_in_workers() -> Iterator[None]:
+    """The worker processes started inside get one BLAS/OpenMP thread (spawned workers import numpy after they
+    start, so the variables take effect there); the parent's own variables are restored afterwards."""
+    saved = {name: os.environ.get(name) for name in WORKER_THREAD_VARIABLES}
+    os.environ.update(dict.fromkeys(WORKER_THREAD_VARIABLES, "1"))
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def _ordered_results(executor: ProcessPoolExecutor, units: Sequence[_Unit], window: int) -> Iterator[_UnitResult]:
     """The units' results in unit order, computed by the executor with at most `window` results in flight
     (submitted and not yet taken by the caller): a unit is submitted only when the caller asks for the next result,
     so a slow unit holds back the rest instead of letting finished results pile up in the parent. The first
     `window` units are submitted at once, before the first result is asked for. A worker process that dies (killed,
-    e.g. out of memory) raises BrokenProcessPool naming the unit instead of waiting forever."""
+    e.g. out of memory) raises BrokenProcessPool naming the oldest unit in flight instead of waiting forever."""
     remaining = iter(units)
     pending = deque((unit, executor.submit(_run_unit, unit)) for unit in islice(remaining, window))
 
@@ -446,8 +470,9 @@ def _ordered_results(executor: ProcessPoolExecutor, units: Sequence[_Unit], wind
             try:
                 yield future.result()
             except BrokenProcessPool as error:
-                raise BrokenProcessPool(f"a worker process died while computing unit {unit.coin} {unit.r_label} "
-                                        f"(killed, e.g. out of memory; try fewer --workers): {error}") from error
+                raise BrokenProcessPool(f"a worker process died while computing the units in flight (oldest: "
+                                        f"{unit.coin} {unit.r_label}; killed, e.g. out of memory; try fewer "
+                                        f"--workers): {error}") from error
             for unit in remaining:
                 pending.append((unit, executor.submit(_run_unit, unit)))
                 break
@@ -639,7 +664,7 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
     os.makedirs(os.path.join(out_dir, "frames"), exist_ok=True)
     totals = {coin: _coin_totals() for coin in coins}
     if workers > 1:
-        with ProcessPoolExecutor(workers) as executor:
+        with _single_threaded_blas_in_workers(), ProcessPoolExecutor(workers) as executor:
             results = _ordered_results(executor, units, workers)      # the frames are written while they compute
             partials = _write_frames(out_dir, config, rates, coins, funding_by_coin, executable_by_coin, totals)
             unit_partials, counts = _write_units(out_dir, results, totals, config.leverages[0])
@@ -771,5 +796,6 @@ def add_arb_backtest_parser(subparsers) -> None:
     p.add_argument("--source", help="export folder to read funding and trades from (default: the database, read only)")
     p.add_argument("--out-dir", default="arb_output")
     p.add_argument("--workers", type=number(int, lo=1), default=None,
-                   help="processes for the (coin, r) units (default: half the logical CPUs, ~0.4 GB each; 1 = none)")
+                   help="processes for the (coin, r) units (default: half the logical CPUs; each ~0.35 GB at a year of "
+                        "hours, ~0.65 GB at 31k hours extrapolated; 1 = none)")
     p.set_defaults(func=run_arb_backtest)

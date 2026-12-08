@@ -9,6 +9,7 @@ notional the trade earns convergence .002, funding .0006, rate -.0003, fees -.00
 """
 import dataclasses
 import json
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -27,7 +28,7 @@ from research.perp_arb.funding_function import funding_rate_hourly
 from research.perp_arb.ladder import LadderConfig, load_ladder, run_ladder
 from arb_fakes import (
     DAY0_MS, HOUR_MS, SPOT_META, exit_worker_process, fake_client, funding_frame_rows, hourly_candles,
-    synthetic_btc_client,
+    raise_worker_thread_variables, synthetic_btc_client,
 )
 
 PREMIUMS = [0.0013, 0.0043, 0.0033, 0.0018, 0.0012, 0.0013]
@@ -338,8 +339,23 @@ def test_a_worker_process_that_dies_fails_the_run_instead_of_hanging(funding_loa
     runner.start()
     runner.join(timeout=120)
     assert not runner.is_alive(), "run_ladder hung on a dead worker"
-    assert len(raised) == 1 and "BTC r0" in str(raised[0])
+    assert len(raised) == 1 and "units in flight (oldest: BTC r0;" in str(raised[0])
     assert not (tmp_path / "ladder.parquet").exists()
+
+
+def test_worker_processes_run_single_threaded_blas_and_the_parent_keeps_its_environment(funding_loads, monkeypatch,
+                                                                                       tmp_path):
+    """Workers start with one BLAS/OpenMP thread (OpenBLAS commits per-thread buffers at import, and N workers x all
+    cores would oversubscribe); the parent's own variables are as before once the run ends."""
+    monkeypatch.setenv("OMP_NUM_THREADS", "7")
+    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+    monkeypatch.delenv("MKL_NUM_THREADS", raising=False)
+    monkeypatch.setattr(ladder, "_run_unit", raise_worker_thread_variables)
+    config = dataclasses.replace(L1_CONFIG, rates_annual=(("r0", 0.876), ("r1", 0.876)))
+    with pytest.raises(RuntimeError) as raised:
+        run_ladder(["BTC"], "2025-01-01", "2025-01-02", config, out_dir=str(tmp_path), client=fake_client(), workers=2)
+    assert json.loads(str(raised.value)) == {"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+    assert (os.environ.get("OPENBLAS_NUM_THREADS"), os.environ["OMP_NUM_THREADS"], os.environ.get("MKL_NUM_THREADS"))         == (None, "7", None)
 
 
 def test_interrupted_run_leaves_no_complete_looking_file(funding_loads, monkeypatch, tmp_path):
