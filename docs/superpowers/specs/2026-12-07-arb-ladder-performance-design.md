@@ -62,3 +62,10 @@ below). No new dependencies at runtime.
 - FFT summation for HAC may move `sharpe_se`/`ann_vol_lr`/`sharpe_lr` by ~1e-13 relative; goldens for those columns
   compare at rtol 1e-9 — cost: none statistically; a real bug below 1e-9 would hide (impossible to matter).
 - Budgets above are mine; the owner said "very low CPU and memory" without numbers.
+
+## Result (live, 2026-12-08, commit 48fcce9)
+Full default grid, 5 coins x 2023-05-12..2026-12-07, `--workers 2`: wall 9.8 min (was ~2 h single core and a
+25 GB blow-up; 17 min before the final fix wave), parent peak 0.38 GB working set, workers 0.34 GB, 9.85M ladder
+rows (ladder.parquet 120 MB). Every run records these in summary.json `resources`.
+Open (owner): ~95 % of ladder rows are `regime_*` periods of BTC/ETH/SOL (350-442 Phi regimes per cell). L2 candles
+come from the API's ~5000-hour retention, so L2 covers only the last ~7 months and moves with the run date.
