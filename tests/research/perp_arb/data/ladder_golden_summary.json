@@ -1,0 +1,45 @@
+{
+  "BTC": {
+    "data_spans": {
+      "L0": {
+        "first": "2025-05-20T00:00:00Z",
+        "last": "2025-06-01T11:00:00Z",
+        "rows": 300,
+        "tradable_rows": 298
+      },
+      "L1": {
+        "first": "2025-05-20T00:00:00Z",
+        "last": "2025-06-01T11:00:00Z",
+        "rows": 300,
+        "tradable_rows": 298
+      },
+      "L2": {
+        "first": "2025-05-20T00:00:00Z",
+        "last": "2025-06-01T11:00:00Z",
+        "rows": 300,
+        "tradable_rows": 298
+      }
+    },
+    "excluded_hours": {
+      "n_legacy": 0,
+      "n_mismatch": 1,
+      "n_missing": 1
+    },
+    "grid_trades_full_period": {
+      "n_closed_at_gap": 7,
+      "n_open_at_end": 2,
+      "n_trades": 138
+    },
+    "ladder_risk": {
+      "max_bootstrap_dropped_fraction": 1.0,
+      "n_cells_returns_conditional_on_survival": 0,
+      "sum_n_adverse_unknown": 0
+    },
+    "maintenance_margin": 0.0125,
+    "report_cell_trades": {
+      "n_closed_at_gap": 6,
+      "n_open_at_end": 2
+    },
+    "spread_assumed_share_of_l2_tradable_hours": 1.0
+  }
+}

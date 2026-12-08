@@ -329,6 +329,7 @@ def test_run_ladder_refuses_a_folder_that_holds_a_report(l1_result):
 GOLDEN = Path(__file__).parent / "data" / "ladder_golden.csv.gz"
 HAC_COLUMNS = ["sharpe_se", "ann_vol_lr", "sharpe_lr"]
 GOLDEN_TRADES = Path(__file__).parent / "data" / "ladder_golden_trades.csv.gz"
+GOLDEN_SUMMARY = Path(__file__).parent / "data" / "ladder_golden_summary.json"     # summary.json's per_coin
 GOLDEN_CONFIG = LadderConfig(   # small on purpose (the pinned files stay a few KB); still every level and variant
     rates_annual=(("5%", 0.05),), tiers=(FEE_TIERS[0],), legs=("taker/taker",),
     threshold_multiples=(1.0,), exit_targets=(0.0, 0.0002), leverages=(2,), assumed_half_spreads_bp=(2,))
@@ -361,6 +362,28 @@ def test_ladder_numbers_are_pinned(monkeypatch, tmp_path):
         pd.testing.assert_frame_equal(now.drop(columns=hac), pinned.drop(columns=hac),
                                       check_dtype=False, rtol=1e-12, atol=1e-15)
         pd.testing.assert_frame_equal(now[hac], pinned[hac], check_dtype=False, rtol=1e-9, atol=1e-15)
+
+
+def flat(tree: dict, prefix: str = "") -> dict:
+    """A nested dict as {"a.b.c": leaf}."""
+    out = {}
+    for key, value in tree.items():
+        out.update(flat(value, f"{prefix}{key}.") if isinstance(value, dict) else {f"{prefix}{key}": value})
+    return out
+
+
+def test_summary_per_coin_is_pinned(monkeypatch, tmp_path):
+    """summary.json's per_coin totals (collected from the ladder while it streams) equal the output of 94b09a7,
+    before the batched metrics: numbers to the ladder goldens' tolerance, the rest exactly."""
+    result = golden_run(monkeypatch, tmp_path / "report", workers=1)
+    now = flat(json.loads((result.out / "summary.json").read_text(encoding="utf-8"))["per_coin"])
+    pinned = flat(json.loads(GOLDEN_SUMMARY.read_text(encoding="utf-8")))
+    assert now.keys() == pinned.keys()
+    for name, value in pinned.items():
+        if isinstance(value, float):
+            assert now[name] == pytest.approx(value, rel=1e-12, abs=1e-15), name
+        else:
+            assert now[name] == value, name
 
 
 def test_default_grid_fetches_each_coin_leg_candles_once(monkeypatch, tmp_path):
