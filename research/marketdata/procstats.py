@@ -9,7 +9,8 @@ from collections.abc import Callable
 
 
 @functools.cache   # the ctypes setup is too costly to repeat per redraw
-def _rss_reader() -> Callable[[], float | None]:
+def _memory_reader() -> Callable[[], tuple[float, float] | None]:
+    """A reader of (resident MB, peak resident MB): the working set and its peak on Windows."""
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes
@@ -31,22 +32,35 @@ def _rss_reader() -> Callable[[], float | None]:
         handle = kernel32.GetCurrentProcess()
         ref = ctypes.byref(counters)
 
-        def read() -> float | None:
-            return counters.WorkingSetSize / 2**20 if psapi.GetProcessMemoryInfo(handle, ref, counters.cb) else None
+        def read() -> tuple[float, float] | None:
+            if not psapi.GetProcessMemoryInfo(handle, ref, counters.cb):
+                return None
+            return counters.WorkingSetSize / 2**20, counters.PeakWorkingSetSize / 2**20
         return read
     import resource
 
-    def read_unix() -> float | None:
-        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024   # Linux reports KB (peak)
+    def read_unix() -> tuple[float, float]:
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024   # Linux reports KB (peak only)
+        return peak, peak
     return read_unix
+
+
+def _read_memory(position: int) -> float | None:
+    try:
+        reading = _memory_reader()()
+    except Exception:  # noqa: BLE001 - a missing number is fine
+        return None
+    return None if reading is None else reading[position]
 
 
 def rss_mb() -> float | None:
     """Resident memory of this process in MB, or None if it can't be read cheaply."""
-    try:
-        return _rss_reader()()
-    except Exception:  # noqa: BLE001 - a missing number is fine
-        return None
+    return _read_memory(0)
+
+
+def peak_rss_mb() -> float | None:
+    """The peak resident memory of this process so far in MB (peak working set on Windows), or None."""
+    return _read_memory(1)
 
 
 class CpuMeter:

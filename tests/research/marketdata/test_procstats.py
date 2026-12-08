@@ -7,6 +7,13 @@ def test_rss_is_a_positive_number_of_mb():
     assert procstats.rss_mb() > 1
 
 
+def test_peak_rss_keeps_a_freed_allocation():
+    resident_before = procstats.rss_mb()
+    block = b"" * (64 * 2**20)            # written, so its pages are resident
+    del block
+    assert procstats.peak_rss_mb() >= resident_before + 60
+
+
 def test_cpu_meter_reports_between_readings_and_a_window_holds_the_value_back():
     wall, cpu = [0.0], [0.0]
     with patch.object(procstats.time, "monotonic", lambda: wall[0]), \
