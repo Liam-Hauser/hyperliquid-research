@@ -2,9 +2,9 @@
 No pair-discovery logic here (that concept belonged to the removed live
 bot); just the raw endpoints research needs for backfill.
 
-Pacing, retry/backoff (429s, connection errors, timeouts) and an in-process response cache are OPT-IN
-constructor options (all off by default), so existing callers and tests keep
-their exact behaviour; the basis screener turns them on."""
+Pacing (by request weight; candleSnapshot is charged for the bars it returns), retry/backoff (429s,
+connection errors, timeouts) and an in-process response cache are OPT-IN constructor options (all off by
+default), so existing callers and tests keep their exact behaviour; the basis screener turns them on."""
 
 from __future__ import annotations
 
@@ -19,14 +19,10 @@ from research.marketdata.coins import wire_coin
 MAINNET_API_URL = "https://api.hyperliquid.xyz/info"
 
 
-def _request_weight(payload: dict) -> float:
-    """Hyperliquid's info rate limit is by request WEIGHT (about 1,200 per minute per IP): 20 for most
-    requests, plus roughly 1 per 60 bars returned for candleSnapshot (estimated from the requested range)."""
-    if payload.get("type") == "candleSnapshot":
-        req = payload["req"]
-        bars = min(5000, max(0, (req["endTime"] - req["startTime"]) // 3_600_000 + 1))
-        return 20.0 + bars / 60.0
-    return 20.0
+# Hyperliquid's info rate limit is by request WEIGHT (1,200 per minute per IP): 20 for most requests, plus 1 per 60
+# bars RETURNED for candleSnapshot (charged after the response: a chunk before a market listed returns nothing)
+REQUEST_WEIGHT = 20.0
+CANDLE_BARS_PER_WEIGHT = 60
 
 
 class HyperliquidMarketClient:
@@ -55,20 +51,22 @@ class HyperliquidMarketClient:
                 self._sleep(wait)
         self._last_request_at = self._clock()
 
-    def _wait_for_weight(self, payload: dict) -> None:
-        """Sliding 60 s window: sleep until this request's weight fits in the per-minute budget."""
+    def _wait_for_weight(self) -> None:
+        """Sliding 60 s window: sleep until a request's base weight fits in the per-minute budget, then charge it."""
         if self.max_weight_per_min is None:
             return
-        w = _request_weight(payload)
         while True:
             now = self._clock()
             while self._weights and now - self._weights[0][0] >= 60:
                 self._weight_used -= self._weights.popleft()[1]
-            if not self._weights or self._weight_used + w <= self.max_weight_per_min:
+            if not self._weights or self._weight_used + REQUEST_WEIGHT <= self.max_weight_per_min:
                 break
             self._sleep(self._weights[0][0] + 60 - now + 0.01)
-        self._weights.append((self._clock(), w))
-        self._weight_used += w
+        self._charge(REQUEST_WEIGHT)
+
+    def _charge(self, weight: float) -> None:
+        self._weights.append((self._clock(), weight))
+        self._weight_used += weight
 
     def _post(self, payload: dict) -> dict | list:
         """POST with optional cache, pacing, and retry (with exponential backoff) on HTTP 429,
@@ -79,7 +77,7 @@ class HyperliquidMarketClient:
             if key in self._cache:
                 return self._cache[key]
         for attempt in range(self.max_retries + 1):
-            self._wait_for_weight(payload)
+            self._wait_for_weight()
             self._pace()
             try:
                 response = self.session.post(self.base_url, json=payload, timeout=self.timeout_s)
@@ -94,6 +92,8 @@ class HyperliquidMarketClient:
             response.raise_for_status()
             data = response.json()
             break
+        if self.max_weight_per_min is not None and payload.get("type") == "candleSnapshot":
+            self._charge(len(data) / CANDLE_BARS_PER_WEIGHT)
         if key is not None:
             self._cache[key] = data
         return data

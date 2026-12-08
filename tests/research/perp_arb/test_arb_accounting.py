@@ -186,6 +186,16 @@ def test_one_half_spread_column_alone_raises():
         hourly_pnl(frame, np.array([0, -1, -1]), 0.0)
 
 
+def test_several_coins_raise_in_market_arrays_and_trades_from_hourly():
+    frame = market_frame([0.001] * 3, [0] * 3)
+    both = pd.concat([frame, frame.assign(coin="ETH")], ignore_index=True)
+    with pytest.raises(ValueError, match="market_arrays takes one coin"):
+        hourly_pnl(both, np.zeros(6, dtype=np.int8), 0.0)
+    with pytest.raises(ValueError, match="trades_from_hourly takes one coin"):
+        trades_from_hourly(hourly_pnl(frame, np.zeros(3, dtype=np.int8), 0.0).pipe(
+            lambda hourly: pd.concat([hourly, hourly.assign(coin="ETH")], ignore_index=True)))
+
+
 def test_unordered_times_raise():
     frame = market_frame([0.001] * 3, [0] * 3).iloc[[0, 2, 1]].reset_index(drop=True)
     with pytest.raises(ValueError, match="strictly increasing"):

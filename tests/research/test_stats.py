@@ -3,9 +3,10 @@ import math
 import numpy as np
 import pytest
 
-from research.stats import (block_bootstrap_sharpe_ci, bootstrap_ci_median, default_block_length,
-                            default_hac_lags, hac_sharpe, hit_rate, long_run_variance, median, paired_differences,
-                            percentile, sign_persistence, unranked_reason)
+from research.stats import (_bartlett_sums, block_bootstrap_sharpe_ci, block_bootstrap_sharpe_ci_rows,
+                            bootstrap_ci_median, default_block_length, default_hac_lags, hac_sharpe, hac_sharpe_rows,
+                            hit_rate, long_run_variance, median, paired_differences, percentile, sign_persistence,
+                            unranked_reason)
 
 
 def test_median():
@@ -200,3 +201,82 @@ def test_block_bootstrap_counts_degenerate_resamples():
     assert math.isfinite(lo) and math.isfinite(hi)
     ordinary = np.random.default_rng(1).normal(0.1, 1, 200)
     assert block_bootstrap_sharpe_ci(ordinary, block_length=5)[2] == 0
+
+
+def series_rows(n: int = 60) -> np.ndarray:
+    """Rows of one length as the ladder batches them: a series at several scales (leverages), a flat row and a
+    row whose resamples are often flat (one nonzero hour)."""
+    xs = np.random.default_rng(3).normal(1e-4, 1e-3, n)
+    rare = np.zeros(n)
+    rare[-1] = 4.0
+    return np.vstack([xs, xs / 1.5, xs * 3 - 1e-4, np.zeros(n), rare])
+
+
+def test_hac_sharpe_rows_equal_one_series_at_a_time():
+    rows = series_rows()
+    sharpe, se, long_run = hac_sharpe_rows(rows, 7, periods_per_year=8760)
+    for k, row in enumerate(rows):
+        one = hac_sharpe(row, 7, periods_per_year=8760)
+        assert sharpe[k] == one.sharpe or np.isnan([sharpe[k], one.sharpe]).all()
+        # the Bartlett sums of 2 rows and of 10 may round differently (BLAS kernels): the ladder's HAC tolerance
+        np.testing.assert_allclose([se[k], long_run[k]], [one.se, one.long_run_variance], rtol=1e-12)
+    assert np.isnan(sharpe[3]) and long_run[3] == 0
+    empty = hac_sharpe_rows(np.zeros((2, 0)), 3)
+    assert np.isnan(np.concatenate(empty)).all()
+
+
+def test_block_bootstrap_rows_equal_one_series_at_a_time():
+    rows = series_rows()
+    low, high, n_dropped = block_bootstrap_sharpe_ci_rows(rows, 10, periods_per_year=8760)
+    for k, row in enumerate(rows):
+        np.testing.assert_array_equal([low[k], high[k], n_dropped[k]],
+                                      block_bootstrap_sharpe_ci(row, 10, periods_per_year=8760))
+    assert n_dropped[3] == 500 and 0 < n_dropped[4] < 500
+
+
+@pytest.mark.parametrize("chunk_elements", [None, 1, 40_000])
+def test_block_bootstrap_gathered_in_chunks_equals_one_gather(monkeypatch, chunk_elements):
+    """The 500 resamples of 600 blocks gathered in chunks (the default: 27 resamples; 1 element: one resample per
+    chunk; 40000: 66 resamples and a remainder of 38) equal one gather of them all, bit for bit."""
+    rows = series_rows(1200)
+    monkeypatch.setattr("research.stats._GATHER_CHUNK_ELEMENTS", 10**9)
+    whole = block_bootstrap_sharpe_ci_rows(rows, 2, periods_per_year=8760)
+    monkeypatch.undo()
+    if chunk_elements is not None:
+        monkeypatch.setattr("research.stats._GATHER_CHUNK_ELEMENTS", chunk_elements)
+    for now, before in zip(block_bootstrap_sharpe_ci_rows(rows, 2, periods_per_year=8760), whole):
+        np.testing.assert_array_equal(now, before)
+
+
+THRESHOLD_LAGS = {0, 1, 39, 63, 64, 65}      # around FFT_MIN_LAGS
+BARTLETT_CASES = [(n, {0, 1, 39, n - 1, n + 5}) for n in (1, 2, 5)] + [
+    (200, THRESHOLD_LAGS | {199, 205}), (1000, THRESHOLD_LAGS | {999, 1005}), (31_000, THRESHOLD_LAGS | {300})]
+
+
+@pytest.mark.parametrize("fft_min_lags", [None, 0, 10**9], ids=["default", "always_fft", "never_fft"])
+@pytest.mark.parametrize("n, lags_to_check", BARTLETT_CASES)
+def test_bartlett_sums_match_the_direct_double_sum(monkeypatch, n, lags_to_check, fft_min_lags):
+    if fft_min_lags is not None:
+        monkeypatch.setattr("research.stats.FFT_MIN_LAGS", fft_min_lags)
+    row = np.random.default_rng(n).normal(size=n)
+    centered = (row - row.mean())[np.newaxis]
+    for lags in sorted(lags_to_check):
+        max_lag = min(lags, n - 1)
+        # exact O(n x lags) sums of products over only the lags used, no FFT
+        direct_sums = [centered[0, : n - j] @ centered[0, j:] for j in range(max_lag + 1)]
+        weights = [1.0] + [2 * (1 - j / (lags + 1)) for j in range(1, max_lag + 1)]
+        np.testing.assert_allclose(_bartlett_sums(centered, lags), [direct_sums @ np.array(weights)],
+                                   rtol=1e-10, atol=1e-12 * direct_sums[0])
+
+
+def test_bartlett_sums_rows_are_independent():
+    rows = np.random.default_rng(4).normal(size=(4, 50))
+    centered = rows - rows.mean(axis=1, keepdims=True)
+    np.testing.assert_allclose(_bartlett_sums(centered, 6),
+                               [_bartlett_sums(row[np.newaxis], 6)[0] for row in centered], rtol=1e-12)
+
+
+@pytest.mark.perf
+def test_benchmark_hac_sharpe_one_series_of_31000_hours(benchmark):
+    xs = np.random.default_rng(0).normal(1e-4, 1e-3, 31_000)
+    benchmark(hac_sharpe, xs, lags=300)

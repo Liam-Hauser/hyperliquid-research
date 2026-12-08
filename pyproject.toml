@@ -4,4 +4,5 @@ markers = [
     "live: read-only tests that call the public Hyperliquid API (opt in with RUN_LIVE_TESTS=1)",
     "slow: scenario tests that take more than ~2 s",
     "integration: scenario tests that use the hl_general_test database (skipped without MARKET_DATA_TEST_DATABASE_URL)",
+    "perf: opt-in wall-time benchmarks (pytest-benchmark); deselected by default, run with -m perf",
 ]

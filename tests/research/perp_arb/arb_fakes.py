@@ -1,10 +1,21 @@
 """The one set of fakes for the perp_arb tests: a client that serves canned payloads and records its calls."""
+import json
+import os
+
+import numpy as np
 import pandas as pd
 
 from research.marketdata.coins import wire_coin
+from research.perp_arb import frames
+from research.perp_arb.frames import UNKNOWN_COIN_PREFIX
+from research.perp_arb.funding_function import funding_rate_hourly
 
 HOUR_MS = 3_600_000
+DAY_MS = 86_400_000
 FUNDING_SETTLE_DELAY_MS = 48
+DAY0_MS = 1_735_689_600_000     # 2025-01-01 00:00 UTC
+SPOT_META = {"tokens": [{"index": 0, "name": "USDC"}, {"index": 197, "name": "UBTC"}],
+             "universe": [{"name": "@142", "tokens": [197, 0], "index": 142}]}
 
 
 class FakeClient:
@@ -86,3 +97,55 @@ def trade_rows(coin: str, times, px, sides, replay=None, connection_id=None) -> 
                          "side": list(sides), "px": list(map(float, px)), "sz": 1.0,
                          "replay": [False] * n if replay is None else list(replay),
                          "connection_id": [1] * n if connection_id is None else list(connection_id)})
+
+
+def fake_client(hourly_perp=None, hourly_spot=None) -> FakeClient:
+    """BTC against spot @142, one daily bar on 2025-01-01, and hourly bars when given."""
+    candles = {("BTC", "1d"): [candle(DAY0_MS, 100, 103, 98, 101)]}
+    if hourly_perp is not None:
+        candles[("BTC", "1h")] = hourly_perp
+        candles[("@142", "1h")] = hourly_spot
+    return FakeClient(meta={"universe": [{"name": "BTC", "maxLeverage": 40}]},
+                      spot_meta_and_ctxs=[SPOT_META, [{"coin": "@142", "midPx": "100.1", "markPx": "100.0"}]],
+                      perp_ctxs=[{"oraclePx": "100.0"}], candles=candles)
+
+
+def synthetic_btc_client(monkeypatch, n_hours: int, start: pd.Timestamp, *, mismatch_hours=(), missing_hour=None):
+    """Patch the data loaders of `frames` with `n_hours` of seeded BTC funding (an AR(1) premium and Phi-exact
+    rates; optionally rates off by 1e-6 at `mismatch_hours`, each a Phi regime change in and out, and one hour
+    dropped at `missing_hour`) and return a fake client with matching hourly perp/spot bars and daily bars. No
+    network, no database."""
+    rng = np.random.default_rng(7)
+    premium = np.empty(n_hours)
+    premium[0] = 1e-4
+    for t in range(1, n_hours):
+        premium[t] = 1e-4 + 0.9 * (premium[t - 1] - 1e-4) + rng.normal(0, 6e-4)
+    premium = np.round(premium, 7)
+    rates = funding_rate_hourly(premium)
+    rates[list(mismatch_hours)] += 1e-6
+    records = funding_frame_rows("BTC", start, premium, rates)
+    if missing_hour is not None:
+        records = records.drop(index=missing_hour).reset_index(drop=True)
+    monkeypatch.setattr(frames, "load_funding", lambda coins, s, e, *, source=None: records)
+    monkeypatch.setattr(frames, "load_trades", lambda name, s, e, *, source=None: (_ for _ in ()).throw(
+        ValueError(f"{UNKNOWN_COIN_PREFIX}: {name}")))
+    start_ms = int(start.timestamp() * 1000)
+    oracle = 100 * np.exp(np.cumsum(rng.normal(0, 0.003, n_hours)))
+    perp = np.round(oracle * (1 + premium + rng.normal(0, 2e-4, n_hours)), 4)
+    spot = np.round(oracle * (1 + rng.normal(0, 3e-4, n_hours)), 4)
+    client = fake_client(hourly_candles(start_ms - HOUR_MS, perp), hourly_candles(start_ms - HOUR_MS, spot))
+    client._candles[("BTC", "1d")] = [candle(start_ms + k * DAY_MS - DAY_MS, 100, 100 + k % 5, 95 - k % 3, 100)
+                                      for k in range(n_hours // 24 + 2)]
+    return client
+
+
+def exit_worker_process(unit):
+    """A stand-in for ladder._run_unit that ends its process at once, as an out-of-memory kill would (module level,
+    so a worker process can import it)."""
+    os._exit(3)
+
+
+def raise_worker_thread_variables(unit):
+    """A stand-in for ladder._run_unit that fails with the worker process's BLAS/OpenMP thread variables as JSON."""
+    raise RuntimeError(json.dumps({name: os.environ.get(name) for name in
+                                   ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")}))

@@ -5,8 +5,10 @@ import pandas as pd
 import pytest
 
 from research.perp_arb.accounting import COMPONENTS, TRADE_COLUMNS
-from research.perp_arb.metrics import (HOURS_PER_YEAR, leg_notional_usd, leverage_not_run_reason, liquidation_distance,
-                                       period_masks, summarise, capital_returns, worst_adverse_moves)
+from research.perp_arb.metrics import (
+    HOURS_PER_YEAR, PerpBars, capital_returns, leg_notional_usd, leverage_not_run_reason, liquidation_distance,
+    margin_cost, period_masks, summarise_arrays, worst_adverse_moves,
+)
 from arb_fakes import hourly_rows
 
 NO_TRADES = pd.DataFrame(columns=TRADE_COLUMNS)
@@ -22,22 +24,89 @@ def trade_rows(*specs) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=TRADE_COLUMNS)
 
 
+def epoch_ms(times) -> np.ndarray:
+    return pd.DatetimeIndex(times).as_unit("ms").asi8
+
+
+def returns_of(hourly: pd.DataFrame, leverage: float) -> np.ndarray:
+    margin = margin_cost(hourly["held"].to_numpy(), hourly["r_8h"].to_numpy(dtype=float), leverage)
+    return capital_returns(hourly["total"].to_numpy(), margin, leverage)
+
+
+def adverse_of(trades: pd.DataFrame, bars: pd.DataFrame) -> np.ndarray:
+    """worst_adverse_moves of a trades frame over a bars frame (time, high, low)."""
+    still_open = trades["exit_time"].isna().to_numpy()
+    return worst_adverse_moves(PerpBars.from_frame(bars), epoch_ms(trades["entry_time"]),
+                               epoch_ms(trades["exit_time"].fillna(trades["entry_time"])), still_open,
+                               trades["perp_side"].to_numpy())
+
+
 def summary_of(totals, held=None, trades=NO_TRADES, *, bootstrap=False, leverage=2.0, adverse=None, **hourly_args):
+    """summarise_arrays of the whole hourly frame at one leverage, as Python scalars; the trades' rows are found
+    from their times."""
     hourly = hourly_rows(totals, held, **hourly_args)
-    adverse = pd.Series(np.zeros(len(trades)), index=trades.index) if adverse is None else adverse
-    return summarise(capital_returns(hourly, leverage), hourly, trades, leverage=leverage, maintenance_margin=0.0125,
-                     adverse=adverse, bootstrap=bootstrap)
+    trade_rows_of = trade_row_ranges(hourly, trades)
+    adverse = np.zeros(len(trades)) if adverse is None else adverse
+    return one_leverage(summarise_hourly(hourly, trades, trade_rows_of, adverse, (leverage,), bootstrap))
+
+
+def trade_row_ranges(hourly: pd.DataFrame, trades: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Each trade's hourly rows [first, last), found from its times."""
+    hour_ms = epoch_ms(hourly["time"])
+    first = hour_ms.searchsorted(epoch_ms(trades["entry_time"]), side="left")
+    last = np.where(trades["exit_time"].isna().to_numpy(), len(hour_ms),
+                    hour_ms.searchsorted(epoch_ms(trades["exit_time"].fillna(trades["entry_time"])), side="right"))
+    return first, last
+
+
+def summarise_hourly(hourly, trades, trade_rows_of, adverse, leverages, bootstrap) -> dict:
+    """summarise_arrays of a whole hourly frame at several leverages (one returns and margin row each)."""
+    held = hourly["held"].to_numpy()
+    r_8h = hourly["r_8h"].to_numpy(dtype=float)
+    leverage_column = np.array(leverages, dtype=float)[:, np.newaxis]
+    margin = margin_cost(held, r_8h, leverage_column)
+    returns = capital_returns(hourly["total"].to_numpy(), margin, leverage_column)
+    components = {name: hourly[name].to_numpy(dtype=float) for name in COMPONENTS}
+    return summarise_arrays(returns, components, held, margin, trades["hours"].to_numpy(dtype=float),
+                            trades["perp_side"].to_numpy(), *trade_rows_of, adverse, leverages=leverages,
+                            maintenance_margin=0.0125, bootstrap=bootstrap)
+
+
+def one_leverage(metrics: dict) -> dict:
+    """A summarise_arrays result of one leverage as Python scalars (a metric is per leverage or shared)."""
+    return {name: np.asarray(value).reshape(-1)[0].item() for name, value in metrics.items()}
+
+
+def test_summarise_arrays_of_several_leverages_equals_each_leverage_alone():
+    rng = np.random.default_rng(5)
+    held = np.repeat([0, -1, -1, 0, 1, 1, 1, 0] * 25, 2)
+    hourly = hourly_rows(rng.normal(1e-4, 1e-3, len(held)).tolist(), held.tolist(), r_8h=0.0008)
+    trades = trade_rows((-1, "2025-01-01 02:00", "2025-01-01 06:00", 4, 0.0),
+                        (1, "2025-01-01 08:00", "2025-01-01 14:00", 6, 0.0), (1, "2025-01-17 08:00", None, 3, 0.0))
+    rows_of, adverse = trade_row_ranges(hourly, trades), np.array([0.35, 0.2, np.nan])
+    leverages = (1, 2, 3, 5)
+    batched = summarise_hourly(hourly, trades, rows_of, adverse, leverages, bootstrap=True)
+    assert batched.keys() == summary_of([0.0]).keys()
+    for k, leverage in enumerate(leverages):
+        alone = one_leverage(summarise_hourly(hourly, trades, rows_of, adverse, (leverage,), bootstrap=True))
+        row = {name: np.asarray(value).reshape(-1)[k if np.ndim(value) else 0].item()
+               for name, value in batched.items()}
+        hac = ("sharpe_se", "ann_vol_lr", "sharpe_lr")      # Bartlett sums of 2 rows and of 8 may round differently
+        assert {name: row[name] for name in row if name not in hac} == pytest.approx(
+            {name: alone[name] for name in alone if name not in hac}, rel=0, abs=0, nan_ok=True), leverage
+        assert [row[name] for name in hac] == pytest.approx([alone[name] for name in hac], rel=1e-12), leverage
+    # liquidation distances short .98 .48 .32 .19, long 1 .49 .33 .19
+    assert batched["n_liquidated"].tolist() == [0, 0, 1, 2]
 
 
 def test_capital_returns():
     hourly = hourly_rows([0.003, 0.0], [-1, 0], r_8h=0.0008)
-    assert capital_returns(hourly, 2).tolist() == pytest.approx([(0.003 - 0.00005) / 1.5, 0.0])
-    assert capital_returns(hourly, 2).index.equals(pd.DatetimeIndex(hourly["time"]))
+    assert returns_of(hourly, 2).tolist() == pytest.approx([(0.003 - 0.00005) / 1.5, 0.0])
 
 
 def test_capital_returns_exit_row():
     hourly = hourly_rows([0.0, -0.0011], [-1, 0])
-    assert capital_returns(hourly, 2).tolist() == pytest.approx([0.0, -0.0011 / 1.5])
+    assert returns_of(hourly, 2).tolist() == pytest.approx([0.0, -0.0011 / 1.5])
 
 
 def test_liquidation_distance():
@@ -68,32 +137,37 @@ def daily_bars():
 def test_worst_adverse_moves_daily():
     trades = trade_rows((-1, "2025-01-01 10:00", "2025-01-02 05:00", 19, 0.0),
                         (1, "2025-01-01 10:00", "2025-01-02 05:00", 19, 0.0))
-    moves = worst_adverse_moves(trades, daily_bars())
+    moves = adverse_of(trades, daily_bars())
     # reference = the first bar's adverse extreme: short 110/99 - 1, long 1 - 99/104 (the second bar's low is 101)
     assert moves.tolist() == pytest.approx([110 / 99 - 1, 1 - 99 / 104])
-    assert moves.index.equals(trades.index)
 
 
 def test_worst_adverse_moves_open_trade_runs_to_last_bar_and_uncovered_is_nan():
     trades = trade_rows((-1, "2025-01-01 10:00", None, 5, 0.0), (-1, "2024-12-31 10:00", "2025-01-01 05:00", 19, 0.0))
-    moves = worst_adverse_moves(trades, daily_bars())
+    moves = adverse_of(trades, daily_bars())
     assert moves[0] == pytest.approx(110 / 99 - 1)
     assert math.isnan(moves[1])
 
 
-def test_worst_adverse_moves_no_trades_and_coin_filter():
-    assert worst_adverse_moves(NO_TRADES, daily_bars()).empty
-    bars = pd.concat([daily_bars().assign(coin="BTC"), daily_bars().assign(coin="ETH", high=[200.0, 300.0])])
+def test_worst_adverse_moves_no_trades_and_no_bars():
+    assert adverse_of(NO_TRADES, daily_bars()).size == 0
     trades = trade_rows((-1, "2025-01-01 10:00", "2025-01-02 05:00", 19, 0.0))
-    assert worst_adverse_moves(trades, bars)[0] == pytest.approx(110 / 99 - 1)
-    other_coin = trade_rows((-1, "2025-01-01 10:00", "2025-01-02 05:00", 19, 0.0)).assign(coin="SOL")
-    assert math.isnan(worst_adverse_moves(other_coin, bars)[0])
+    assert math.isnan(adverse_of(trades, daily_bars().iloc[:0])[0])
+
+
+def test_perp_bars_reject_several_coins_and_unordered_times():
+    bars = daily_bars().assign(coin="BTC")
+    assert len(PerpBars.from_frame(bars)) == len(bars)
+    with pytest.raises(ValueError, match="one coin"):
+        PerpBars.from_frame(pd.concat([bars, bars.assign(coin="ETH")], ignore_index=True))
+    with pytest.raises(ValueError, match="increasing"):
+        PerpBars.from_frame(bars.iloc[::-1])
 
 
 def test_liquidation_count_uses_each_trades_own_side():
     trades = trade_rows((-1, "2025-01-01 10:00", "2025-01-02 05:00", 19, 0.0),
                         (1, "2025-01-01 10:00", "2025-01-02 05:00", 19, 0.0))
-    adverse = worst_adverse_moves(trades, daily_bars())
+    adverse = adverse_of(trades, daily_bars())
     totals = [0.0] * 3
     liquidated = summary_of(totals, trades=trades, adverse=adverse, leverage=10)
     assert liquidated["n_liquidated"] == 1  # short 0.111 > 0.0864
@@ -108,12 +182,11 @@ def test_liquidation_count_uses_each_trades_own_side():
 def test_unknown_adverse_moves_are_visible_not_hidden():
     trades = trade_rows((-1, "2025-01-01 10:00", "2025-01-02 05:00", 19, 0.0),
                         (-1, "2024-12-31 10:00", "2025-01-01 05:00", 19, 0.0))
-    adverse = worst_adverse_moves(trades, daily_bars())  # [0.111, nan]
+    adverse = adverse_of(trades, daily_bars())  # [0.111, nan]
     out = summary_of([0.0] * 3, trades=trades, adverse=adverse, leverage=10)
     assert out["n_adverse_unknown"] == 1 and out["n_liquidated"] == 1
     assert math.isnan(out["worst_adverse_move"])
-    uncovered = trades.assign(coin="SOL")
-    out = summary_of([0.0] * 3, trades=uncovered, adverse=worst_adverse_moves(uncovered, daily_bars().assign(coin="BTC")))
+    out = summary_of([0.0] * 3, trades=trades, adverse=adverse_of(trades, daily_bars().iloc[:0]))
     assert out["n_adverse_unknown"] == 2 and out["n_liquidated"] == 0 and math.isnan(out["worst_adverse_move"])
 
 
@@ -199,7 +272,7 @@ def test_summarise_trade_statistics_and_windows():
     assert out["time_in_trade"] == pytest.approx(20 / 400)
     # worst trade is the sum of the capital returns over its own rows [entry, exit]
     hourly = hourly_rows(totals, held)
-    returns = capital_returns(hourly, 2)
+    returns = pd.Series(returns_of(hourly, 2), index=pd.DatetimeIndex(hourly["time"]))
     window = returns[pd.Timestamp("2025-01-05 00:00", tz="UTC"):pd.Timestamp("2025-01-05 04:00", tz="UTC")]
     assert out["worst_trade"] == pytest.approx(min(window.sum(), returns[trades["entry_time"][0]:trades["exit_time"][0]].sum(),
                                                    returns[trades["entry_time"][2]:].sum()))
@@ -230,10 +303,10 @@ def test_components_are_on_capital_and_add_up_to_the_period_return():
     hourly["fee_pnl"] = [0.0, -0.0003, -0.0003, 0.0]
     hourly["convergence_pnl"] = [0.0, 0.0, 0.0005, -0.0004]
     hourly["total"] = hourly[COMPONENTS].sum(axis=1)
-    out = summarise(capital_returns(hourly, 3), hourly, NO_TRADES, leverage=3, maintenance_margin=0.0125,
-                    adverse=pd.Series(dtype=float), bootstrap=False)
+    out = one_leverage(summarise_hourly(hourly, NO_TRADES, (np.zeros(0, dtype=int), np.zeros(0, dtype=int)),
+                                        np.zeros(0), (3,), bootstrap=False))
     capital = 1 + 1 / 3
     assert out["funding_pnl"] == pytest.approx(0.003 / capital) and out["fee_pnl"] == pytest.approx(-0.0006 / capital)
     assert out["margin_pnl"] == pytest.approx(-2 * 0.0008 / 8 / 3 / capital)
-    assert sum(out[name] for name in (*COMPONENTS, "margin_pnl")) == pytest.approx(capital_returns(hourly, 3).sum())
-    assert out["pnl_usd_1k"] == pytest.approx(1000 * capital_returns(hourly, 3).sum())
+    assert sum(out[name] for name in (*COMPONENTS, "margin_pnl")) == pytest.approx(returns_of(hourly, 3).sum())
+    assert out["pnl_usd_1k"] == pytest.approx(1000 * returns_of(hourly, 3).sum())
