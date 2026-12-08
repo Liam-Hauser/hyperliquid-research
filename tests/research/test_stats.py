@@ -3,9 +3,10 @@ import math
 import numpy as np
 import pytest
 
-from research.stats import (_bartlett_sums, block_bootstrap_sharpe_ci, bootstrap_ci_median, default_block_length,
-                            default_hac_lags, hac_sharpe, hit_rate, long_run_variance, median, paired_differences,
-                            percentile, sign_persistence, unranked_reason)
+from research.stats import (_bartlett_sums, block_bootstrap_sharpe_ci, block_bootstrap_sharpe_ci_rows,
+                            bootstrap_ci_median, default_block_length, default_hac_lags, hac_sharpe, hac_sharpe_rows,
+                            hit_rate, long_run_variance, median, paired_differences, percentile, sign_persistence,
+                            unranked_reason)
 
 
 def test_median():
@@ -200,6 +201,37 @@ def test_block_bootstrap_counts_degenerate_resamples():
     assert math.isfinite(lo) and math.isfinite(hi)
     ordinary = np.random.default_rng(1).normal(0.1, 1, 200)
     assert block_bootstrap_sharpe_ci(ordinary, block_length=5)[2] == 0
+
+
+def series_rows(n: int = 60) -> np.ndarray:
+    """Rows of one length as the ladder batches them: a series at several scales (leverages), a flat row and a
+    row whose resamples are often flat (one nonzero hour)."""
+    xs = np.random.default_rng(3).normal(1e-4, 1e-3, n)
+    rare = np.zeros(n)
+    rare[-1] = 4.0
+    return np.vstack([xs, xs / 1.5, xs * 3 - 1e-4, np.zeros(n), rare])
+
+
+def test_hac_sharpe_rows_equal_one_series_at_a_time():
+    rows = series_rows()
+    sharpe, se, long_run = hac_sharpe_rows(rows, 7, periods_per_year=8760)
+    for k, row in enumerate(rows):
+        one = hac_sharpe(row, 7, periods_per_year=8760)
+        assert sharpe[k] == one.sharpe or np.isnan([sharpe[k], one.sharpe]).all()
+        # the Bartlett sums of 2 rows and of 10 may round differently (BLAS kernels): the ladder's HAC tolerance
+        np.testing.assert_allclose([se[k], long_run[k]], [one.se, one.long_run_variance], rtol=1e-12)
+    assert np.isnan(sharpe[3]) and long_run[3] == 0
+    empty = hac_sharpe_rows(np.zeros((2, 0)), 3)
+    assert np.isnan(np.concatenate(empty)).all()
+
+
+def test_block_bootstrap_rows_equal_one_series_at_a_time():
+    rows = series_rows()
+    low, high, n_dropped = block_bootstrap_sharpe_ci_rows(rows, 10, periods_per_year=8760)
+    for k, row in enumerate(rows):
+        np.testing.assert_array_equal([low[k], high[k], n_dropped[k]],
+                                      block_bootstrap_sharpe_ci(row, 10, periods_per_year=8760))
+    assert n_dropped[3] == 500 and 0 < n_dropped[4] < 500
 
 
 THRESHOLD_LAGS = {0, 1, 39, 63, 64, 65}      # around FFT_MIN_LAGS

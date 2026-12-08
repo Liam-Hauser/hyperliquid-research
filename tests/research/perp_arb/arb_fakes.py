@@ -1,4 +1,6 @@
 """The one set of fakes for the perp_arb tests: a client that serves canned payloads and records its calls."""
+import os
+
 import numpy as np
 import pandas as pd
 
@@ -134,3 +136,9 @@ def synthetic_btc_client(monkeypatch, n_hours: int, start: pd.Timestamp, *, mism
     client._candles[("BTC", "1d")] = [candle(start_ms + k * DAY_MS - DAY_MS, 100, 100 + k % 5, 95 - k % 3, 100)
                                       for k in range(n_hours // 24 + 2)]
     return client
+
+
+def exit_worker_process(unit):
+    """A stand-in for ladder._run_unit that ends its process at once, as an out-of-memory kill would (module level,
+    so a worker process can import it)."""
+    os._exit(3)

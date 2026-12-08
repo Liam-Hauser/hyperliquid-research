@@ -42,19 +42,61 @@ def adverse_of(trades: pd.DataFrame, bars: pd.DataFrame) -> np.ndarray:
 
 
 def summary_of(totals, held=None, trades=NO_TRADES, *, bootstrap=False, leverage=2.0, adverse=None, **hourly_args):
-    """summarise_arrays of the whole hourly frame; the trades' rows are found from their times."""
+    """summarise_arrays of the whole hourly frame at one leverage, as Python scalars; the trades' rows are found
+    from their times."""
     hourly = hourly_rows(totals, held, **hourly_args)
+    trade_rows_of = trade_row_ranges(hourly, trades)
     adverse = np.zeros(len(trades)) if adverse is None else adverse
+    return one_leverage(summarise_hourly(hourly, trades, trade_rows_of, adverse, (leverage,), bootstrap))
+
+
+def trade_row_ranges(hourly: pd.DataFrame, trades: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Each trade's hourly rows [first, last), found from its times."""
     hour_ms = epoch_ms(hourly["time"])
     first = hour_ms.searchsorted(epoch_ms(trades["entry_time"]), side="left")
     last = np.where(trades["exit_time"].isna().to_numpy(), len(hour_ms),
                     hour_ms.searchsorted(epoch_ms(trades["exit_time"].fillna(trades["entry_time"])), side="right"))
+    return first, last
+
+
+def summarise_hourly(hourly, trades, trade_rows_of, adverse, leverages, bootstrap) -> dict:
+    """summarise_arrays of a whole hourly frame at several leverages (one returns and margin row each)."""
     held = hourly["held"].to_numpy()
     r_8h = hourly["r_8h"].to_numpy(dtype=float)
+    leverage_column = np.array(leverages, dtype=float)[:, np.newaxis]
+    margin = margin_cost(held, r_8h, leverage_column)
+    returns = capital_returns(hourly["total"].to_numpy(), margin, leverage_column)
     components = {name: hourly[name].to_numpy(dtype=float) for name in COMPONENTS}
-    return summarise_arrays(returns_of(hourly, leverage), components, held, margin_cost(held, r_8h, leverage),
-                            trades["hours"].to_numpy(dtype=float), trades["perp_side"].to_numpy(), first, last,
-                            adverse, leverage=leverage, maintenance_margin=0.0125, bootstrap=bootstrap)
+    return summarise_arrays(returns, components, held, margin, trades["hours"].to_numpy(dtype=float),
+                            trades["perp_side"].to_numpy(), *trade_rows_of, adverse, leverages=leverages,
+                            maintenance_margin=0.0125, bootstrap=bootstrap)
+
+
+def one_leverage(metrics: dict) -> dict:
+    """A summarise_arrays result of one leverage as Python scalars (a metric is per leverage or shared)."""
+    return {name: np.asarray(value).reshape(-1)[0].item() for name, value in metrics.items()}
+
+
+def test_summarise_arrays_of_several_leverages_equals_each_leverage_alone():
+    rng = np.random.default_rng(5)
+    held = np.repeat([0, -1, -1, 0, 1, 1, 1, 0] * 25, 2)
+    hourly = hourly_rows(rng.normal(1e-4, 1e-3, len(held)).tolist(), held.tolist(), r_8h=0.0008)
+    trades = trade_rows((-1, "2025-01-01 02:00", "2025-01-01 06:00", 4, 0.0),
+                        (1, "2025-01-01 08:00", "2025-01-01 14:00", 6, 0.0), (1, "2025-01-17 08:00", None, 3, 0.0))
+    rows_of, adverse = trade_row_ranges(hourly, trades), np.array([0.35, 0.2, np.nan])
+    leverages = (1, 2, 3, 5)
+    batched = summarise_hourly(hourly, trades, rows_of, adverse, leverages, bootstrap=True)
+    assert batched.keys() == summary_of([0.0]).keys()
+    for k, leverage in enumerate(leverages):
+        alone = one_leverage(summarise_hourly(hourly, trades, rows_of, adverse, (leverage,), bootstrap=True))
+        row = {name: np.asarray(value).reshape(-1)[k if np.ndim(value) else 0].item()
+               for name, value in batched.items()}
+        hac = ("sharpe_se", "ann_vol_lr", "sharpe_lr")      # Bartlett sums of 2 rows and of 8 may round differently
+        assert {name: row[name] for name in row if name not in hac} == pytest.approx(
+            {name: alone[name] for name in alone if name not in hac}, rel=0, abs=0, nan_ok=True), leverage
+        assert [row[name] for name in hac] == pytest.approx([alone[name] for name in hac], rel=1e-12), leverage
+    # liquidation distances short .98 .48 .32 .19, long 1 .49 .33 .19
+    assert batched["n_liquidated"].tolist() == [0, 0, 1, 2]
 
 
 def test_capital_returns():
@@ -261,11 +303,8 @@ def test_components_are_on_capital_and_add_up_to_the_period_return():
     hourly["fee_pnl"] = [0.0, -0.0003, -0.0003, 0.0]
     hourly["convergence_pnl"] = [0.0, 0.0, 0.0005, -0.0004]
     hourly["total"] = hourly[COMPONENTS].sum(axis=1)
-    held = hourly["held"].to_numpy()
-    out = summarise_arrays(returns_of(hourly, 3), {name: hourly[name].to_numpy() for name in COMPONENTS}, held,
-                           margin_cost(held, hourly["r_8h"].to_numpy(), 3), np.zeros(0), np.zeros(0, dtype=np.int8),
-                           np.zeros(0, dtype=int), np.zeros(0, dtype=int), np.zeros(0), leverage=3,
-                           maintenance_margin=0.0125, bootstrap=False)
+    out = one_leverage(summarise_hourly(hourly, NO_TRADES, (np.zeros(0, dtype=int), np.zeros(0, dtype=int)),
+                                        np.zeros(0), (3,), bootstrap=False))
     capital = 1 + 1 / 3
     assert out["funding_pnl"] == pytest.approx(0.003 / capital) and out["fee_pnl"] == pytest.approx(-0.0006 / capital)
     assert out["margin_pnl"] == pytest.approx(-2 * 0.0008 / 8 / 3 / capital)

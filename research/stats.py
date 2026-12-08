@@ -104,7 +104,8 @@ def _next_smooth_length(minimum: int) -> int:
 
 
 # measured crossover (n = 300..31000, 2 rows): the FFT is 2-10x slower than the direct sums below ~40 lags, equal
-# around 40-60 and up to 6x faster at 300 lags
+# around 40-60 and up to 6x faster at 300 lags; re-measured at 8 rows (the ladder's 4 leverages): equal at 40-64
+# lags (n <= 1000 at ~40, n >= 3000 at ~64), so unchanged
 FFT_MIN_LAGS = 64
 
 
@@ -155,24 +156,42 @@ def hac_sharpe(xs: np.ndarray, lags: int | None = None, periods_per_year: float 
     (0 for a flat series, nan for an empty one).
     """
     xs = np.asarray(xs, dtype=float)
-    n = len(xs)
     if lags is None:
-        lags = default_hac_lags(n)
-    if n == 0 or np.ptp(xs) == 0:
-        return SharpeEstimate(math.nan, math.nan, lags, math.nan if n == 0 else 0.0)
-    mu = xs.mean()
-    centered = xs - mu
-    sigma2 = float(np.mean(centered**2))
-    sigma = math.sqrt(sigma2)
+        lags = default_hac_lags(len(xs))
+    sharpe, se, long_run = hac_sharpe_rows(xs[np.newaxis], lags, periods_per_year)
+    return SharpeEstimate(float(sharpe[0]), float(se[0]), lags, float(long_run[0]))
+
+
+def hac_sharpe_rows(xs: np.ndarray, lags: int, periods_per_year: float = 1.0) -> tuple[np.ndarray, ...]:
+    """hac_sharpe of every row of a 2-D array of series of one length, as arrays (sharpe, se, long_run_variance);
+    all rows share one _bartlett_sums call. A row's se and long-run variance equal those of the row alone only to
+    rounding (the Bartlett sums of more rows may round differently); its Sharpe ratio exactly."""
+    rows, n = xs.shape
+    sharpe, se = np.full(rows, math.nan), np.full(rows, math.nan)
+    long_run = np.full(rows, math.nan if n == 0 else 0.0)
+    live = np.ptp(xs, axis=1) != 0 if n else np.zeros(rows, dtype=bool)
+    if not live.any():
+        return sharpe, se, long_run
+    x = xs[live]
+    mu = x.mean(axis=1, keepdims=True)
+    centered = x - mu
+    sigma2 = np.mean(centered**2, axis=1, keepdims=True)
+    sigma = np.sqrt(sigma2)
     # g' Omega g is the Bartlett long-run variance of the scalar series w_t = g' u_t (mean zero by construction)
     w = centered / sigma - mu / (2 * sigma**3) * (centered**2 - sigma2)
-    sum_w, sum_x = _bartlett_sums(np.vstack([w, centered]), lags)
-    variance = max(float(sum_w) / n / n, 0.0)
+    sum_w, sum_x = np.split(_bartlett_sums(np.vstack([w, centered]), lags), 2)
     scale = math.sqrt(periods_per_year)
-    return SharpeEstimate(float(mu) / sigma * scale, math.sqrt(variance) * scale, lags, max(float(sum_x) / n, 0.0))
+    sharpe[live] = mu[:, 0] / sigma[:, 0] * scale
+    se[live] = np.sqrt(np.maximum(sum_w / n / n, 0.0)) * scale
+    long_run[live] = np.maximum(sum_x / n, 0.0)
+    return sharpe, se, long_run
 
 
-@functools.lru_cache(maxsize=16)
+# Distinct (n, block_length) per run are many (one block length per key's mean hold), so a draw is reused only
+# across keys with the same block length: measured on the one-coin year (3633 calls, 158 distinct), maxsize 8 hits
+# 9 % of calls and saves ~3 % of the run; at 31k hours an entry is <= 4 MB (500 x 1000 int64), so <= 32 MB.
+# Kept int64: int32 indices gather ~1.7x slower (converted on every use).
+@functools.lru_cache(maxsize=8)
 def _block_starts(n: int, block_length: int, b: int, seed: int) -> np.ndarray:
     """The resamples' block starts; cached because they depend only on these four numbers (many series of the same
     length and block length are resampled with the same seed), read-only so no caller can change a cached draw."""
@@ -191,27 +210,42 @@ def block_bootstrap_sharpe_ci(xs: np.ndarray, block_length: int, b: int = 500, s
     ratio (zero variance) and are left out, so a large n_dropped makes the interval conditional on the rest.
     A flat series gives (nan, nan, b).
     """
-    xs = np.asarray(xs, dtype=float)
-    n = len(xs)
+    low, high, n_dropped = block_bootstrap_sharpe_ci_rows(np.asarray(xs, dtype=float)[np.newaxis], block_length, b,
+                                                          seed, alpha, periods_per_year)
+    return float(low[0]), float(high[0]), int(n_dropped[0])
+
+
+def block_bootstrap_sharpe_ci_rows(xs: np.ndarray, block_length: int, b: int = 500, seed: int = 12345,
+                                   alpha: float = 0.05, periods_per_year: float = 1.0) -> tuple[np.ndarray, ...]:
+    """block_bootstrap_sharpe_ci of every row of a 2-D array of series of one length, as arrays (low, high,
+    n_dropped): every row is resampled with the same block starts, so a row equals block_bootstrap_sharpe_ci of
+    it alone."""
+    rows, n = xs.shape
     if not 1 <= block_length <= n:
         raise ValueError(f"block_length must be in 1..{n}, got {block_length}")
-    if np.ptp(xs) == 0:
-        return math.nan, math.nan, b
-    cum1 = np.concatenate([[0.0], np.cumsum(xs)])
-    cum2 = np.concatenate([[0.0], np.cumsum(xs**2)])
-    block_sum_x = cum1[block_length:] - cum1[:-block_length]
-    block_sum_x2 = cum2[block_length:] - cum2[:-block_length]
-    blocks_per_sample = n // block_length
-    m = blocks_per_sample * block_length
+    low, high = np.full(rows, math.nan), np.full(rows, math.nan)
+    n_dropped = np.full(rows, b)
+    live = np.flatnonzero(np.ptp(xs, axis=1) != 0)
+    if not len(live):
+        return low, high, n_dropped
     starts = _block_starts(n, block_length, b, seed)
-    mean = block_sum_x[starts].sum(axis=1) / m
-    mean_sq = block_sum_x2[starts].sum(axis=1) / m
-    variance = mean_sq - mean**2
-    # A resample of identical blocks has zero variance up to rounding; it has no Sharpe ratio.
-    ok = variance > 1e-12 * mean_sq
-    sharpe = mean[ok] / np.sqrt(variance[ok]) * math.sqrt(periods_per_year)
-    n_dropped = b - len(sharpe)
-    if len(sharpe) == 0:
-        return math.nan, math.nan, n_dropped
-    lo, hi = np.quantile(sharpe, [alpha / 2, 1 - alpha / 2])
-    return float(lo), float(hi), n_dropped
+    m = starts.shape[1] * block_length
+    x = xs[live]
+    cum1 = np.concatenate([np.zeros((len(x), 1)), np.cumsum(x, axis=1)], axis=1)
+    cum2 = np.concatenate([np.zeros((len(x), 1)), np.cumsum(x**2, axis=1)], axis=1)
+    block_sum_x = cum1[:, block_length:] - cum1[:, :-block_length]
+    block_sum_x2 = cum2[:, block_length:] - cum2[:, :-block_length]
+    scale = math.sqrt(periods_per_year)
+    # one row at a time: as fast as one (rows, b, blocks) gather, a quarter of its memory, and the same summation
+    # order as a single series
+    for row, row_sum_x, row_sum_x2 in zip(live, block_sum_x, block_sum_x2):
+        mean = row_sum_x[starts].sum(axis=1) / m
+        mean_sq = row_sum_x2[starts].sum(axis=1) / m
+        variance = mean_sq - mean**2
+        # A resample of identical blocks has zero variance up to rounding; it has no Sharpe ratio.
+        ok = variance > 1e-12 * mean_sq
+        sharpe = mean[ok] / np.sqrt(variance[ok]) * scale
+        n_dropped[row] = b - len(sharpe)
+        if len(sharpe):
+            low[row], high[row] = np.quantile(sharpe, [alpha / 2, 1 - alpha / 2])
+    return low, high, n_dropped

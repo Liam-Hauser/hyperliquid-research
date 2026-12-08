@@ -21,11 +21,12 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import multiprocessing
 import os
 from collections import deque
-from itertools import islice
 from collections.abc import Iterable, Iterator, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from itertools import islice
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 
@@ -233,37 +234,40 @@ class _MetricRows:
         self.columns = {name: np.zeros(max(capacity, 1), dtype) for name, dtype in _METRIC_DTYPES.items()}
         self.count = 0
 
-    def append(self, row: dict) -> None:
-        if row.keys() != self.columns.keys():
-            raise ValueError(f"metric keys differ from METRIC_COLUMNS: {sorted(row.keys() ^ self.columns.keys())}")
-        for name, value in row.items():
-            self.columns[name][self.count] = value
-        self.count += 1
+    def reserve(self, count: int) -> int:
+        """The first of `count` new rows."""
+        self.count += count
+        return self.count - count
+
+    def put(self, rows: np.ndarray, metrics: dict) -> None:
+        """Each metric (one value per row, or one for all) into `rows`."""
+        if metrics.keys() != self.columns.keys():
+            raise ValueError(f"metric keys differ from METRIC_COLUMNS: {sorted(metrics.keys() ^ self.columns.keys())}")
+        for name, values in metrics.items():
+            self.columns[name][rows] = values
 
 
 def _period_rows(hourly: dict[str, np.ndarray], trades: dict[str, np.ndarray], adverse: np.ndarray,
                  leverages: Sequence[float], margin: float, periods: list[tuple[str, int, int]],
                  rows: _MetricRows) -> None:
-    """Per leverage, then per period, metrics.summarise_arrays on slices appended to rows; a period counts the trades
-    that enter in it. Only the capital returns and the margin financing depend on the leverage; the rest is
-    extracted once."""
-    components = {name: hourly[name] for name in COMPONENTS}
-    held, r_8h = hourly["held"], hourly["r_8h"]
+    """One key's metric rows (leverage, then period: row first + leverage index x periods + period index): per
+    period, metrics.summarise_arrays of every leverage at once; a period counts the trades that enter in it. Only
+    the capital returns and the margin financing depend on the leverage, one row of them per leverage."""
+    held = hourly["held"]
+    leverage_column = np.asarray(leverages, dtype=float)[:, np.newaxis]
+    financing = margin_cost(held, hourly["r_8h"], leverage_column)
+    returns = capital_returns(hourly["total"], financing, leverage_column)
     first, last = trades["entry_row"], trades["last_row"] + 1                     # a trade's rows [first, last)
-    slices = []
-    for period, a, b in periods:
+    first_row = rows.reserve(len(leverages) * len(periods))
+    leverage_rows = first_row + len(periods) * np.arange(len(leverages))
+    for position, (period, a, b) in enumerate(periods):
         own = (first >= a) & (first < b)
-        slices.append((period, a, b, {name: values[a:b] for name, values in components.items()},
-                       trades["hours"][own], trades["perp_side"][own], first[own] - a, np.minimum(last[own], b) - a,
-                       adverse[own], {"n_closed_at_gap": int(trades["closed_at_gap"][own].sum()),
-                                      "n_open_at_end": int(trades["open_at_end"][own].sum())}))
-    for leverage in leverages:
-        financing = margin_cost(held, r_8h, leverage)
-        returns = capital_returns(hourly["total"], financing, leverage)
-        for period, a, b, period_components, *trade, counts in slices:
-            rows.append({**summarise_arrays(returns[a:b], period_components, held[a:b], financing[a:b], *trade,
-                                            leverage=leverage, maintenance_margin=margin,
-                                            bootstrap=period in BOOTSTRAP_PERIODS), **counts})
+        metrics = summarise_arrays(
+            returns[:, a:b], {name: hourly[name][a:b] for name in COMPONENTS}, held[a:b], financing[:, a:b],
+            trades["hours"][own], trades["perp_side"][own], first[own] - a, np.minimum(last[own], b) - a, adverse[own],
+            leverages=leverages, maintenance_margin=margin, bootstrap=period in BOOTSTRAP_PERIODS)
+        rows.put(leverage_rows + position, {**metrics, "n_closed_at_gap": int(trades["closed_at_gap"][own].sum()),
+                                            "n_open_at_end": int(trades["open_at_end"][own].sum())})
 
 
 def _label_column(dictionary: Sequence[str], codes: np.ndarray) -> pa.DictionaryArray:
@@ -427,19 +431,25 @@ def _by_coin(frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
     return {coin: rows.reset_index(drop=True) for coin, rows in frame.groupby("coin", sort=True)}
 
 
-def _ordered_results(pool, units: Sequence[_Unit], window: int) -> Iterator[_UnitResult]:
-    """The units' results in unit order, computed by the pool with at most `window` results in flight (submitted
-    and not yet taken by the caller): a unit is submitted only when the caller asks for the next result, so a slow
-    unit holds back the rest instead of letting finished results pile up in the parent. The first `window` units are
-    submitted at once, before the first result is asked for."""
+def _ordered_results(executor: ProcessPoolExecutor, units: Sequence[_Unit], window: int) -> Iterator[_UnitResult]:
+    """The units' results in unit order, computed by the executor with at most `window` results in flight
+    (submitted and not yet taken by the caller): a unit is submitted only when the caller asks for the next result,
+    so a slow unit holds back the rest instead of letting finished results pile up in the parent. The first
+    `window` units are submitted at once, before the first result is asked for. A worker process that dies (killed,
+    e.g. out of memory) raises BrokenProcessPool naming the unit instead of waiting forever."""
     remaining = iter(units)
-    pending = deque(pool.apply_async(_run_unit, (unit,)) for unit in islice(remaining, window))
+    pending = deque((unit, executor.submit(_run_unit, unit)) for unit in islice(remaining, window))
 
     def results():
         while pending:
-            yield pending.popleft().get()
+            unit, future = pending.popleft()
+            try:
+                yield future.result()
+            except BrokenProcessPool as error:
+                raise BrokenProcessPool(f"a worker process died while computing unit {unit.coin} {unit.r_label} "
+                                        f"(killed, e.g. out of memory; try fewer --workers): {error}") from error
             for unit in remaining:
-                pending.append(pool.apply_async(_run_unit, (unit,)))
+                pending.append((unit, executor.submit(_run_unit, unit)))
                 break
     return results()
 
@@ -629,8 +639,8 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
     os.makedirs(os.path.join(out_dir, "frames"), exist_ok=True)
     totals = {coin: _coin_totals() for coin in coins}
     if workers > 1:
-        with multiprocessing.Pool(workers) as pool:
-            results = _ordered_results(pool, units, workers)          # the frames are written while they compute
+        with ProcessPoolExecutor(workers) as executor:
+            results = _ordered_results(executor, units, workers)      # the frames are written while they compute
             partials = _write_frames(out_dir, config, rates, coins, funding_by_coin, executable_by_coin, totals)
             unit_partials, counts = _write_units(out_dir, results, totals, config.leverages[0])
     else:
@@ -724,8 +734,10 @@ def _write_report_files(result: LadderResult, config: LadderConfig, generated_at
         os.path.join(out_dir, "funding_check.csv"), index=False)
     result.basis.to_csv(os.path.join(out_dir, "basis.csv"), index=False)
     result.extremes.to_parquet(os.path.join(out_dir, "frames", "daily_extremes.parquet"), index=False)
+    # built before the file is opened: a failure leaves no summary.json
+    summary = json.dumps(_json_safe(_summary(result, config, generated_at)), indent=2, allow_nan=False, default=str)
     with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as handle:
-        json.dump(_json_safe(_summary(result, config, generated_at)), handle, indent=2, allow_nan=False, default=str)
+        handle.write(summary)
     with open(os.path.join(out_dir, "DISCLAIMER.txt"), "w", encoding="utf-8") as handle:
         handle.write(DISCLAIMER + "\n")
 

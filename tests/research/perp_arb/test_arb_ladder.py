@@ -9,8 +9,9 @@ notional the trade earns convergence .002, funding .0006, rate -.0003, fees -.00
 """
 import dataclasses
 import json
-import time
-from multiprocessing.pool import ThreadPool
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,7 +26,8 @@ from research.perp_arb.frames import UNKNOWN_COIN_PREFIX
 from research.perp_arb.funding_function import funding_rate_hourly
 from research.perp_arb.ladder import LadderConfig, load_ladder, run_ladder
 from arb_fakes import (
-    DAY0_MS, HOUR_MS, SPOT_META, fake_client, funding_frame_rows, hourly_candles, synthetic_btc_client,
+    DAY0_MS, HOUR_MS, SPOT_META, exit_worker_process, fake_client, funding_frame_rows, hourly_candles,
+    synthetic_btc_client,
 )
 
 PREMIUMS = [0.0013, 0.0043, 0.0033, 0.0018, 0.0012, 0.0013]
@@ -286,29 +288,58 @@ def test_failure_in_the_summary_leaves_no_final_named_file_and_allows_a_rerun(fu
             run_ladder(["BTC"], "2025-01-01", "2025-01-02", L1_CONFIG, out_dir=str(tmp_path), client=fake_client())
     for name in ("ladder.parquet", "hourly.parquet", "trades.csv", "frames/L1.parquet"):
         assert not (tmp_path / name).exists() and (tmp_path / f"{name}.partial").exists(), name
+    assert not (tmp_path / "summary.json").exists()
     rerun = run_report(tmp_path, ["BTC"], "2025-01-01", "2025-01-02", L1_CONFIG, client=fake_client())
     assert len(rerun.ladder) and not list(tmp_path.rglob("*.partial"))
 
 
 def test_pool_keeps_at_most_workers_unit_results_in_flight(funding_loads, monkeypatch, tmp_path):
-    # threads stand in for processes so the patched unit runs; the first unit is slow: while it runs, only
-    # workers - 1 = 1 other unit may be computed (no finished results piling up behind it)
-    real_run_unit, finished, seen_by_first = ladder._run_unit, [], []
+    # threads stand in for processes so the patched unit runs; the first unit waits until the second has finished:
+    # by then only workers = 2 units may have been submitted (no finished results piling up behind a slow unit)
+    real_run_unit, submitted, seen_by_first = ladder._run_unit, [], []
+    second_finished = threading.Event()
+
+    class RecordingExecutor(ThreadPoolExecutor):
+        def submit(self, fn, unit):
+            submitted.append(unit.r_label)
+            return super().submit(fn, unit)
 
     def slow_first(unit):
         if unit.r_label == "r0":
-            time.sleep(0.5)
-            seen_by_first.append(len(finished))
+            assert second_finished.wait(timeout=60)
+            seen_by_first.append(list(submitted))
         result = real_run_unit(unit)
-        finished.append(unit.r_label)
+        if unit.r_label == "r1":
+            second_finished.set()
         return result
 
-    monkeypatch.setattr(ladder.multiprocessing, "Pool", ThreadPool)
+    monkeypatch.setattr(ladder, "ProcessPoolExecutor", RecordingExecutor)
     monkeypatch.setattr(ladder, "_run_unit", slow_first)
     config = dataclasses.replace(L1_CONFIG, rates_annual=tuple((f"r{k}", 0.876) for k in range(6)))
     result = run_report(tmp_path, ["BTC"], "2025-01-01", "2025-01-02", config, client=fake_client(), workers=2)
-    assert seen_by_first == [1] and sorted(finished) == [f"r{k}" for k in range(6)]
+    assert seen_by_first == [["r0", "r1"]] and submitted == [f"r{k}" for k in range(6)]
     assert list(dict.fromkeys(result.ladder["r_label"])) == [f"r{k}" for k in range(6)]
+
+
+def test_a_worker_process_that_dies_fails_the_run_instead_of_hanging(funding_loads, monkeypatch, tmp_path):
+    # a real process pool whose workers exit at once (as on an out-of-memory kill); the run must raise, not wait
+    monkeypatch.setattr(ladder, "_run_unit", exit_worker_process)
+    config = dataclasses.replace(L1_CONFIG, rates_annual=(("r0", 0.876), ("r1", 0.876)))
+    raised = []
+
+    def run():
+        try:
+            run_ladder(["BTC"], "2025-01-01", "2025-01-02", config, out_dir=str(tmp_path), client=fake_client(),
+                       workers=2)
+        except BrokenProcessPool as error:
+            raised.append(error)
+
+    runner = threading.Thread(target=run, daemon=True)
+    runner.start()
+    runner.join(timeout=120)
+    assert not runner.is_alive(), "run_ladder hung on a dead worker"
+    assert len(raised) == 1 and "BTC r0" in str(raised[0])
+    assert not (tmp_path / "ladder.parquet").exists()
 
 
 def test_interrupted_run_leaves_no_complete_looking_file(funding_loads, monkeypatch, tmp_path):
