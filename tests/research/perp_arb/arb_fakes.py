@@ -110,10 +110,11 @@ def fake_client(hourly_perp=None, hourly_spot=None) -> FakeClient:
                       perp_ctxs=[{"oraclePx": "100.0"}], candles=candles)
 
 
-def synthetic_btc_client(monkeypatch, n_hours: int, start: pd.Timestamp, *, mismatch_hour=None, missing_hour=None):
+def synthetic_btc_client(monkeypatch, n_hours: int, start: pd.Timestamp, *, mismatch_hours=(), missing_hour=None):
     """Patch the data loaders of `frames` with `n_hours` of seeded BTC funding (an AR(1) premium and Phi-exact
-    rates; optionally one rate off by 1e-6 at `mismatch_hour` and one hour dropped at `missing_hour`) and return a
-    fake client with matching hourly perp/spot bars and daily bars. No network, no database."""
+    rates; optionally rates off by 1e-6 at `mismatch_hours`, each a Phi regime change in and out, and one hour
+    dropped at `missing_hour`) and return a fake client with matching hourly perp/spot bars and daily bars. No
+    network, no database."""
     rng = np.random.default_rng(7)
     premium = np.empty(n_hours)
     premium[0] = 1e-4
@@ -121,8 +122,7 @@ def synthetic_btc_client(monkeypatch, n_hours: int, start: pd.Timestamp, *, mism
         premium[t] = 1e-4 + 0.9 * (premium[t - 1] - 1e-4) + rng.normal(0, 6e-4)
     premium = np.round(premium, 7)
     rates = funding_rate_hourly(premium)
-    if mismatch_hour is not None:
-        rates[mismatch_hour] += 1e-6
+    rates[list(mismatch_hours)] += 1e-6
     records = funding_frame_rows("BTC", start, premium, rates)
     if missing_hour is not None:
         records = records.drop(index=missing_hour).reset_index(drop=True)

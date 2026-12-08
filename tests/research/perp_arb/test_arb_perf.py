@@ -3,12 +3,13 @@ memory test that compares peaks as a ratio (no absolute numbers)."""
 import dataclasses
 
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 
 from arb_fakes import synthetic_btc_client
 from research import stats
 from research.perp_arb.fees import FEE_TIERS
-from research.perp_arb.ladder import LadderConfig, run_ladder
+from research.perp_arb.ladder import LADDER_SCHEMA, ROW_GROUP_ROWS, LadderConfig, run_ladder
 from research.perp_arb.metrics import BOOTSTRAP_RESAMPLES
 from test_arb_ladder import GOLDEN_CONFIG, golden_run
 
@@ -63,3 +64,40 @@ def test_ladder_peak_memory_does_not_grow_with_grid_or_units(monkeypatch, tmp_pa
         f"{name} {peak / 1e6:.2f} MB (ratio {peak / base_peak:.2f})" for name, peak in peaks.items()))
     for name, peak in peaks.items():
         assert peak < 1.5 * base_peak, name
+
+
+# every other hour off Phi: a Phi regime per hour, so ~1200 regime periods per cell (the live coins have 350-442)
+REGIME_HOURS = 1200
+REGIME_GRID = LadderConfig(levels=("L1",), rates_annual=(("r0", 0.05), ("r1", 0.05)), legs=("taker/taker",),
+                           threshold_multiples=(1.0,), exit_targets=(0.0,), leverages=(2, 3))
+
+
+def same_fee_tiers(count: int) -> tuple:
+    """Tiers that differ only in name: their cells share one computed key, so more tiers add rows, not compute."""
+    return tuple(dataclasses.replace(FEE_TIERS[0], name=f"t{k}") for k in range(count))
+
+
+def test_parent_peak_memory_does_not_grow_with_the_rows_per_unit(monkeypatch, tmp_path, peak_memory_bytes):
+    """With worker processes (workers 2), the parent's peak bytes (traced plus Arrow's allocator, conftest; the
+    workers are not traced) stay below 1.5x when every unit's ladder gets 4x more rows: base 32 tiers is ~77k rows
+    per unit (over one row group, ROW_GROUP_ROWS), 128 tiers ~308k. The parent appends a unit's part file one row
+    group at a time, so the rows per unit must not show; a parent that holds a whole unit's rows fails this."""
+    client = synthetic_btc_client(monkeypatch, REGIME_HOURS, START, mismatch_hours=range(1, REGIME_HOURS, 2))
+
+    def run(out_dir, tiers: int):
+        config = dataclasses.replace(REGIME_GRID, tiers=same_fee_tiers(tiers))
+        return lambda: run_ladder(["BTC"], START, START + pd.Timedelta(hours=REGIME_HOURS), config,
+                                  out_dir=str(out_dir), client=client, workers=2)
+
+    run(tmp_path / "warm_up", 32)()
+    base_result, base_peak = peak_memory_bytes(run(tmp_path / "base", 32))
+    large_result, large_peak = peak_memory_bytes(run(tmp_path / "large", 128))
+    rows_per_unit = base_result.ladder_rows // 2
+    assert rows_per_unit > ROW_GROUP_ROWS and large_result.ladder_rows > 3.5 * base_result.ladder_rows
+    metadata = pq.ParquetFile(tmp_path / "large" / "ladder.parquet").metadata
+    assert max(metadata.row_group(k).num_rows for k in range(metadata.num_row_groups)) <= ROW_GROUP_ROWS
+    row_group_bytes = ROW_GROUP_ROWS * 8 * len(LADDER_SCHEMA)        # every column at 8 bytes: an upper bound
+    print(f"parent peak: {rows_per_unit} rows per unit {base_peak / 1e6:.1f} MB, 4x rows {large_peak / 1e6:.1f} MB "
+          f"(ratio {large_peak / base_peak:.2f}); one row group <= {row_group_bytes / 1e6:.1f} MB")
+    assert large_peak < 1.5 * base_peak
+    assert large_peak < 2 * row_group_bytes

@@ -8,10 +8,12 @@ and no r). Variants: decide_premium (delta from the published premium),
 decide_exec (L2 only, delta from the executable perp/spot spread, a diagnostic) and no_lag (the look-ahead
 diagnostic, report cells only, never ranked). No cell is selected: the whole grid is reported.
 
-The report folder (run_ladder writes it; each (coin, r label) unit's results go to disk as they arrive, so memory
-does not grow with the grid; the big files are written as <name>.partial and renamed only when the run completes):
-  ladder.parquet       every cell x leverage x period (one row group per unit); open with load_ladder(out_dir,
-                       filters=[("coin", "==", "BTC")]), pd.read_parquet or duckdb ("SELECT * FROM 'ladder.parquet'")
+The report folder (run_ladder writes it; each (coin, r label) unit's worker writes its rows to part files under
+parts/, which the parent appends to the big files in unit order and deletes, so memory does not grow with the grid;
+the big files are written as <name>.partial and renamed only when the run completes):
+  ladder.parquet       every cell x leverage x period (row groups of at most ROW_GROUP_ROWS rows); millions of rows:
+                       read slices with load_ladder(out_dir, columns=[...], filters=[("coin", "==", "BTC")]) or
+                       duckdb ("SELECT ... FROM 'ladder.parquet' WHERE ..."), not the whole file into pandas
   trades.csv, hourly.parquet   the report cells' trades and hourly P&L rows
   frames/<level>.parquet, frames/daily_extremes.parquet   the exact inputs per grid point
   funding_check.csv, basis.csv, summary.json, DISCLAIMER.txt
@@ -22,6 +24,8 @@ import argparse
 import json
 import math
 import os
+import shutil
+import time
 from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
@@ -38,6 +42,7 @@ import pyarrow.parquet as pq
 
 from research.cli_types import csv_list, number, utc_time
 from research.data.hl_market_client import HyperliquidMarketClient
+from research.marketdata.procstats import peak_rss_mb
 from research.perp_arb.accounting import (
     COMPONENTS, HOURLY_COLUMNS, TRADE_COLUMNS, hourly_arrays, hourly_frame, market_arrays, trade_arrays, trades_frame,
 )
@@ -66,6 +71,8 @@ REPORT_KEY_COLUMNS = ["level", "variant", "r_label", "assumed_half_spread_bp"]
 TRADES_CSV_COLUMNS = [*TRADE_COLUMNS, "adverse_move", *REPORT_KEY_COLUMNS]
 LADDER_FILE, HOURLY_FILE, TRADES_FILE = "ladder.parquet", "hourly.parquet", "trades.csv"
 PARTIAL = ".partial"
+PARTS_DIR = "parts"            # the workers' part files while a run is in progress (left behind by a failed run)
+ROW_GROUP_ROWS = 65_536        # ladder rows built and written at a time (~25 MB of columns)
 # summarise_arrays' keys and the trade counts per period, in ladder column order, with their dtypes
 _INT_METRICS = {"hac_lags", "block_length", "n_trades", "n_liquidated", "n_adverse_unknown", "n_closed_at_gap",
                 "n_open_at_end"}
@@ -84,6 +91,12 @@ LADDER_SCHEMA = pa.schema(
     [(name, _LABEL if name in _LABEL_COLUMNS else pa.float64()) for name in CELL_COLUMNS]
     + [(name, pa.from_numpy_dtype(dtype)) for name, dtype in _METRIC_DTYPES.items()]
     + [("not_run_reason", _LABEL)])
+_HOURLY_TYPES = {"time": pa.timestamp("us", tz="UTC"), "coin": pa.large_string(), "held": pa.int8(),
+                 "gap": pa.bool_(), "level": pa.large_string(), "variant": pa.large_string(),
+                 "r_label": pa.large_string()}
+# explicit, so a unit without report rows (or an all-null first frame) cannot fix a wrong schema for the file
+HOURLY_SCHEMA = pa.schema([(name, _HOURLY_TYPES.get(name, pa.float64()))
+                           for name in [*HOURLY_COLUMNS, *REPORT_KEY_COLUMNS]])
 DAY_MS = 86_400_000
 DISCLAIMER = (
     "Research backtest, not advice and not a forecast. Maker legs are assumed filled at the touch without adverse "
@@ -143,15 +156,18 @@ class LadderResult:
     not_run_rows: int
     report_trades: int
     per_coin: dict[str, dict]
+    resources: dict[str, float | None]   # wall_s, parent_peak_ws_gb, worker_peak_ws_gb (summary.json)
 
 
 @dataclass
 class _UnitResult:
-    """One unit's ladder rows and its report cells' hourly rows and trades, written by the parent as it arrives."""
+    """What a worker returns for one unit (a few KB through the pipe): its part files' path prefix, the summary
+    totals of their rows (_row_totals), their row counts and the worker process's peak working set."""
     coin: str
-    ladder: pa.Table
-    hourly: list[pd.DataFrame]
-    trades: list[pd.DataFrame]
+    parts: str
+    totals: dict[str, dict]
+    counts: dict[str, int]
+    peak_ws_gb: float | None
 
 
 @dataclass(frozen=True)
@@ -169,6 +185,7 @@ class _Unit:
     margin: float
     leverage_reasons: dict[float, str | None]
     config: LadderConfig
+    parts: str                               # path prefix of the unit's part files: <out_dir>/parts/<unit index>
 
 
 @dataclass(frozen=True)
@@ -284,11 +301,12 @@ def _cell_labels(names: list[str], cell_of_row: np.ndarray) -> pa.DictionaryArra
 
 
 def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
-               leverage_reasons: dict[float, str | None], report_only: bool, out: dict[str, list]) -> pa.Table:
-    """Every cell of one level frame and variant as ladder rows (LADDER_SCHEMA); report cells' hourly rows and
-    trades go to out["hourly"] / out["trades"]. held, the P&L and every metric are computed once per (m, k_fees,
-    target), which fixes theta, and shared by the cells (tiers and legs) with the same round-trip fee: each cell x
-    leverage x period row indexes the key's metric rows. leverage_reasons: per leverage (config order) its not-run
+               leverage_reasons: dict[float, str | None], report_only: bool, parts: _UnitParts) -> None:
+    """Every cell of one level frame and variant as ladder rows (LADDER_SCHEMA), written to `parts` in slices of at
+    most ROW_GROUP_ROWS rows (a level of a regime-heavy coin has ~600k rows); report cells' hourly rows and trades
+    go to `parts` too. held, the P&L and every metric are computed once per (m, k_fees, target), which fixes
+    theta, and shared by the cells (tiers and legs) with the same round-trip fee: each cell x leverage x period row
+    indexes the key's metric rows. leverage_reasons: per leverage (config order) its not-run
     reason or None; a not-run leverage gets one "full" row and no compute. Positions, P&L and trades are arrays;
     frames are built only for the report cells."""
     frame = level.frame
@@ -332,9 +350,9 @@ def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
         computed[key] = (None, rows.count, *kept)
         _period_rows(hourly, trades, adverse, runnable, margin, periods, rows)
 
+    # one block of rows per cell x leverage: its periods' metric rows, or one "full" row with its not-run reason
     n_periods = len(periods)
-    full = [name for name, _, _ in periods].index("full")
-    source, cell_of_row, leverage_of_row, period_of_row, reason_of_row = [], [], [], [], []
+    block_cell, block_leverage, block_count, block_first, block_reason = [], [], [], [], []
     reasons: dict[str, int] = {}
     ids = {"level": level.name, "variant": variant, "r_label": level.r_label,
            "assumed_half_spread_bp": level.assumed_half_spread_bp}
@@ -343,50 +361,64 @@ def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
         cell_reason, first, hourly, trades = computed.get(key, (None, -1, None, None))
         for leverage, reason in leverage_reasons.items():
             reason = reason or cell_reason
+            block_cell.append(position)
+            block_leverage.append(leverage)
             if reason is not None:
-                source.append(-1)
-                period_of_row.append(full)
-                reason_of_row.append(reasons.setdefault(reason, len(reasons)))
-                count = 1
+                block_count.append(1)
+                block_first.append(-1)
+                block_reason.append(reasons.setdefault(reason, len(reasons)))
             else:
-                start = first + runnable.index(leverage) * n_periods
-                source.extend(range(start, start + n_periods))
-                period_of_row.extend(range(n_periods))
-                reason_of_row.extend([-1] * n_periods)
-                count = n_periods
-            cell_of_row.extend([position] * count)
-            leverage_of_row.extend([leverage] * count)
+                block_count.append(n_periods)
+                block_first.append(first + runnable.index(leverage) * n_periods)
+                block_reason.append(-1)
         if report and hourly is not None:
-            out["hourly"].append(hourly.assign(**ids))
-            out["trades"].append(trades.assign(**ids))
-
-    source = np.array(source, dtype=np.int64)
-    missing = source < 0
-    taken = np.where(missing, 0, source)
-    cell_of_row = np.array(cell_of_row, dtype=np.int32)
-    n = len(source)
-    constant = np.zeros(n, dtype=np.int32)
+            parts.write_report(hourly.assign(**ids), trades.assign(**ids))
+    blocks = {"cell": np.array(block_cell, np.int32), "leverage": np.array(block_leverage, float),
+              "count": np.array(block_count, np.int64), "first": np.array(block_first, np.int64),
+              "reason": np.array(block_reason, np.int32)}
+    labels = {"level": [level.name], "variant": [variant], "coin": [level.coin], "r_label": [level.r_label],
+              "period": [name for name, _, _ in periods], "not_run_reason": list(reasons)}
     cell_values = [cell for cell, _, _ in cells]
+    cell_columns = {"tier": ["none" if tier is None else tier.name for tier, *_ in cell_values],
+                    "legs": [legs for _, legs, _, _ in cell_values],
+                    "threshold_multiple": np.array([m for *_, m, _ in cell_values], dtype=float),
+                    "exit_target": np.array([target for *_, target in cell_values], dtype=float)}
+    ends = np.cumsum(blocks["count"])
+    n = int(ends[-1]) if len(ends) else 0
+    for start in range(0, n, ROW_GROUP_ROWS):
+        parts.write_ladder(_ladder_slice(np.arange(start, min(start + ROW_GROUP_ROWS, n)), blocks, ends, labels,
+                                         cell_columns, rows, level.assumed_half_spread_bp))
+
+
+def _ladder_slice(row_numbers: np.ndarray, blocks: dict[str, np.ndarray], ends: np.ndarray, labels: dict[str, list],
+                  cell_columns: dict, rows: _MetricRows, assumed_half_spread_bp: float) -> pa.Table:
+    """Ladder rows `row_numbers` of one level frame and variant (LADDER_SCHEMA): row r is in block b (ends: the
+    blocks' cumulative row counts) at offset r - start of b, which is its period (or "full" for a not-run row)."""
+    block = np.searchsorted(ends, row_numbers, side="right")
+    offset = row_numbers - (ends[block] - blocks["count"][block])
+    ran = blocks["reason"][block] < 0
+    source = np.where(ran, blocks["first"][block] + offset, 0)
+    cell = blocks["cell"][block]
+    constant = np.zeros(len(row_numbers), dtype=np.int32)
+    full = labels["period"].index("full")
     columns = {
-        "level": _label_column([level.name], constant), "variant": _label_column([variant], constant),
-        "coin": _label_column([level.coin], constant), "r_label": _label_column([level.r_label], constant),
-        "tier": _cell_labels(["none" if tier is None else tier.name for tier, *_ in cell_values], cell_of_row),
-        "legs": _cell_labels([legs for _, legs, _, _ in cell_values], cell_of_row),
-        "threshold_multiple": pa.array(np.array([m for *_, m, _ in cell_values], dtype=float)[cell_of_row]),
-        "exit_target": pa.array(np.array([target for *_, target in cell_values], dtype=float)[cell_of_row]),
-        "leverage": pa.array(np.array(leverage_of_row, dtype=float)),
-        "assumed_half_spread_bp": pa.array(np.full(n, level.assumed_half_spread_bp, dtype=float)),
-        "period": _label_column([name for name, _, _ in periods], np.array(period_of_row, dtype=np.int32)),
-        **{name: pa.array(values[taken], mask=missing) for name, values in rows.columns.items()},
-        "not_run_reason": _label_column(list(reasons), np.array(reason_of_row, dtype=np.int32)),
+        **{name: _label_column(labels[name], constant) for name in ("level", "variant", "coin", "r_label")},
+        "tier": _cell_labels(cell_columns["tier"], cell), "legs": _cell_labels(cell_columns["legs"], cell),
+        "threshold_multiple": pa.array(cell_columns["threshold_multiple"][cell]),
+        "exit_target": pa.array(cell_columns["exit_target"][cell]),
+        "leverage": pa.array(blocks["leverage"][block]),
+        "assumed_half_spread_bp": pa.array(np.full(len(row_numbers), assumed_half_spread_bp, dtype=float)),
+        "period": _label_column(labels["period"], np.where(ran, offset, full).astype(np.int32)),
+        **{name: pa.array(values[source], mask=~ran) for name, values in rows.columns.items()},
+        "not_run_reason": _label_column(labels["not_run_reason"], blocks["reason"][block]),
     }
     return pa.Table.from_arrays(list(columns.values()), schema=LADDER_SCHEMA)
 
 
 def default_workers() -> int:
-    """Half the logical CPUs: about one per physical core, and each worker process peaks at 0.35 GB private at 8760
-    hourly rows with L2 (measured on the default grid; 0.29 GB at 4380 rows), so ~0.65 GB at 31k rows by linear
-    extrapolation (not measured), which leaves memory for the rest of a laptop."""
+    """Half the logical CPUs: about one per physical core. Measured: a worker process peaks at 0.35 GB private at
+    8760 synthetic hourly rows with L2 on the default grid (0.29 GB at 4380 rows); every run records its own parent
+    and worker peaks in summary.json ("resources"), which is where the 31k-hour live grid's numbers are."""
     return max(1, (os.cpu_count() or 2) // 2)
 
 
@@ -409,16 +441,72 @@ def _levels(unit: _Unit):
                          rate_8h_from_annual(config.borrow_annual), unit.overlap_start)
 
 
+def _part_path(parts: str, name: str) -> str:
+    """A unit's part file: <out_dir>/parts/<unit index>.<report file name>.partial."""
+    return f"{parts}.{name}{PARTIAL}"
+
+
+class _UnitParts:
+    """One unit's part files, written by its worker as the rows are made: ladder rows (LADDER_SCHEMA; slices are
+    gathered into row groups of up to ROW_GROUP_ROWS rows, so a small level does not make a small row group), the
+    report cells' hourly rows (HOURLY_SCHEMA) and trades (trades.csv rows, no header); `totals` and `counts` sum
+    what was written (the parent merges them into the coin's summary totals without reading the rows back)."""
+
+    def __init__(self, parts: str, first_leverage: float):
+        self._first_leverage = first_leverage
+        self.totals = _row_totals()
+        self.counts = {"ladder_rows": 0, "not_run_rows": 0, "report_trades": 0}
+        self._ladder = pq.ParquetWriter(_part_path(parts, LADDER_FILE), LADDER_SCHEMA)
+        self._ladder_slices: list[pa.Table] = []
+        self._hourly = pq.ParquetWriter(_part_path(parts, HOURLY_FILE), HOURLY_SCHEMA)
+        self._trades = open(_part_path(parts, TRADES_FILE), "w", encoding="utf-8", newline="")
+
+    def write_ladder(self, table: pa.Table) -> None:
+        if sum(piece.num_rows for piece in self._ladder_slices) + table.num_rows > ROW_GROUP_ROWS:
+            self._write_row_group()
+        self._ladder_slices.append(table)
+        _add_ladder_totals(self.totals, table, self._first_leverage)
+        self.counts["ladder_rows"] += table.num_rows
+        self.counts["not_run_rows"] += table.num_rows - table["not_run_reason"].null_count
+
+    def write_report(self, hourly: pd.DataFrame, trades: pd.DataFrame) -> None:
+        self._hourly.write_table(pa.Table.from_pandas(hourly, schema=HOURLY_SCHEMA, preserve_index=False))
+        trades.to_csv(self._trades, header=False, index=False, columns=TRADES_CSV_COLUMNS)
+        self.counts["report_trades"] += len(trades)
+        for name in self.totals["report_cell_trades"]:
+            self.totals["report_cell_trades"][name] += int(trades[name.removeprefix("n_")].sum())
+
+    def __enter__(self) -> _UnitParts:
+        return self
+
+    def _write_row_group(self) -> None:
+        if self._ladder_slices:
+            self._ladder.write_table(pa.concat_tables(self._ladder_slices), row_group_size=ROW_GROUP_ROWS)
+            self._ladder_slices = []
+
+    def __exit__(self, error_type, error, traceback) -> None:
+        if error_type is None:
+            self._write_row_group()
+        self._ladder.close()
+        self._hourly.close()
+        self._trades.close()
+
+
 def _run_unit(unit: _Unit) -> _UnitResult:
-    """Every level frame of one coin and r label, in order (a worker process runs one unit)."""
-    out: dict[str, list] = {"hourly": [], "trades": []}
-    tables = []
-    for level in _levels(unit):
-        variants = ("decide_premium", "decide_exec") if level.name == "L2" else ("decide_premium",)
-        for variant in variants:
-            tables.append(_run_level(level, variant, unit.config, unit.margin, unit.leverage_reasons, False, out))
-        tables.append(_run_level(level, "no_lag", unit.config, unit.margin, unit.leverage_reasons, True, out))
-    return _UnitResult(unit.coin, pa.concat_tables(tables), out["hourly"], out["trades"])
+    """Every level frame of one coin and r label, in order, written to the unit's part files (a worker process runs
+    one unit); returns only their paths, totals and this process's peak working set."""
+    with _UnitParts(unit.parts, unit.config.leverages[0]) as parts:
+        for level in _levels(unit):
+            variants = ("decide_premium", "decide_exec") if level.name == "L2" else ("decide_premium",)
+            for variant in variants:
+                _run_level(level, variant, unit.config, unit.margin, unit.leverage_reasons, False, parts)
+            _run_level(level, "no_lag", unit.config, unit.margin, unit.leverage_reasons, True, parts)
+    return _UnitResult(unit.coin, unit.parts, parts.totals, parts.counts, _peak_ws_gb())
+
+
+def _peak_ws_gb() -> float | None:
+    peak_mb = peak_rss_mb()
+    return None if peak_mb is None else peak_mb / 1024
 
 
 def _rates(config: LadderConfig) -> list[tuple[str, float | pd.Series]]:
@@ -456,11 +544,12 @@ def _single_threaded_blas_in_workers() -> Iterator[None]:
 
 
 def _ordered_results(executor: ProcessPoolExecutor, units: Sequence[_Unit], window: int) -> Iterator[_UnitResult]:
-    """The units' results in unit order, computed by the executor with at most `window` results in flight
-    (submitted and not yet taken by the caller): a unit is submitted only when the caller asks for the next result,
-    so a slow unit holds back the rest instead of letting finished results pile up in the parent. The first
-    `window` units are submitted at once, before the first result is asked for. A worker process that dies (killed,
-    e.g. out of memory) raises BrokenProcessPool naming the oldest unit in flight instead of waiting forever."""
+    """The units' results in unit order, computed by the executor with at most `window` units in flight (submitted
+    and their result not yet taken by the caller): the next unit is submitted when the caller asks for the next
+    result, so a slow unit holds back the rest instead of letting finished units pile up (their part files on disk).
+    The first `window` units are submitted at once. A taken result is referenced by nothing here (its future is
+    dropped first). A worker process that dies (killed, e.g. out of memory) raises BrokenProcessPool naming the
+    oldest unit in flight instead of waiting forever."""
     remaining = iter(units)
     pending = deque((unit, executor.submit(_run_unit, unit)) for unit in islice(remaining, window))
 
@@ -468,11 +557,14 @@ def _ordered_results(executor: ProcessPoolExecutor, units: Sequence[_Unit], wind
         while pending:
             unit, future = pending.popleft()
             try:
-                yield future.result()
+                result = future.result()
             except BrokenProcessPool as error:
                 raise BrokenProcessPool(f"a worker process died while computing the units in flight (oldest: "
                                         f"{unit.coin} {unit.r_label}; killed, e.g. out of memory; try fewer "
                                         f"--workers): {error}") from error
+            del future
+            yield result
+            del result
             for unit in remaining:
                 pending.append((unit, executor.submit(_run_unit, unit)))
                 break
@@ -481,11 +573,10 @@ def _ordered_results(executor: ProcessPoolExecutor, units: Sequence[_Unit], wind
 
 class _ParquetPart:
     """A Parquet file written one table at a time (one row group each) under <path>.partial; the schema is the first
-    table's. Without any table it is written as the `empty` table."""
+    table's. Without any table it is written as an empty table without columns."""
 
-    def __init__(self, path: str, empty: pa.Table):
+    def __init__(self, path: str):
         self.partial = path + PARTIAL
-        self._empty = empty
         self._writer = None
 
     def write(self, table: pa.Table) -> None:
@@ -500,20 +591,33 @@ class _ParquetPart:
         if self._writer is not None:
             self._writer.close()
         elif error_type is None:
-            pq.write_table(self._empty, self.partial)
+            pq.write_table(pa.table({}), self.partial)
 
 
 def _frame_table(frame: pd.DataFrame) -> pa.Table:
     return pa.Table.from_pandas(frame, preserve_index=False)
 
 
-def _coin_totals() -> dict:
-    """A coin's summary.json totals before any row is written (_write_frames and _write_units add to them)."""
+def _row_totals() -> dict[str, dict]:
+    """The summary.json totals of ladder and report rows before any row is written (_UnitParts adds to them per
+    unit, _write_units merges the units' into their coin's)."""
     return {"report_cell_trades": {"n_closed_at_gap": 0, "n_open_at_end": 0},
             "grid_trades_full_period": {"n_trades": 0, "n_closed_at_gap": 0, "n_open_at_end": 0},
             "ladder_risk": {"max_bootstrap_dropped_fraction": math.nan, "sum_n_adverse_unknown": 0,
-                            "n_cells_returns_conditional_on_survival": 0},
-            "data_spans": {}, "spread_assumed_share_of_l2_tradable_hours": None}
+                            "n_cells_returns_conditional_on_survival": 0}}
+
+
+def _coin_totals() -> dict:
+    """A coin's summary.json totals before any row is written (_write_frames and _write_units add to them)."""
+    return {**_row_totals(), "data_spans": {}, "spread_assumed_share_of_l2_tradable_hours": None}
+
+
+def _merge_row_totals(totals: dict, unit_totals: dict[str, dict]) -> None:
+    """A unit's _row_totals added into its coin's: max_* by the NaN-ignoring max, the rest summed."""
+    for group, values in unit_totals.items():
+        for name, value in values.items():
+            total = totals[group][name]
+            totals[group][name] = float(np.fmax(total, value)) if name.startswith("max_") else total + value
 
 
 def _data_span(frame: pd.DataFrame) -> dict:
@@ -531,7 +635,7 @@ def _write_frames(out_dir: str, config: LadderConfig, rates: list[tuple[str, flo
     written = []
     for name in ("L0", "L1"):
         if name in config.levels:
-            with _ParquetPart(os.path.join(out_dir, "frames", f"{name}.parquet"), pa.table({})) as part:
+            with _ParquetPart(os.path.join(out_dir, "frames", f"{name}.parquet")) as part:
                 for position, (label, r) in enumerate(rates):
                     for coin in coins:
                         piece = with_rate(funding_by_coin[coin], r).assign(r_label=label)
@@ -540,7 +644,7 @@ def _write_frames(out_dir: str, config: LadderConfig, rates: list[tuple[str, flo
                         part.write(_frame_table(piece))
             written.append(part.partial)
     if executable_by_coin:
-        with _ParquetPart(os.path.join(out_dir, "frames", "L2.parquet"), pa.table({})) as part:
+        with _ParquetPart(os.path.join(out_dir, "frames", "L2.parquet")) as part:
             for position, (label, r) in enumerate(rates):
                 rated = {coin: with_rate(executable_by_coin[coin], r) for coin in coins}
                 for spread_position, half_spread_bp in enumerate(config.assumed_half_spreads_bp):
@@ -575,33 +679,38 @@ def _add_ladder_totals(totals: dict, ladder: pa.Table, first_leverage: float) ->
     risk["n_cells_returns_conditional_on_survival"] += int(full["returns_conditional_on_survival"].eq(True).sum())
 
 
-def _write_units(out_dir: str, results: Iterable[_UnitResult], totals: dict[str, dict],
-                 first_leverage: float) -> tuple[list[str], dict[str, int]]:
-    """Each unit's ladder rows, report hourly rows and trades appended to ladder.parquet, hourly.parquet and
-    trades.csv as the unit arrives, added to its coin's totals, then dropped; returns the .partial paths and the
-    row counts."""
+def _append_parquet(writer: pq.ParquetWriter, path: str) -> None:
+    """A part file's row groups appended one at a time (the parent holds one row group, not the part)."""
+    with pq.ParquetFile(path) as part:
+        for index in range(part.num_row_groups):
+            writer.write_table(part.read_row_group(index), row_group_size=ROW_GROUP_ROWS)
+
+
+def _write_units(out_dir: str, results: Iterable[_UnitResult],
+                 totals: dict[str, dict]) -> tuple[list[str], dict[str, int], float | None]:
+    """Each unit's part files appended to ladder.parquet, hourly.parquet and trades.csv (bytes, after the header)
+    as the unit arrives, in unit order, then deleted; its totals merged into its coin's. Returns the .partial paths,
+    the row counts and the largest peak working set (GB) the units' processes reported."""
     counts = {"ladder_rows": 0, "not_run_rows": 0, "report_trades": 0}
-    trades_partial = os.path.join(out_dir, TRADES_FILE) + PARTIAL
-    with (_ParquetPart(os.path.join(out_dir, LADDER_FILE), LADDER_SCHEMA.empty_table()) as ladder,
-          _ParquetPart(os.path.join(out_dir, HOURLY_FILE),
-                       _frame_table(pd.DataFrame(columns=[*HOURLY_COLUMNS, *REPORT_KEY_COLUMNS]))) as hourly,
-          open(trades_partial, "w", encoding="utf-8", newline="") as trades):
-        pd.DataFrame(columns=TRADES_CSV_COLUMNS).to_csv(trades, index=False)
+    peak_ws_gb = None
+    ladder_partial, hourly_partial, trades_partial = (os.path.join(out_dir, name) + PARTIAL
+                                                      for name in (LADDER_FILE, HOURLY_FILE, TRADES_FILE))
+    with (pq.ParquetWriter(ladder_partial, LADDER_SCHEMA) as ladder,
+          pq.ParquetWriter(hourly_partial, HOURLY_SCHEMA) as hourly,
+          open(trades_partial, "wb") as trades):
+        trades.write(pd.DataFrame(columns=TRADES_CSV_COLUMNS).to_csv(index=False).encode("utf-8"))
         for unit in results:
-            coin_totals = totals[unit.coin]
-            ladder.write(unit.ladder)
-            _add_ladder_totals(coin_totals, unit.ladder, first_leverage)
-            counts["ladder_rows"] += unit.ladder.num_rows
-            counts["not_run_rows"] += unit.ladder.num_rows - unit.ladder["not_run_reason"].null_count
-            for frame in unit.hourly:
-                hourly.write(_frame_table(frame))
-            for frame in unit.trades:
-                frame.to_csv(trades, header=False, index=False, columns=TRADES_CSV_COLUMNS)
-                counts["report_trades"] += len(frame)
-                for name in coin_totals["report_cell_trades"]:
-                    coin_totals["report_cell_trades"][name] += int(frame[name.removeprefix("n_")].sum())
-            del unit                     # dropped before the next result is asked for
-    return [ladder.partial, hourly.partial, trades_partial], counts
+            _append_parquet(ladder, _part_path(unit.parts, LADDER_FILE))
+            _append_parquet(hourly, _part_path(unit.parts, HOURLY_FILE))
+            with open(_part_path(unit.parts, TRADES_FILE), "rb") as part:
+                shutil.copyfileobj(part, trades)
+            for name in (LADDER_FILE, HOURLY_FILE, TRADES_FILE):
+                os.remove(_part_path(unit.parts, name))
+            _merge_row_totals(totals[unit.coin], unit.totals)
+            counts = {name: count + unit.counts[name] for name, count in counts.items()}
+            if unit.peak_ws_gb is not None:
+                peak_ws_gb = max(peak_ws_gb or 0.0, unit.peak_ws_gb)
+    return [ladder_partial, hourly_partial, trades_partial], counts, peak_ws_gb
 
 
 def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderConfig(), *, out_dir: str,
@@ -618,9 +727,13 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
     hourly.parquet / trades.csv: the report cells only (first tier, taker/taker, m 1, target 0; L0 target 0), per
     notional, with REPORT_KEY_COLUMNS. Rows are in unit order (coins as given, then r labels), whatever `workers`.
     workers: processes for the (coin, r label) units, default default_workers() (1 = in this process); the files
-    do not depend on it. Memory: each unit's results are written and dropped as they arrive, with at most
-    `workers` of them in flight. generated_at: summary.json's stamp (default: now, UTC).
+    do not depend on it. Memory: each worker writes its unit's rows to part files under out_dir/parts (removed when
+    the run completes, left for inspection when it fails) and returns only their totals; the parent appends the
+    parts row group by row group, with at most workers + 1 units in flight. summary.json's "resources" records the
+    run's wall time and the parent's and workers' peak working sets. generated_at: summary.json's stamp (default:
+    now, UTC).
     """
+    started_s = time.monotonic()
     generated_at = generated_at or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     if os.path.exists(os.path.join(out_dir, LADDER_FILE)):
         raise FileExistsError(f"{out_dir} already holds a report ({LADDER_FILE})")
@@ -647,6 +760,7 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
     del funding
 
     units = []        # one per coin and r label: independent, so they run in parallel processes
+    parts_dir = os.path.join(out_dir, PARTS_DIR)
     for coin in coins:
         executable = executable_by_coin[coin] if executable_by_coin else None
         overlap_start = executable_bars = None
@@ -659,27 +773,33 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
                             for leverage in config.leverages}
         for label, r in rates:
             units.append(_Unit(coin, label, r, funding_by_coin[coin], executable, executable_bars, coin_extremes,
-                               overlap_start, margins[coin], leverage_reasons, config))
+                               overlap_start, margins[coin], leverage_reasons, config,
+                               os.path.join(parts_dir, str(len(units)))))
     workers = min(workers or default_workers(), len(units))
     os.makedirs(os.path.join(out_dir, "frames"), exist_ok=True)
+    os.makedirs(parts_dir, exist_ok=True)
     totals = {coin: _coin_totals() for coin in coins}
     if workers > 1:
         with _single_threaded_blas_in_workers(), ProcessPoolExecutor(workers) as executor:
-            results = _ordered_results(executor, units, workers)      # the frames are written while they compute
+            # one more unit than workers: none idles while the parent appends a finished unit's parts
+            results = _ordered_results(executor, units, workers + 1)      # the frames are written while they compute
             partials = _write_frames(out_dir, config, rates, coins, funding_by_coin, executable_by_coin, totals)
-            unit_partials, counts = _write_units(out_dir, results, totals, config.leverages[0])
+            unit_partials, counts, worker_peak_ws_gb = _write_units(out_dir, results, totals)
     else:
         partials = _write_frames(out_dir, config, rates, coins, funding_by_coin, executable_by_coin, totals)
-        unit_partials, counts = _write_units(out_dir, map(_run_unit, units), totals, config.leverages[0])
+        unit_partials, counts, worker_peak_ws_gb = _write_units(out_dir, map(_run_unit, units), totals)
+    resources = {"wall_s": time.monotonic() - started_s, "parent_peak_ws_gb": _peak_ws_gb(),
+                 "worker_peak_ws_gb": worker_peak_ws_gb}
     result = LadderResult(
         out_dir=out_dir, funding_check=funding_check, regimes=funding_regimes(checked), extremes=extremes,
         basis=basis, margins=margins, coins=tuple(coins),
         start=format_utc(start_ms, "%Y-%m-%dT%H:%M:%SZ"), end=format_utc(end_ms, "%Y-%m-%dT%H:%M:%SZ"),
-        **counts, per_coin=totals)
+        **counts, per_coin=totals, resources=resources)
     _write_report_files(result, config, generated_at)
     # last: a run that fails anywhere before this leaves only .partial big files, and can be rerun into out_dir
     for partial in [*partials, *unit_partials]:
         os.replace(partial, partial.removesuffix(PARTIAL))
+    shutil.rmtree(parts_dir)                 # empty unless a failed earlier run into out_dir left parts behind
     return result
 
 
@@ -746,6 +866,9 @@ def _summary(result: LadderResult, config: LadderConfig, generated_at: str) -> d
             "decisions_lag_one_hour_except_no_lag_diagnostic": True,
         },
         "per_coin": per_coin,
+        "resources": {**result.resources, "note": "wall_s: run_ladder until the summary (with the candle fetch); "
+                      "peak working sets in GB: the parent process, and the largest of the processes that ran the "
+                      "units (the parent itself with workers 1)"},
         "disclaimer": DISCLAIMER,
     }
 
@@ -796,6 +919,7 @@ def add_arb_backtest_parser(subparsers) -> None:
     p.add_argument("--source", help="export folder to read funding and trades from (default: the database, read only)")
     p.add_argument("--out-dir", default="arb_output")
     p.add_argument("--workers", type=number(int, lo=1), default=None,
-                   help="processes for the (coin, r) units (default: half the logical CPUs; each ~0.35 GB at a year of "
-                        "hours, ~0.65 GB at 31k hours extrapolated; 1 = none)")
+                   help="processes for the (coin, r) units (default: half the logical CPUs; each peaks at ~0.35 GB "
+                        "at a year of hours, measured; every run records its peaks in summary.json resources; "
+                        "1 = none)")
     p.set_defaults(func=run_arb_backtest)

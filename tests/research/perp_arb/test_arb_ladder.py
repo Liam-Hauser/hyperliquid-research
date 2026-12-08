@@ -227,9 +227,12 @@ def test_report_folder_files(l1_result):
     for name in ("ladder.parquet", "trades.csv", "hourly.parquet", "funding_check.csv", "basis.csv", "summary.json",
                  "DISCLAIMER.txt", "frames/L1.parquet", "frames/daily_extremes.parquet"):
         assert (out / name).exists(), name
-    assert not list(out.rglob("*.partial"))
+    assert not list(out.rglob("*.partial")) and not (out / "parts").exists()
     summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
     assert {"config", "disclaimer", "fee_table_source_url", "hac_lags_rule"} <= set(summary)
+    resources = summary["resources"]
+    assert resources["wall_s"] > 0 and resources["parent_peak_ws_gb"] > 0.01
+    assert resources["worker_peak_ws_gb"] > 0.01                      # workers 1: the parent ran the unit
     coin = summary["per_coin"]["BTC"]
     assert coin["excluded_hours"] == {"n_missing": 0, "n_legacy": 0, "n_mismatch": 0}
     assert coin["report_cell_trades"] == {"n_closed_at_gap": 0, "n_open_at_end": 0}
@@ -254,6 +257,7 @@ def test_report_without_report_cells(funding_loads, tmp_path):
     result = run_report(tmp_path, ["BTC"], "2025-01-01", "2025-01-02", config, client=fake_client())
     assert result.trades.empty and "perp_side" in result.trades and "held" in result.hourly
     assert result.hourly.empty
+    assert pq.read_schema(tmp_path / "hourly.parquet").remove_metadata() == ladder.HOURLY_SCHEMA
     summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
     assert summary["per_coin"]["BTC"]["report_cell_trades"] == {"n_closed_at_gap": 0, "n_open_at_end": 0}
 
@@ -294,9 +298,9 @@ def test_failure_in_the_summary_leaves_no_final_named_file_and_allows_a_rerun(fu
     assert len(rerun.ladder) and not list(tmp_path.rglob("*.partial"))
 
 
-def test_pool_keeps_at_most_workers_unit_results_in_flight(funding_loads, monkeypatch, tmp_path):
+def test_pool_keeps_at_most_workers_plus_one_units_in_flight(funding_loads, monkeypatch, tmp_path):
     # threads stand in for processes so the patched unit runs; the first unit waits until the second has finished:
-    # by then only workers = 2 units may have been submitted (no finished results piling up behind a slow unit)
+    # by then only workers + 1 = 3 units may have been submitted (no finished units piling up behind a slow one)
     real_run_unit, submitted, seen_by_first = ladder._run_unit, [], []
     second_finished = threading.Event()
 
@@ -318,7 +322,7 @@ def test_pool_keeps_at_most_workers_unit_results_in_flight(funding_loads, monkey
     monkeypatch.setattr(ladder, "_run_unit", slow_first)
     config = dataclasses.replace(L1_CONFIG, rates_annual=tuple((f"r{k}", 0.876) for k in range(6)))
     result = run_report(tmp_path, ["BTC"], "2025-01-01", "2025-01-02", config, client=fake_client(), workers=2)
-    assert seen_by_first == [["r0", "r1"]] and submitted == [f"r{k}" for k in range(6)]
+    assert seen_by_first == [["r0", "r1", "r2"]] and submitted == [f"r{k}" for k in range(6)]
     assert list(dict.fromkeys(result.ladder["r_label"])) == [f"r{k}" for k in range(6)]
 
 
@@ -366,6 +370,7 @@ def test_interrupted_run_leaves_no_complete_looking_file(funding_loads, monkeypa
         run_ladder(["BTC"], "2025-01-01", "2025-01-02", L1_CONFIG, out_dir=str(tmp_path), client=fake_client())
     left = {path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*") if path.is_file()}
     assert left and all(name.endswith(".partial") for name in left), left
+    assert "parts/0.ladder.parquet.partial" in left              # the failed unit's part, kept for inspection
 
 
 def test_run_ladder_refuses_a_folder_that_holds_a_report(l1_result):
@@ -390,7 +395,7 @@ def golden_run(monkeypatch, out: Path, config=GOLDEN_CONFIG, workers=None) -> Si
     """300 synthetic hours across the 2025-06-01 split with one Phi-mismatch hour (3 regimes) and one missing hour;
     the full ladder (L0, L1, L2) on a reduced grid, written to `out` (run_report)."""
     n, start = 300, pd.Timestamp("2025-05-20", tz="UTC")
-    client = synthetic_btc_client(monkeypatch, n, start, mismatch_hour=150, missing_hour=200)
+    client = synthetic_btc_client(monkeypatch, n, start, mismatch_hours=[150], missing_hour=200)
     return run_report(out, ["BTC"], start, start + pd.Timedelta(hours=n), config, client=client, workers=workers)
 
 
@@ -486,6 +491,6 @@ def test_worker_processes_write_the_same_files(monkeypatch, tmp_path):
     for level in ("L0", "L1", "L2"):
         path = Path("frames") / f"{level}.parquet"
         pd.testing.assert_frame_equal(pd.read_parquet(pooled.out / path), pd.read_parquet(serial.out / path))
-    # one row group per (coin, r label) unit, in unit order
+    # small units: one row group each (row groups never span units), in unit order
     assert pq.ParquetFile(serial.out / "ladder.parquet").metadata.num_row_groups == 2
     assert list(dict.fromkeys(serial.ladder["r_label"])) == ["interest", "5%"]
