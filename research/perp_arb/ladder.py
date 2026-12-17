@@ -16,7 +16,7 @@ the big files are written as <name>.partial and renamed only when the run comple
                        duckdb ("SELECT ... FROM 'ladder.parquet' WHERE ..."), not the whole file into pandas
   trades.csv, hourly.parquet   the report cells' trades and hourly P&L rows
   frames/<level>.parquet, frames/daily_extremes.parquet   the exact inputs per grid point
-  funding_check.csv, basis.csv, summary.json, DISCLAIMER.txt
+  funding_check.csv, basis.csv, summary.json, DISCLAIMER.txt, aave_rate.csv (with the r label aave)
 """
 from __future__ import annotations
 
@@ -41,6 +41,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from research.cli_types import csv_list, number, utc_time
+from research.data.aave_rates import fetch_borrow_rates
 from research.data.hl_market_client import HyperliquidMarketClient
 from research.marketdata.procstats import peak_rss_mb
 from research.perp_arb.accounting import (
@@ -62,6 +63,9 @@ from research.perp_arb.strategy import ExitTargetAboveThreshold, StrategyParams,
 from research.timeutil import format_utc, parse_time
 
 LEVELS = ("L0", "L1", "L2")
+CONSTANT_RATES = (("interest", 0.1095), ("0%", 0.0), ("5%", 0.05), ("10%", 0.10), ("15%", 0.15))
+AAVE_LABEL = "aave"
+AAVE_RATE_FILE = "aave_rate.csv"
 BOOTSTRAP_PERIODS = ("full", "in_sample", "out_of_sample")
 REPORT_LEGS = "taker/taker"
 CELL_COLUMNS = ["level", "variant", "coin", "r_label", "tier", "legs", "threshold_multiple", "exit_target", "leverage",
@@ -115,8 +119,8 @@ BLOCK_LENGTH_RULE = "max(round(n^(1/3)), ceil(2 x mean hold hours)), at most n (
 @dataclass(frozen=True)
 class LadderConfig:
     levels: tuple[str, ...] = LEVELS
-    rates_annual: tuple[tuple[str, float], ...] = (("interest", 0.1095), ("0%", 0.0), ("5%", 0.05),
-                                                  ("10%", 0.10), ("15%", 0.15))
+    rates_annual: tuple[tuple[str, float], ...] = CONSTANT_RATES
+    aave: bool = False                          # adds the r label "aave" (daily Aave borrow rates, downloaded)
     rate_csv: str | None = None                 # adds an r label "csv"
     tiers: tuple[FeeTier, ...] = FEE_TIERS
     legs: tuple[str, ...] = tuple(LEG_COMBOS)
@@ -133,8 +137,8 @@ class LadderConfig:
             raise ValueError(f"levels must be a non-empty subset of {', '.join(LEVELS)}, got {self.levels}")
         if self.borrow_annual and not self.allow_short_spot:
             raise ValueError("borrow_annual applies only with allow_short_spot")
-        if not self.rates_annual and self.rate_csv is None:
-            raise ValueError("at least one r label is needed: rates_annual or rate_csv")
+        if not self.rates_annual and not self.aave and self.rate_csv is None:
+            raise ValueError("at least one r label is needed: rates_annual, aave or rate_csv")
         for half_spread_bp in self.assumed_half_spreads_bp:
             check_assumed_half_spread(half_spread_bp / 1e4)
 
@@ -511,6 +515,8 @@ def _peak_ws_gb() -> float | None:
 
 def _rates(config: LadderConfig) -> list[tuple[str, float | pd.Series]]:
     rates: list[tuple[str, float | pd.Series]] = list(config.rates_annual)
+    if config.aave:
+        rates.append((AAVE_LABEL, fetch_borrow_rates()["r_annual"]))
     if config.rate_csv is not None:
         rates.append(("csv", load_rate_csv(config.rate_csv)))
     return rates
@@ -777,6 +783,8 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
                                os.path.join(parts_dir, str(len(units)))))
     workers = min(workers or default_workers(), len(units))
     os.makedirs(os.path.join(out_dir, "frames"), exist_ok=True)
+    if config.aave:                          # the downloaded series, so the run can be repeated with --rate-csv
+        dict(rates)[AAVE_LABEL].to_csv(os.path.join(out_dir, AAVE_RATE_FILE))
     os.makedirs(parts_dir, exist_ok=True)
     totals = {coin: _coin_totals() for coin in coins}
     if workers > 1:
@@ -894,8 +902,9 @@ def run_arb_backtest(args) -> None:
     if args.start >= args.end:
         raise SystemExit("--start must be before --end")
     coins = list(dict.fromkeys([*args.coins, *(THIN_COINS if args.thin else ())]))
-    config = LadderConfig(levels=tuple(args.levels), rate_csv=args.rate_csv, allow_short_spot=args.allow_short_spot,
-                          borrow_annual=args.borrow_annual_pct / 100)
+    config = LadderConfig(levels=tuple(args.levels), rate_csv=args.rate_csv, aave=AAVE_LABEL in args.rates,
+                          rates_annual=tuple(rate for rate in CONSTANT_RATES if rate[0] in args.rates),
+                          allow_short_spot=args.allow_short_spot, borrow_annual=args.borrow_annual_pct / 100)
     generated_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = os.path.join(args.out_dir, generated_at)
     result = run_ladder(coins, args.start, args.end, config, out_dir=out_dir, source=args.source,
@@ -912,6 +921,10 @@ def add_arb_backtest_parser(subparsers) -> None:
     p.add_argument("--start", type=utc_time, required=True, help="inclusive start, UTC")
     p.add_argument("--end", type=utc_time, required=True, help="exclusive end, UTC")
     p.add_argument("--levels", type=csv_list(LEVELS, "levels"), default=list(LEVELS))
+    rate_labels = [label for label, _ in CONSTANT_RATES]
+    p.add_argument("--rates", type=csv_list([*rate_labels, AAVE_LABEL], "rates"), default=rate_labels,
+                   help=f"interest rates to run (default {','.join(rate_labels).replace('%', '%%')}); {AAVE_LABEL}: "
+                        "the daily mean Aave borrow rate of USDC, USDT and DAI (the paper's r), from DefiLlama")
     p.add_argument("--rate-csv", help="CSV with columns time, r_annual: adds the r label 'csv'")
     p.add_argument("--allow-short-spot", action="store_true", help="L2 may short spot (long perp), paying the borrow fee")
     p.add_argument("--borrow-annual-pct", type=number(float, lo=0), default=0.0,

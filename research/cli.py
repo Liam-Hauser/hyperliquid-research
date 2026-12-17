@@ -50,6 +50,7 @@ Export
   python -m research.cli export --run 17 --zip
 Arbitrage research
   python -m research.cli arb-backtest --start 2023-05-12 --end 2026-12-06
+  python -m research.cli arb-backtest --start 2023-05-12 --end 2026-12-06 --rates aave
   python -m research.cli arb-pairs
 Backup
   python -m research.cli backup --out E:\backups

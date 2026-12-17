@@ -174,6 +174,23 @@ def test_arb_backtest_parses():
     assert args.source is None and args.out_dir == "arb_output" and not args.allow_short_spot
 
 
+@pytest.mark.parametrize("flags, constants, aave", [
+    ([], ["interest", "0%", "5%", "10%", "15%"], False), (["--rates", "aave"], [], True),
+    (["--rates", "5%,aave"], ["5%"], True)])
+def test_arb_backtest_rates_select_the_r_labels(monkeypatch, tmp_path, flags, constants, aave):
+    configs = []
+    monkeypatch.setattr(ladder, "run_ladder", lambda coins, start, end, config, **kw: configs.append(config)
+                        or SimpleNamespace(ladder_rows=0, not_run_rows=0, report_trades=0))
+    main(["arb-backtest", "--start", "2025-01-01", "--end", "2025-02-01", "--out-dir", str(tmp_path), *flags])
+    assert [label for label, _ in configs[0].rates_annual] == constants and configs[0].aave is aave
+
+
+def test_arb_backtest_refuses_an_unknown_rate(capsys):
+    with pytest.raises(SystemExit):
+        build_arg_parser().parse_args(["arb-backtest", "--start", "2025-01-01", "--end", "2025-02-01", "--rates", "7%"])
+    assert "unsupported rates: 7%" in capsys.readouterr().err
+
+
 def test_arb_pairs_parses():
     assert build_arg_parser().parse_args(["arb-pairs", "--csv", "out.csv"]).csv == "out.csv"
     assert build_arg_parser().parse_args(["arb-pairs"]).csv is None

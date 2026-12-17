@@ -201,6 +201,18 @@ def test_rate_csv_label_and_values_reach_the_ladder(funding_loads, tmp_path):
     assert one_row(written, r_label="x", variant="decide_premium", period="full")["pnl_usd_1k"] == pytest.approx(0.1)
 
 
+def test_aave_label_runs_on_the_downloaded_rates(monkeypatch, funding_loads, tmp_path):
+    # the rate of test_rate_csv_label_and_values_reach_the_ladder, so the same trade and P&L
+    table = pd.DataFrame({"r_annual": [1.095]}, index=pd.DatetimeIndex(["2025-01-01"], tz="UTC", name="time"))
+    monkeypatch.setattr(ladder, "fetch_borrow_rates", lambda: table)
+    config = dataclasses.replace(L1_CONFIG, rates_annual=(), aave=True)
+    written = run_report(tmp_path / "out", ["BTC"], "2025-01-01", "2025-01-02", config, client=fake_client()).ladder
+    row = one_row(written, r_label="aave", variant="decide_premium", period="full")
+    assert set(written["r_label"]) == {"aave"} and row["pnl_usd_1k"] == pytest.approx(0.025)
+    saved = frames.load_rate_csv(tmp_path / "out" / ladder.AAVE_RATE_FILE)      # repeatable with --rate-csv
+    assert saved.tolist() == [1.095]
+
+
 def test_short_spot_allowed_at_l2_pays_the_borrow_fee(monkeypatch, tmp_path):
     # mirror of the one-trade case: delta = p - .0013 = [0, -.003, -.002, -.0005, .0001, 0] -> long perp / short spot
     # held at rows 2-4. Borrow 10.95 %/yr = .0001 per 8 h: 3 x -.0001/8 = -.0000375 per notional, -.000025 on capital
