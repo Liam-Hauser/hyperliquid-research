@@ -1,15 +1,97 @@
-# Hyperliquid_general
+# Hyperliquid research
 
-Market-making research on Hyperliquid. A collector records the exchange's block-level best bid/offer (BBO) and
-trades for native and HIP-3 perps and spot pairs, plus the oracle/mark/funding context of chosen perps and their
-hourly funding, into PostgreSQL/TimescaleDB; research code reads them back as pandas frames,
-from the database or from an export folder. The repo is read-only against Hyperliquid (public data, no key) and
-never places orders.
+[![tests](https://github.com/Liam-Hauser/hyperliquid-research/actions/workflows/tests.yml/badge.svg)](https://github.com/Liam-Hauser/hyperliquid-research/actions/workflows/tests.yml)
 
-Quick help in the terminal: `python -m research.cli` (cheat sheet), `python -m research.cli <command> -h` (all options).
-Agents: read [`CLAUDE.md`](CLAUDE.md) first.
+Market-microstructure data and research tooling for [Hyperliquid](https://hyperliquid.xyz), built as the groundwork
+for market-making research (GLFT-style optimal quoting). Python, pandas, PostgreSQL/TimescaleDB. Read-only against the
+exchange: public data, no keys, never places orders.
+
+## What is in here
+
+- **Block-level market-data collector** (`research/marketdata/`). Records every best bid/offer change and every trade of
+  up to 300 perps and spot pairs per process from Hyperliquid's websocket, plus the oracle/mark/funding context of chosen
+  perps and their settled hourly funding. Prices and sizes are stored as exact integers (1e-8 fixed point, parsed from
+  the exchange's decimal strings, never through float). Every connection is recorded, so gaps are explicit data rather
+  than silent holes. Built to run unattended for weeks: restarts continue the same campaign, a disk guard stops cleanly
+  before the disk fills, sleep is detected, and a terminal dashboard and a read-only status page show its state.
+- **Research read API** (`research/marketdata/data.py`). The same pandas frames from the database or from an exported
+  Parquet folder: `load_bbo`, `load_trades`, `load_asset_ctx`, `load_funding`, `load_coverage`, `load_gaps`,
+  `with_mid_before`.
+- **Perp-vs-spot arbitrage backtester** (`research/perp_arb/`). Asks whether the random-maturity arbitrage of He, Manela,
+  Ross and von Wachter, *Fundamentals of Perpetual Futures* (arXiv:2212.06888), is tradable on Hyperliquid. It re-derives
+  the no-arbitrage band for Hyperliquid's funding rule (the rule itself verified to 5e-11 against 30 days of published
+  funding) and reports every cell of a realism ladder: L0 paper-ideal, L1 with fees and fee tiers, L2 with hourly spot
+  and perp closes and an assumed spread (neither leg's order book is collected yet). Risk figures use long-run (autocorrelation-robust) variance and block-bootstrap intervals (`research/stats.py`).
+- **Cross-venue basis screener** (`research/basis/`). Tests for a weekend basis between perps on the same underlying
+  listed on different HIP-3 dexes, around the US weekly market closure, with a placebo window and bootstrap intervals.
+
+## Results so far
+
+**The perpetual-futures arbitrage pays on paper and is almost entirely eaten by taker fees.** Annual return at 1×
+leverage with the paper's interest rate (the daily Aave stablecoin borrow rate), for the predefined report cell of
+each level (lowest fee tier, taker on both legs, entry at the no-arbitrage band, exit at zero premium). No cell was
+picked after the fact: this is the cell the backtester reports for every coin. Data to 2026-12-06; out of sample from
+2025-06-01.
+
+| Level (trades in brackets) | BTC | ETH | SOL | HYPE | ZEC |
+| --- | --- | --- | --- | --- | --- |
+| L0 paper-ideal (no fees), full period | 4.57 % | 5.36 % | 8.06 %† | 12.19 % | 12.20 %† |
+| L1 with fees, full period | 0.68 % (8) | 0.22 % (5) | 1.67 % (9) | 2.37 % (38) | 2.55 %† (15) |
+| L1 with fees, out of sample | −0.07 % (1) | 0.00 % (1) | 0.51 % (1) | 0.54 % (6) | as full |
+| L2 trades in the last ~7 months, assumed half-spread 0–5 bp | 0 | 0 | 0 | 0–2 | 0–2 |
+
+L0 is in a position 86–100 % of hours with a Sharpe ratio of 6.8–10.0 (iid variance), but that is the paper's
+frictionless trade on an hourly average premium. Once a round trip costs taker fees, the premium leaves the
+no-arbitrage band only 5 to 38 times per coin over the whole period, and capital sits idle 82–98 % of the time.
+Full periods start 2023-05-12, except HYPE (2024-12)
+and ZEC (2025-10, so all of ZEC is out of sample). † returns conditional on survival: at least one trade's worst
+adverse move exceeded the perp leg's liquidation distance. Reproduce with the collected funding history in the
+database (`backfill-funding`) in about 30 min; the report folder holds all 11.8 M cells, leverages and rates:
+`python -m research.cli arb-backtest --start 2023-05-12 --end 2026-12-17 --rates interest,aave,0%,5%,10%,15%`.
+
+- **The collector has been collecting since November 2026** (one campaign of many runs, restarts included) on 210
+  perps under a $1M daily volume, storing about 32 GB in its first 13 days. In its acceptance test an abrupt websocket
+  drop was detected in 25 ms and the connection was back in 1.75 s; the 72 trades the exchange re-sent on reconnect
+  were deduplicated, and no row was left unattributed.
+- **Holding a cross-dex basis through the US weekend closure is not an edge, on hourly data (a negative result).**
+  The one pair with enough history (`mkts:US500` vs `xyz:SP500`, 12 weekends, Jul–Sep 2026) has a median net return of
+  −5.9 bps (95 % interval −16.5 to −0.5) and no excess over a Tuesday placebo (−1.0 bps, interval −13.7 to +2.9); all
+  90 entry/exit timings tested are negative. Run on 2026-09-26 from the public API:
+  `python -m research.cli screen --start 2026-03-02 --end 2026-09-26 --universe live` (the API keeps about 5,000 hourly
+  bars, so a later run covers a later window).
+- **The backtester's full default grid** (5 coins × ~31k hours, every ladder level, 9.85 M result rows) went from about
+  2 h on one core (and a 25 GB memory blow-up with two workers) to 9.8 min on two workers at 0.38 GB peak memory:
+  streaming columnar results to Parquet unit by unit bounded the memory, and profiling-driven passes (FFT
+  autocovariances, every leverage of a coin at once) cut the time.
+
+## Design
+
+Each component has a design document written before it was built:
+[collector](docs/superpowers/specs/2026-11-11-block-market-data-collector-design.md),
+[long unattended runs](docs/superpowers/specs/2026-11-12-long-unattended-runs-design.md),
+[oracle and funding collection](docs/superpowers/specs/2026-11-26-oracle-and-funding-collection-design.md),
+[arbitrage backtester](docs/superpowers/specs/2026-12-06-random-maturity-arb-backtester-design.md),
+[its performance work](docs/superpowers/specs/2026-12-07-arb-ladder-performance-design.md),
+[basis screener](docs/superpowers/specs/2026-09-25-basis-screener-design.md),
+[research platform](docs/superpowers/specs/2026-09-10-research-platform-design.md),
+[lean core refactor](docs/superpowers/specs/2026-11-13-lean-core-and-research-data-design.md).
+
+Principles that run through the code: exact integer prices and sizes, UTC epoch-millisecond times, and gaps as
+first-class data. Commands that write refuse the databases of other projects and the test database (a deny-list in
+`research/db.py`), and tests use only a disposable test database. Backtests are reproducible: golden runs are pinned
+in the tests. There are about 1,340 tests: unit tests, integration tests against a disposable database, and opt-in
+live-API and performance tests.
+
+This repository is a filtered mirror of a private working repository, generated by
+[`scripts/publish_public.py`](scripts/publish_public.py). Its history starts when the project became research-only,
+leaves out server-operations tooling and working notes, redacts a few machine details and drops session links from
+commit messages; the code and the commits are otherwise as written. Commits written with an AI coding assistant
+under my direction say so in a `Co-Authored-By` line.
 
 ## Quick start
+
+Quick help in the terminal: `python -m research.cli` (cheat sheet), `python -m research.cli <command> -h` (all options).
+The test suite needs no database: tests that need one skip without it.
 
 Commands assume the venv is active (`.venv\Scripts\activate`) and run from the repo root.
 
@@ -20,8 +102,9 @@ py -3.13 -m venv .venv
 .venv\Scripts\pip install -r requirements-dev.txt -c constraints.txt
 ```
 
-**2. Databases and `.env`.** The tables come from the Alembic chain of the sibling repository
-`market_making_hyperliquid`; this repo never creates or alters them. Create two databases and migrate each:
+**2. Databases and `.env`.** The tables come from the Alembic chain of a separate, private schema repository
+(`market_making_hyperliquid`; `research/marketdata/schema.py` mirrors it); this repo never creates or alters them.
+Create two databases and migrate each:
 
 ```
 createdb hl_general
@@ -83,7 +166,7 @@ Every example starts with `python -m research.cli`.
 | `inventory` | Per coin: rows, first/last time, gaps, hourly timeline | none | `inventory` |
 | `status-page` | Read-only web page of the same status file, for a phone (loopback or Tailscale address only) | `--host`, `--port` | `status-page --host 100.64.0.1` |
 | `export` | Writes a run, or a time range across runs, to Parquet + CSV | `--run N` or `--start`/`--end`; `--coins`; `--zip`; `--out` | `export --run 17 --zip` |
-| `arb-backtest` | Perp vs Hyperliquid spot arbitrage backtest: every cell of the realism ladder (L0 paper-ideal, L1 fees, L2 executable) to `arb_output/<UTC time>/`; reads only ([spec](docs/superpowers/specs/2026-12-06-random-maturity-arb-backtester-design.md)) | `--coins` (default BTC,ETH,SOL,HYPE,ZEC), `--thin`; `--start`, `--end`; `--levels`; `--rates aave` (the paper's interest rate) or `--rates 5%,10%`; `--rate-csv`; `--allow-short-spot --borrow-annual-pct`; `--source`; `--workers` | `arb-backtest --start 2023-05-12 --end 2026-12-06`<br>`arb-backtest --start 2023-05-12 --end 2026-12-06 --rates aave` |
+| `arb-backtest` | Perp vs Hyperliquid spot arbitrage backtest: every cell of the realism ladder (L0 paper-ideal, L1 fees, L2 hourly closes plus an assumed spread) to `arb_output/<UTC time>/`; reads only ([spec](docs/superpowers/specs/2026-12-06-random-maturity-arb-backtester-design.md)) | `--coins` (default BTC,ETH,SOL,HYPE,ZEC), `--thin`; `--start`, `--end`; `--levels`; `--rates aave` (the paper's interest rate) or `--rates 5%,10%`; `--rate-csv`; `--allow-short-spot --borrow-annual-pct`; `--source`; `--workers` | `arb-backtest --start 2023-05-12 --end 2026-12-06`<br>`arb-backtest --start 2023-05-12 --end 2026-12-06 --rates aave` |
 | `arb-pairs` | Every native perp vs Hyperliquid spot pair candidate (base token matches and spot mid within 1 % of the perp mid, flagged `within_band`; curated pairs are always listed, even outside the band) with both 24 h volumes, deviation, spot age and `in_curated`; non-USDC quotes are listed and marked in `quote`; reads only; promoting a candidate is an edit to `SPOT_PAIRS` | `--csv` | `arb-pairs` |
 | `backup` | Dumps the whole database to one file (works while a collector runs) | `--out DIR` (default `backups/`) | `backup --out E:\backups` |
 | `restore` | Loads a dump into an empty database | `--from FILE`; `--replace <database name>` | `restore --from E:\backups\hl_general_2026-11-22T1830Z.dump` |
@@ -159,9 +242,8 @@ Read these before estimating anything:
 
 ## Running unattended
 
-- `collect --until <time> --selection-file selection.csv` survives restarts; `scripts\collect_supervisor.ps1` restarts the collector after any exit until the end time, and `scripts\install_collector_task.ps1` starts it (and the status page) at boot.
-- Check health with `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\doctor.ps1` (one `PASS|WARN|FAIL` line per check).
-- Setting up the headless server (Tailscale, key-only SSH, PostgreSQL, sleep settings, scheduled tasks, exports, backups) is the step-by-step [`docs/collector-server-runbook.md`](docs/collector-server-runbook.md); extras in [`docs/collector-optional.md`](docs/collector-optional.md).
+- `collect --until <time> --selection-file selection.csv` survives restarts: a restart with the same flags continues the same campaign with the same coins.
+- The collection server's own tooling (a restart supervisor, a boot task, a health check and the setup runbook) is not part of this repository.
 
 ### Limits and exit codes
 
@@ -190,7 +272,7 @@ reload_jsonl("logs/unwritten_20261111T120000.jsonl", db.session_factory())
 **The laptop slept and the data has a hole.** The collector asks Windows not to sleep when idle, but closing the lid or
 pressing the sleep button still suspends it (Modern Standby laptops included), and the `powercfg` lid setting can silently
 fail to apply. Test it: close the lid for a minute, open it, and look in the newest `logs\collect_*.log` for
-`system was asleep or frozen for ...`. The hole is real; `load_gaps` shows it. Settings: runbook steps A5 and B10.
+`system was asleep or frozen for ...`. The hole is real; `load_gaps` shows it. Set the lid action to "do nothing".
 
 **There is a gap of about 2 seconds every 3 hours.** Hyperliquid closes the websocket about every 3 hours; the collector
 reconnects at once and records the gap and a new `seed` row. Expected, not an error.
@@ -211,7 +293,7 @@ already set in the shell, even an empty one, wins over `.env`: see what it point
 `Remove-Item Env:MARKET_DATA_DATABASE_URL` (PowerShell).
 
 **`invalid choice: 'backup'` (or `export`, `watch`, ...).** The checkout is older than the command. `python -m research.cli -h`
-lists what it has; update with `git pull`. On the collector server do not update during a campaign (runbook, Rule 7).
+lists what it has; update with `git pull`, but not on a server in the middle of a collection campaign.
 
 **Ctrl+C seems to hang.** On Windows it can take up to 60 s. Press it once and wait; a second press aborts a shutdown step
 and the run ends `error`.

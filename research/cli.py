@@ -55,8 +55,6 @@ Arbitrage research
 Backup
   python -m research.cli backup --out E:\backups
   python -m research.cli restore --from E:\backups\hl_general_2026-11-22T1830Z.dump
-Server
-  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\doctor.ps1
 
 `<command> -h` for all options. Research backtests: backfill, run, sweep, screen. Docs: README.md"""
 
