@@ -1,7 +1,8 @@
 """Read/write ORM mappings onto the market-data database's tables, which this
 repo does NOT own or migrate -- they come from market_making_hyperliquid's
 Alembic chain, applied once to `hl_general` / `hl_general_test` (see
-.env.example). Same precedent as `Asset` in research/data/schema.py, but on
+.env.example). Without that repository, alembic_marketdata/ builds the same
+tables in an empty database (tested equal). Same precedent as `Asset` in research/data/schema.py, but on
 its OWN declarative base (`MarketDataBase`): research.data.schema.Base's
 metadata must never see these tables, because tests/research/conftest.py
 deletes every row of every table on that Base and alembic_research

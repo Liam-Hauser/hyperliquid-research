@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
@@ -14,6 +15,7 @@ load_dotenv()
 
 DB_URL = "postgresql://u:p@localhost:5432/hl_general"   # CLI tests only: never connected to
 TEST_DB_NAME = "hl_general_test"
+SCRATCH_DB = "hl_general_test_restore"   # created and always dropped by scratch_url
 REQUIRED_TABLES = {
     "assets",
     "runs",
@@ -75,11 +77,10 @@ def md_engine():
     missing = REQUIRED_TABLES - set(inspect(engine).get_table_names())
     if missing:
         pytest.exit(
-            f"{TEST_DB_NAME} is missing {sorted(missing)}. Create it and run "
-            "market_making_hyperliquid's Alembic chain against it:\n"
+            f"{TEST_DB_NAME} is missing {sorted(missing)}. Create it and build the tables:\n"
             f"  createdb {TEST_DB_NAME}\n"
-            "  cd market_making_hyperliquid/python_src/database && "
-            'python -m alembic -x db_url="$MARKET_DATA_TEST_DATABASE_URL" upgrade head',
+            "  python -m alembic -c alembic_marketdata/alembic_marketdata.ini "
+            "-x db_url=$env:MARKET_DATA_TEST_DATABASE_URL upgrade head  (PowerShell)",
             returncode=1,
         )
 
@@ -154,3 +155,22 @@ def keyboard(monkeypatch):
         fake = types.SimpleNamespace(kbhit=lambda: bool(pending), getwch=lambda: pending.pop(0))
         monkeypatch.setitem(sys.modules, "msvcrt", fake)
     return feed
+
+
+@pytest.fixture
+def scratch_url(md_engine):
+    """A freshly created empty database on the same server; dropped afterwards. Skips when the role cannot create one."""
+    admin = create_engine(md_engine.url.set(database="postgres"), isolation_level="AUTOCOMMIT")
+    try:
+        with admin.connect() as conn:
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{SCRATCH_DB}" WITH (FORCE)'))
+            conn.execute(text(f'CREATE DATABASE "{SCRATCH_DB}"'))
+    except DBAPIError as exc:
+        admin.dispose()
+        pytest.skip(f"CREATE DATABASE is not permitted here: {exc.orig}")
+    try:
+        yield md_engine.url.set(database=SCRATCH_DB).render_as_string(hide_password=False)
+    finally:
+        with admin.connect() as conn:
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{SCRATCH_DB}" WITH (FORCE)'))
+        admin.dispose()

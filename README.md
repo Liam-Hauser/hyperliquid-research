@@ -102,19 +102,21 @@ py -3.13 -m venv .venv
 .venv\Scripts\pip install -r requirements-dev.txt -c constraints.txt
 ```
 
-**2. Databases and `.env`.** The tables come from the Alembic chain of a separate, private schema repository
-(`market_making_hyperliquid`; `research/marketdata/schema.py` mirrors it); this repo never creates or alters them.
-Create two databases and migrate each:
+**2. Databases and `.env`.** PostgreSQL with the TimescaleDB extension. Create two empty databases and build the
+market-data tables in each with this repo's baseline migration (`alembic_marketdata/`):
 
 ```
 createdb hl_general
 createdb hl_general_test
-cd <path-to>\market_making_hyperliquid\python_src\database
-python -m alembic -x db_url=<hl_general URL> upgrade head
-python -m alembic -x db_url=<hl_general_test URL> upgrade head
+python -m alembic -c alembic_marketdata/alembic_marketdata.ini -x db_url=<hl_general URL> upgrade head
+python -m alembic -c alembic_marketdata/alembic_marketdata.ini -x db_url=<hl_general_test URL> upgrade head
 ```
 
-Double every `%` in a percent-encoded password for `-x db_url=` only. Then `copy .env.example .env` and set
+The baseline equals the schema of a separate, private schema repository (`market_making_hyperliquid`), which the
+owner's own databases are migrated with; a test builds both and compares them object by object, and the baseline
+refuses a database that chain already manages.
+
+Then `copy .env.example .env` and set
 `MARKET_DATA_DATABASE_URL` (`hl_general`, the collection database) and `MARKET_DATA_TEST_DATABASE_URL`
 (`hl_general_test`, tests only: they delete every row of it). The collector refuses a missing URL and the
 other-system or test databases it must never touch.

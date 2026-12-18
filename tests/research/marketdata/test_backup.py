@@ -12,17 +12,16 @@ import pandas as pd
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.pool import NullPool
-from sqlalchemy.exc import DBAPIError
 
 from research.cli import main
 from research.db import session_factory
 from research.marketdata import backup
 from research.marketdata.backup import backup_database, find_pg_tool, restore_database
 from research.marketdata.data import load_bbo, load_gaps, load_trades
+from conftest import SCRATCH_DB
 from test_export import T0, _seed
 
 NOW = datetime(2026, 11, 22, 18, 30, 45, tzinfo=timezone.utc)
-SCRATCH_DB = "hl_general_test_restore"
 
 
 # -- find_pg_tool ---------------------------------------------------------------------------------------------
@@ -213,24 +212,6 @@ def test_the_cli_commands_take_their_arguments(monkeypatch, tmp_path, capsys):
 
 
 # -- the real thing: hl_general_test -> dump -> scratch database ------------------------------------------------
-
-@pytest.fixture
-def scratch_url(md_engine):
-    """A freshly created empty database on the same server; dropped afterwards. Skips when the role cannot create one."""
-    admin = create_engine(md_engine.url.set(database="postgres"), isolation_level="AUTOCOMMIT")
-    try:
-        with admin.connect() as conn:
-            conn.execute(text(f'DROP DATABASE IF EXISTS "{SCRATCH_DB}" WITH (FORCE)'))
-            conn.execute(text(f'CREATE DATABASE "{SCRATCH_DB}"'))
-    except DBAPIError as exc:
-        admin.dispose()
-        pytest.skip(f"CREATE DATABASE is not permitted here: {exc.orig}")
-    try:
-        yield md_engine.url.set(database=SCRATCH_DB).render_as_string(hide_password=False)
-    finally:
-        with admin.connect() as conn:
-            conn.execute(text(f'DROP DATABASE IF EXISTS "{SCRATCH_DB}" WITH (FORCE)'))
-        admin.dispose()
 
 
 def _frames(source):
