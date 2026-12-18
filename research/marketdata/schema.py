@@ -1,8 +1,7 @@
-"""Read/write ORM mappings onto the market-data database's tables, which this
-repo does NOT own or migrate -- they come from market_making_hyperliquid's
-Alembic chain, applied once to `hl_general` / `hl_general_test` (see
-.env.example). Without that repository, alembic_marketdata/ builds the same
-tables in an empty database (tested equal). Same precedent as `Asset` in research/data/schema.py, but on
+"""Read/write ORM mappings onto the market-data database's tables. The ORM never
+creates or migrates them: alembic_marketdata/ builds them in an empty database
+(see .env.example), tested equal to the owner's private schema repository
+(market_making_hyperliquid), whose chain migrates `hl_general` / `hl_general_test`. Same precedent as `Asset` in research/data/schema.py, but on
 its OWN declarative base (`MarketDataBase`): research.data.schema.Base's
 metadata must never see these tables, because tests/research/conftest.py
 deletes every row of every table on that Base and alembic_research
@@ -12,7 +11,7 @@ Columns, PKs and nullability mirror the sibling models in
 market_making_hyperliquid/python_src/database/models/ column-for-column;
 tests/research/marketdata/test_schema_matches_db.py reflects the live test
 database to catch drift. Enum columns map onto the existing native Postgres
-types with create_type=False (this repo never creates types) and plain
+types with create_type=False (the ORM never creates types) and plain
 string values.
 
 Prices/sizes are fixed-point integers; see research.marketdata.units.
