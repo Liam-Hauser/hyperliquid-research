@@ -102,7 +102,7 @@ def test_find_pg_tool_uses_the_path_tool_only_when_it_is_the_right_major(pg_inst
 # -- backup_database with recorded subprocess calls -----------------------------------------------------------
 
 FAKE_PASSWORD = "s3cr3t-Pa55"
-FAKE_URL = f"postgresql://backup_user:{FAKE_PASSWORD}@db.example.com:6543/hl_general"
+FAKE_URL = f"postgresql://backup_user:{FAKE_PASSWORD}@db.example.com:6543/hl_general?sslmode=require"
 FAKE_SIZE_BYTES = 10**6
 
 
@@ -152,14 +152,32 @@ def test_backup_writes_a_named_dump_checks_it_and_keeps_the_password_off_the_com
     list_argv, _ = tools.calls[1]
     assert "--format=custom" in dump_argv and "--no-owner" in dump_argv
     assert list_argv[1:3] == ["--list", str(tmp_path / "hl_general_2026-11-22T1830Z.dump.partial")]
-    assert dump_argv[dump_argv.index("--host") + 1] == "db.example.com"
-    assert dump_argv[dump_argv.index("--port") + 1] == "6543"
-    assert dump_argv[dump_argv.index("--username") + 1] == "backup_user"
-    assert dump_argv[dump_argv.index("--dbname") + 1] == "hl_general"
+    assert dump_argv[dump_argv.index("--dbname") + 1] == (
+        "postgresql://backup_user@db.example.com:6543/hl_general?sslmode=require")
     for argv, kwargs in tools.calls:
         assert "--no-password" in argv and kwargs["stdin"] == subprocess.DEVNULL and kwargs["timeout"] > 0
-        assert FAKE_PASSWORD not in " ".join(argv) and "postgresql://" not in " ".join(argv)
+        assert FAKE_PASSWORD not in " ".join(argv)
         assert kwargs["env"]["PGPASSWORD"] == FAKE_PASSWORD
+
+
+@pytest.mark.parametrize("url, dbname, password", [
+    ("postgresql+psycopg2://u@h/db?password=hunter2&sslmode=require", "postgresql://u@h/db?sslmode=require", "hunter2"),
+    ("postgresql://u:a+b@h/db?options=-c%20statement_timeout%3D5000",
+     "postgresql://u@h/db?options=-c%20statement_timeout%3D5000", "a+b"),
+    ("postgresql:///db", "postgresql:///db", None),
+])
+def test_the_tools_get_the_whole_url_but_the_password_only_in_the_environment(tools, tmp_path, monkeypatch, url, dbname,
+                                                                             password):
+    monkeypatch.delenv("PGPASSWORD", raising=False)
+    backup_database(url, tmp_path, now_utc=NOW)
+    argv, kwargs = tools.calls[0]
+    assert argv[argv.index("--dbname") + 1] == dbname and kwargs["env"].get("PGPASSWORD") == password
+
+
+def test_a_client_key_password_is_refused_not_shown(tools, tmp_path):
+    with pytest.raises(SystemExit, match="sslpassword") as exc:
+        backup_database("postgresql://u@h/db?sslpassword=hunter2", tmp_path, now_utc=NOW)
+    assert "hunter2" not in str(exc.value) and tools.calls == []
 
 
 def test_backup_never_overwrites_an_existing_dump(tools, tmp_path):
@@ -180,6 +198,17 @@ def test_a_failed_dump_or_unreadable_dump_leaves_no_file_behind(tools, tmp_path,
     assert list(tmp_path.iterdir()) == []
 
 
+def test_an_undeletable_partial_file_does_not_hide_the_real_error(tools, tmp_path, monkeypatch, capsys):
+    tools.fail["pg_dump"] = "boom: something broke"
+
+    def held(self, missing_ok=False):
+        raise PermissionError("used by another process")
+    monkeypatch.setattr(Path, "unlink", held)
+    with pytest.raises(SystemExit, match="something broke"):
+        backup_database(FAKE_URL, tmp_path, now_utc=NOW)
+    assert ".dump.partial" in capsys.readouterr().err
+
+
 def test_backup_refuses_when_the_drive_has_less_than_one_and_a_half_times_the_database(tools, tmp_path, monkeypatch):
     usage = namedtuple("usage", "total used free")
     monkeypatch.setattr(backup.shutil, "disk_usage", lambda path: usage(0, 0, int(FAKE_SIZE_BYTES * 1.49)))
@@ -192,9 +221,17 @@ def test_backup_refuses_when_the_drive_has_less_than_one_and_a_half_times_the_da
 
 # -- restore_database refusals --------------------------------------------------------------------------------
 
+@pytest.fixture
+def no_connection(monkeypatch):
+    def connect(*args, **kwargs):
+        raise AssertionError("connected before the checks")
+    monkeypatch.setattr(backup, "_server_major_and_size", connect)
+    monkeypatch.setattr(backup.db, "make_engine", connect)
+
+
 @pytest.mark.parametrize("name", ["mm_test", "mm_test_pytest", "research_test", "perp_pairs", "perp_pairs_test",
                                   "hl_general_test"])
-def test_restore_refuses_a_deny_listed_database_before_connecting(tools, tmp_path, name):
+def test_restore_refuses_a_deny_listed_database_before_connecting(tools, no_connection, tmp_path, name):
     dump = tmp_path / "x.dump"
     dump.write_bytes(b"dump")
     with pytest.raises(SystemExit, match="deny-list"):
@@ -202,7 +239,7 @@ def test_restore_refuses_a_deny_listed_database_before_connecting(tools, tmp_pat
     assert tools.calls == []
 
 
-def test_replace_must_name_the_target_database_before_anything_is_touched(tools, tmp_path):
+def test_replace_must_name_the_target_database_before_anything_is_touched(tools, no_connection, tmp_path):
     dump = tmp_path / "x.dump"
     dump.write_bytes(b"dump")
     with pytest.raises(SystemExit, match=r"--replace must name .*'hl_copy'.*'hl_general'"):
@@ -210,7 +247,7 @@ def test_replace_must_name_the_target_database_before_anything_is_touched(tools,
     assert tools.calls == []
 
 
-def test_restore_refuses_a_missing_dump_file(tools, tmp_path):
+def test_restore_refuses_a_missing_dump_file(tools, no_connection, tmp_path):
     with pytest.raises(SystemExit, match="no such file"):
         restore_database(tmp_path / "nope.dump", "postgresql://u:p@localhost:5432/hl_copy")
 
@@ -293,6 +330,27 @@ def test_replace_is_refused_while_another_connection_uses_the_target_and_drops_n
         blocker.close()
         blocker.engine.dispose()
     assert _runs_in(scratch_url) == 2
+
+
+def test_replace_notices_a_client_that_connects_just_after_the_first_look(md_session, test_url, scratch_url, tmp_path,
+                                                                          monkeypatch):
+    dump = _seeded_dump(md_session, test_url, tmp_path)
+    restore_database(dump, scratch_url)
+    look, clients = backup._refuse_if_in_use, []
+
+    def look_then_a_client_writes(conn, name):
+        look(conn, name)
+        if not clients:
+            clients.append(create_engine(scratch_url, poolclass=NullPool).connect())
+            clients[0].execute(text("INSERT INTO runs (kind, init_time) VALUES ('collector', 1)"))
+            clients[0].commit()
+    monkeypatch.setattr(backup, "_refuse_if_in_use", look_then_a_client_writes)
+    try:
+        with pytest.raises(SystemExit, match="1 other connections"):
+            restore_database(dump, scratch_url, replace=SCRATCH_DB)
+    finally:
+        clients[0].close()
+    assert _runs_in(scratch_url) == 3                                   # nothing was dropped
 
 
 def test_an_existing_but_empty_schema_is_not_dropped_without_replace(md_session, test_url, scratch_url, tmp_path):

@@ -33,6 +33,7 @@ import csv
 import functools
 import logging
 import os
+import time
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -287,21 +288,22 @@ class _Database:
         stables = _stable_map()
         return {n: stables.stable_of(n) for n in names}, stables.pair_of
 
-    def pair_quotes(self, pair: str, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray] | None:
-        """(time ms, mid) of the pair's bbo rows: the last one before ``lo``, then those in ``[lo, hi)``;
+    def pair_quotes(self, pair: str, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """(time ms, receive time ms, mid) of the pair's bbo rows: the last one before ``lo``, then those in ``[lo, hi)``;
         None if the pair was never collected."""
         pair_id = self.session.scalar(select(Asset.id).where(Asset.name == pair, Asset.asset_type == "spot"))
         if pair_id is None:
             return None
-        cols = ["server_time", "bid_px", "ask_px"]
-        last_before = (select(Bbo.server_time, Bbo.bid_px, Bbo.ask_px)
+        cols = ["server_time", "local_recv_time", "bid_px", "ask_px"]
+        last_before = (select(*(getattr(Bbo, c) for c in cols))
                        .where(Bbo.coin_id == pair_id, Bbo.server_time < lo)
                        .order_by(Bbo.server_time.desc(), Bbo.id.desc()).limit(1))
-        inside = (select(Bbo.server_time, Bbo.bid_px, Bbo.ask_px)
+        inside = (select(*(getattr(Bbo, c) for c in cols))
                   .where(Bbo.coin_id == pair_id, Bbo.server_time >= lo, Bbo.server_time < hi)
                   .order_by(Bbo.server_time, Bbo.id))
         quotes = [_read(self.session, q, cols) for q in (last_before, inside)]
         return (np.concatenate([_ints(q["server_time"]) for q in quotes]),
+                np.concatenate([_ints(q["local_recv_time"]) for q in quotes]),
                 np.concatenate([(_numpy(q["bid_px"]) + _numpy(q["ask_px"])) / 2 for q in quotes]))
 
     def intervals(self, names: list[str], lo: int, top: int) -> dict[tuple[str, str], list[tuple[int, int]]]:
@@ -318,7 +320,9 @@ class _Database:
 
 class _Folder:
     """An export folder: bbo.parquet, trades.parquet, asset_ctx.parquet, funding.parquet, coverage.csv, coins.csv
-    (older folders have no ``replay`` column, nor the ctx and funding files)."""
+    (older folders have no ``replay`` column, nor the ctx and funding files). Coins are known by name only, so a perp
+    and a spot asset of one name would be mixed (Hyperliquid's spot pairs are named "@230" or "PURR/USDC", never like a
+    perp). If the stablecoin lookup failed at export time, that column is blank: every ``stable`` is "?"."""
 
     def __init__(self, path: Path):
         if not (path / "coins.csv").is_file():
@@ -381,14 +385,14 @@ class _Folder:
         return ({n: cell[n].split("/")[-1] or "?" for n in names},
                 {c.split("/")[0]: coin for coin, c in cell.items() if "/" in c})
 
-    def pair_quotes(self, pair: str, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray] | None:
+    def pair_quotes(self, pair: str, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
         if pair not in self.coins:
             return None
-        got = self._table("bbo.parquet", [pair], 0, hi, ["server_time", "bid_px", "ask_px"])
+        got = self._table("bbo.parquet", [pair], 0, hi, ["server_time", "local_recv_time", "bid_px", "ask_px"])
         t = _ints(got["server_time"])
         mid = (_numpy(got["bid_px"]) + _numpy(got["ask_px"])) / 2
         keep = np.concatenate([np.flatnonzero(t < lo)[-1:], np.flatnonzero(t >= lo)])
-        return t[keep], mid[keep]
+        return t[keep], _ints(got["local_recv_time"])[keep], mid[keep]
 
     def intervals(self, names: list[str], lo: int, top: int) -> dict[tuple[str, str], list[tuple[int, int]]]:
         _unknown(names, self.coins)
@@ -409,7 +413,11 @@ def _default_factory() -> sessionmaker:
     return session_factory()
 
 
-@functools.cache      # a failure raises, so it is not cached: the next read tries the API again
+_STABLECOIN_RETRY_S = 60.0         # an unreachable API costs each try a timeout: one per minute, not one per read
+_stablecoin_lookup_failed_s: float | None = None        # time.monotonic() of the last failure
+
+
+@functools.cache      # a failure raises, so it is not cached
 def _loaded_stable_map() -> StableMap:
     from research.data.hl_market_client import default_client
     return load_stablecoins(default_client())
@@ -418,13 +426,20 @@ def _loaded_stable_map() -> StableMap:
 def _stable_map() -> StableMap:
     """Coin -> stablecoin, from the Hyperliquid API once per process. API unreachable: one WARNING and the
     map that needs no lookup (native perps and spot pairs in USDC; a HIP-3 dex is "?", so its ``usdc_rate``
-    is NaN, never guessed)."""
+    is NaN, never guessed), for ``_STABLECOIN_RETRY_S`` before the next try."""
+    global _stablecoin_lookup_failed_s
+    offline = StableMap({"": USDC}, {})
+    looked_up = _loaded_stable_map.cache_info().currsize > 0        # perhaps by another thread since the failure
+    if (not looked_up and _stablecoin_lookup_failed_s is not None
+            and time.monotonic() - _stablecoin_lookup_failed_s < _STABLECOIN_RETRY_S):
+        return offline
     try:
         return _loaded_stable_map()
     except Exception as exc:  # noqa: BLE001 - stored data stays readable offline
         logger.warning("could not look up the stablecoins (%s); HIP-3 coins get stable '?' and a NaN usdc_rate "
-                       "until the Hyperliquid API is reachable", exc)
-        return StableMap({"": USDC}, {})
+                       "until the Hyperliquid API is reachable (asked again after %g s)", exc, _STABLECOIN_RETRY_S)
+        _stablecoin_lookup_failed_s = time.monotonic()
+        return offline
 
 
 def _source(source) -> _Database | _Folder:
@@ -467,13 +482,11 @@ def _lookup(keys: np.ndarray, mapping: dict) -> pd.Series:
     return _objects(values[np.searchsorted(known, keys)] if len(known) else np.empty(0, dtype=object))
 
 
-def _interval_of(ms: np.ndarray, intervals: list[tuple[int, int]]) -> np.ndarray:
-    """For each time (epoch ms), the index of the merged, sorted ``[start, end)`` interval holding it; -1 if none."""
-    if not intervals:
-        return np.full(len(ms), -1)
-    starts, ends = (np.array(col, dtype="int64") for col in zip(*intervals, strict=True))
-    i = np.searchsorted(starts, ms, side="right") - 1
-    return np.where((i >= 0) & (ms < ends[np.maximum(i, 0)]), i, -1)
+def _covered_until(ms: np.ndarray, intervals: list[tuple[int, int]]) -> np.ndarray:
+    """For each time (epoch ms), the end of the last merged, sorted interval that starts at or before it; -1 if none."""
+    starts = [start for start, _ in intervals]
+    ends = np.array([-1, *(end for _, end in intervals)], dtype="int64")
+    return ends[np.searchsorted(starts, ms, side="right")]
 
 
 def _with_usdc_rate(src, df: pd.DataFrame, ms: np.ndarray, stables: set[str], pair_of: dict[str, str],
@@ -490,17 +503,17 @@ def _with_usdc_rate(src, df: pd.DataFrame, ms: np.ndarray, stables: set[str], pa
         quotes = None if pair is None or not len(rows) else src.pair_quotes(pair, lo, hi)
         if quotes is None:
             continue
-        pair_t, pair_mid = quotes
-        right = pd.DataFrame({"t": pair_t, "pair_t": pair_t, "rate": pair_mid})
+        pair_t, pair_recv, pair_mid = quotes
+        # A pair row counts until the end of the covered stretch it was received in: never a mid from before a pair
+        # gap. By receive time, as the coverage is on our clock: the starting book's exchange time is a bit earlier.
+        # (Our clock can also run behind the exchange's: then the exchange time is the better bound.)
+        right = pd.DataFrame({"t": pair_t, "pair_recv": np.maximum(pair_recv, pair_t), "rate": pair_mid})
         left = pd.DataFrame({"t": ms[rows], "row": rows}).sort_values("t", kind="stable")
         matched = pd.merge_asof(left, right, on="t", direction="backward", allow_exact_matches=True)
-        # The pair row must lie in the same covered stretch as the row: never a mid from before a pair gap.
         first = min(lo, int(pair_t[0])) if len(pair_t) else lo
         covered = src.intervals([pair], first, min(hi, now_ms())).get((pair, "bbo"), [])
-        at_row = _interval_of(matched["t"].to_numpy(), covered)
-        at_pair = _interval_of(matched["pair_t"].fillna(-1).to_numpy("int64"), covered)
-        same = (at_row >= 0) & (at_row == at_pair)
-        rate[matched["row"].to_numpy()] = np.where(same, matched["rate"].to_numpy(), np.nan)
+        known = matched["t"].to_numpy() < _covered_until(matched["pair_recv"].fillna(-1).to_numpy("int64"), covered)
+        rate[matched["row"].to_numpy()] = np.where(known, matched["rate"].to_numpy(), np.nan)
     return df.assign(usdc_rate=rate)
 
 
@@ -533,10 +546,11 @@ def load_bbo(coins: str | Sequence[str], start, end, *, source=None) -> pd.DataF
     ``usdc_rate``: the value of one unit of the row's stablecoin in USDC (``px * usdc_rate`` is the USDC
     price). 1.0 for USDC coins; otherwise the mid of the stablecoin/USDC spot pair from the last pair bbo row
     at or before the row's time (read over the range plus the pair's last row before it); NaN before the
-    pair's first row, where the row's time is in a gap of the pair's bbo coverage, when that pair row is from
-    before such a gap (after a re-subscribe, until the pair's next row), or when the pair was not collected
+    pair's first row, in a gap of the pair's bbo coverage and after it until the pair's next row, or when the
+    pair was not collected
     (never guessed). The coin -> stablecoin map comes from the Hyperliquid API, once per process; when the API is
-    unreachable a WARNING is logged and a HIP-3 coin's ``stable`` is "?" with a NaN ``usdc_rate``."""
+    unreachable a WARNING is logged and a HIP-3 coin's ``stable`` is "?" with a NaN ``usdc_rate``, also for the
+    reads in the minute after it (then the API is asked again)."""
     lo, hi = _range(start, end)
     names = _names(coins)
     with _source(source) as src:

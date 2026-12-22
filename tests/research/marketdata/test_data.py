@@ -373,11 +373,72 @@ def test_usdc_rate(md_session, md_session_factory):
     assert set(pairs["stable"]) == {"USDC"} and "usdc_rate" not in pairs
 
 
+def test_usdc_rate_counts_a_starting_quote_older_than_its_subscription(md_session, md_session_factory, tmp_path):
+    """The exchange stamps the starting book with its last block, up to a second before we subscribed."""
+    from research.marketdata.export import export_range
+    aaa, pair = _asset(md_session, "xyz:AAA", "hip3", 110_000), _asset(md_session, "@230", "spot", 10_230)
+    c = _conn(md_session, DAY, DAY + 10 * M)
+    _sub(md_session, c, aaa, DAY + 100)
+    _sub(md_session, c, pair, DAY + 100, unsub=DAY + 6 * M, channels=("bbo",))
+    md_session.add_all([_bbo(pair, c, DAY - 700, 1.0, 1.002, recv=DAY + 150), _bbo(aaa, c, DAY - 600, recv=DAY + 160),
+                        _bbo(aaa, c, DAY + 50, recv=DAY + 200), _bbo(aaa, c, DAY + 5 * M),
+                        _bbo(aaa, c, DAY + 6 * M)])              # the pair's coverage has just ended
+    md_session.commit()
+    for start, rates in ((DAY - H, [1.001] * 3 + [np.nan]), (DAY, [1.001] * 2 + [np.nan])):      # from DAY the quote is the row before
+        folder = tmp_path / str(start)
+        export_range(md_session_factory, start, DAY + 10 * M, folder, log_dir=tmp_path, stablecoins=FOLDER_STABLES)
+        for source in (md_session_factory, folder):
+            df = data.load_bbo("xyz:AAA", start, DAY + 10 * M, source=source)
+            np.testing.assert_allclose(df["usdc_rate"].to_numpy(), rates, err_msg=str(source))
+
+
+def _pair_and_coin(md_session, quote, coin_at: int, *, covered_until: int) -> None:
+    """A USDH coin and its pair, collected from DAY to ``covered_until``; ``quote``: the pair row's (time, receive time)."""
+    aaa, pair = _asset(md_session, "xyz:AAA", "hip3", 110_000), _asset(md_session, "@230", "spot", 10_230)
+    c = _conn(md_session, DAY, covered_until)
+    _sub(md_session, c, aaa, DAY)
+    _sub(md_session, c, pair, DAY, channels=("bbo",))
+    md_session.add_all([_bbo(pair, c, quote[0], 1.0, 1.002, recv=quote[1]), _bbo(aaa, c, coin_at)])
+    md_session.commit()
+
+
+@pytest.mark.parametrize("quote, coin_at, covered_until", [
+    ((DAY + M, DAY + M - 30), DAY + 2 * M, DAY + 10 * M),                 # our clock runs behind the exchange's
+    ((DAY + 89_950, DAY + 90_100), DAY + 90_020, DAY + 90_100),           # received as the last row of a crashed run
+])
+def test_usdc_rate_does_not_depend_on_the_window_or_the_source(md_session, md_session_factory, tmp_path, quote, coin_at,
+                                                               covered_until):
+    from research.marketdata.export import export_range
+    _pair_and_coin(md_session, quote, coin_at, covered_until=covered_until)
+    for start in (DAY, DAY + 90_000):
+        folder = tmp_path / str(start)
+        export_range(md_session_factory, start, DAY + 10 * M, folder, log_dir=tmp_path, stablecoins=FOLDER_STABLES)
+        for source in (md_session_factory, folder):
+            df = data.load_bbo("xyz:AAA", start, DAY + 10 * M, source=source)
+            np.testing.assert_allclose(df["usdc_rate"].to_numpy(), [1.001], err_msg=f"{start} {source}")
+
+
+def test_a_range_export_has_the_starting_book_of_a_connection_that_opens_just_after_it(md_session, md_session_factory,
+                                                                                       tmp_path):
+    from research.marketdata.export import export_range
+    btc = _asset(md_session, "BTC")
+    c1, c2 = _conn(md_session, DAY, DAY + 9 * M), _conn(md_session, DAY + 10 * M + 10, DAY + 20 * M)
+    for c, at in ((c1, DAY), (c2, DAY + 10 * M + 10)):
+        _sub(md_session, c, btc, at)
+    md_session.add_all([_bbo(btc, c1, DAY + 5), _bbo(btc, c1, DAY + 6), _bbo(btc, c2, DAY + 10 * M - 500, recv=DAY + 10 * M + 60)])
+    md_session.commit()
+    export_range(md_session_factory, DAY, DAY + 10 * M, tmp_path / "o", log_dir=tmp_path, stablecoins=FOLDER_STABLES)
+    frames = [data.load_bbo("BTC", DAY, DAY + 10 * M, source=s) for s in (md_session_factory, tmp_path / "o")]
+    pd.testing.assert_frame_equal(*frames)
+    assert frames[0]["seed"].tolist() == [True, False, True]
+
+
 def test_reads_work_offline_and_never_guess_an_unknown_stablecoin(md_session, md_session_factory, monkeypatch,
                                                                     caplog):
     import research.data.hl_market_client as hl_client
     _usdc_world(md_session)
     data._loaded_stable_map.cache_clear()
+    monkeypatch.setattr(data, "_stablecoin_lookup_failed_s", None)
     monkeypatch.setattr(data, "_stable_map", REAL_STABLE_MAP)
     outage = types.SimpleNamespace(spot_meta=lambda: (_ for _ in ()).throw(ConnectionError("no network")))
     monkeypatch.setattr(hl_client, "default_client", lambda: outage)
@@ -391,11 +452,20 @@ def test_reads_work_offline_and_never_guess_an_unknown_stablecoin(md_session, md
     assert bbo.loc[bbo["coin"] == "xyz:AAA", "usdc_rate"].isna().all()           # never 1.0 for an unknown
     assert data.load_trades("BTC", DAY, DAY + 30 * M, source=md_session_factory)["tid"].tolist() == [6]
 
+    assert len(caplog.records) == 1                 # the second read did not wait for the API again
+
     healthy = types.SimpleNamespace(
         spot_meta=lambda: {"tokens": [{"index": 0, "name": "USDC"}], "universe": []},
-        perp_dexs=lambda: [], meta=lambda dex: {})
-    monkeypatch.setattr(hl_client, "default_client", lambda: healthy)         # the outage was not cached
-    assert set(data.load_bbo("xyz:AAA", DAY, DAY + 30 * M, source=md_session_factory)["stable"]) == {"?"}
+        perp_dexs=lambda: [{"name": "xyz"}], meta=lambda dex: {})
+    asked = []
+    monkeypatch.setattr(hl_client, "default_client", lambda: asked.append(1) or healthy)
+    data.load_bbo("BTC", DAY, DAY + 30 * M, source=md_session_factory)
+    assert asked == []
+    monkeypatch.setattr(data, "_STABLECOIN_RETRY_S", 0)                       # later, it asks again
+    assert set(data.load_bbo("xyz:AAA", DAY, DAY + 30 * M, source=md_session_factory)["stable"]) == {"USDC"}
+    monkeypatch.setattr(data, "_STABLECOIN_RETRY_S", 1e9)                     # a failure in another thread, meanwhile
+    assert set(data.load_bbo("xyz:AAA", DAY, DAY + 30 * M, source=md_session_factory)["stable"]) == {"USDC"}
+    assert asked == [1] and len(caplog.records) == 1                          # looked up once, and used
     assert data._loaded_stable_map() is data._loaded_stable_map()
     data._loaded_stable_map.cache_clear()
 
@@ -529,7 +599,9 @@ def test_a_range_export_keeps_the_pairs_quote_in_force_at_its_start(md_session, 
     from research.marketdata.export import export_range
     _usdc_world(md_session)
     after_first_pair_row, after_pair_gap = DAY + 6 * M, DAY + 9 * M
+    covered_again_without_a_quote = DAY + 20 * M + 30_000
     for start, expected in ((after_first_pair_row, [0.999, np.nan, np.nan, 1.002]),
+                            (covered_again_without_a_quote, [np.nan, 1.002]),
                             (after_pair_gap, [np.nan, np.nan, 1.002])):   # no quote in force across a gap
         folder = tmp_path / f"from_{start}"
         export_range(md_session_factory, start, HI, folder, log_dir=tmp_path, stablecoins=FOLDER_STABLES)
@@ -537,10 +609,26 @@ def test_a_range_export_keeps_the_pairs_quote_in_force_at_its_start(md_session, 
             rows = data.load_bbo("xyz:AAA", start, HI, source=source)
             np.testing.assert_allclose(rows["usdc_rate"].to_numpy(), expected, err_msg=str(source))
         _assert_same_everywhere(md_session_factory, folder, windows=((start, HI),))
+    conn = md_session.scalar(select(Bbo.connection_id).where(Bbo.server_time == DAY + 5 * M)
+                             .join(Asset, Asset.id == Bbo.coin_id).where(Asset.name == "@230"))
+    # Only stablecoin pairs price anything, and one whose coverage ends at the start prices nothing after it.
+    other = _asset(md_session, "@7", "spot", 10_007)
+    _sub(md_session, conn, other, DAY, channels=("bbo",))
+    md_session.add(_bbo(other, conn, DAY + 5 * M))
+    md_session.commit()
+    export_range(md_session_factory, DAY + 8 * M, HI, tmp_path / f"from_{DAY + 8 * M}", log_dir=tmp_path,
+                 stablecoins=FOLDER_STABLES)
+
     def pair_row_times(start):
         rows = pd.read_parquet(tmp_path / f"from_{start}" / "bbo.parquet", filters=[("coin", "==", "@230")])
         return rows["server_time"].tolist()
     assert pair_row_times(after_first_pair_row) == [DAY + 5 * M, DAY + 21 * M]    # the row before the range, then its own
+    coverage = pd.read_csv(tmp_path / f"from_{after_first_pair_row}" / "coverage.csv").query("coin == '@230'")
+    assert coverage["start_ms"].tolist()[:2] == [DAY + 5 * M, after_first_pair_row]
+    assert coverage["end_ms"].tolist()[0] == after_first_pair_row            # up to the range, not into it
+    assert pair_row_times(DAY + 8 * M) == [DAY + 21 * M]
+    assert "@7" not in set(pd.read_parquet(tmp_path / f"from_{DAY + 8 * M}" / "bbo.parquet")["coin"])
+    assert pair_row_times(covered_again_without_a_quote) == [DAY + 21 * M]
     assert pair_row_times(after_pair_gap) == [DAY + 21 * M]                       # a gap since: nothing in force
 
 

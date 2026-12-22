@@ -15,10 +15,12 @@ nearest double). Times are epoch milliseconds, UTC. Rows are read in chunks, so 
 however large the run is. A run that is still collecting is exported as a snapshot: only rows with
 ``server_time`` before a fixed cutoff (``SNAPSHOT_LAG_MS`` before its newest stored row, see
 `_snapshot_cutoff`), so the rows it keeps writing during the export do not make a moving target.
+Everything is read from one snapshot of the database, so the files agree whatever a collector writes meanwhile.
 A range ``[start, end)`` takes the rows whose ``server_time`` lies in it from every
-connection of every run that overlaps it; ``coverage.csv`` is clipped to it, so the time between two
-runs shows up as a gap. The one addition: each spot pair also brings its last bbo row before the start and
-its coverage from there (see ``_quotes_in_force``), so ``usdc_rate`` reads the same as from the database.
+connection (also the trades in it that a later connection replayed);
+``coverage.csv`` is clipped to it, so the time between two runs shows up as a gap. The one addition: each
+stablecoin/USDC pair also brings its last bbo row before the start and its coverage from there (see
+``_quotes_in_force``), so ``usdc_rate`` reads the same as from the database.
 ``research.marketdata.data`` reads these folders back (``source=<folder>``).
 """
 
@@ -43,10 +45,10 @@ from research import db
 from research.cli_types import csv_list, utc_time
 from research.data.hl_market_client import default_client
 from research.marketdata.coins import dex_of, is_spot, kind_of
-from research.marketdata.coverage import RangeScope, gaps, merge_intervals, scope_range, scope_run, subscription_spans
-from research.marketdata.data import ARROW_TYPES, CHUNK_ROWS, column_chunks, database_replay, first_row_ids
+from research.marketdata.coverage import ACTIVE_WINDOW_MS, RangeScope, gaps, merge_intervals, scope_range, scope_run, subscription_spans
+from research.marketdata.data import ARROW_TYPES, CHUNK_ROWS, CLOCK_SLACK_MS, column_chunks, database_replay, first_row_ids
 from research.marketdata.parsers import CTX_VALUES
-from research.marketdata.schema import Asset, AssetCtx, Bbo, FundingRate, Trade
+from research.marketdata.schema import Asset, AssetCtx, Bbo, Connection, FundingRate, Trade
 from research.marketdata.stablecoins import StableMap, load_stablecoins
 from research.marketdata.units import SCALES
 from research.timeutil import format_utc, now_ms, parse_time
@@ -179,7 +181,7 @@ def export_run(session_factory, run_id: int, out_dir: str | Path, *, now_ms: int
 
 def export_range(session_factory, start_ms: int, end_ms: int, out_dir: str | Path, *,
                  now_ms: int | None = None, **kwargs) -> ExportSummary:
-    """Write every row with ``start_ms <= server_time < end_ms`` of every run overlapping that range.
+    """Write every row with ``start_ms <= server_time < end_ms`` of the coins collected in that range.
 
     Refused (ValueError) when ``end_ms <= start_ms``, when no connection overlaps the range, or when the range
     starts after the snapshot cutoff of a run still collecting (the end is clipped to that cutoff, for every
@@ -218,23 +220,29 @@ def _selection_volumes(scope: RangeScope, selection_file, log_dir) -> dict[str, 
 
 
 def _quotes_in_force(session, pair_ids: list[int], lo_ms: int, now_ms: int) -> tuple[list[int], list[tuple]]:
-    """What ``data.load_bbo`` needs of each spot pair (the stablecoin/USDC pairs that price non-USDC coins) to
+    """What ``data.load_bbo`` needs of each stablecoin/USDC pair (they price the non-USDC coins) to
     know its ``usdc_rate`` from the first row of a range: the id of the pair's last bbo row before ``lo_ms`` and
     the pair's coverage spans from that row to ``lo_ms``. Only when the pair was covered without a gap from
     that row to ``lo_ms``: otherwise the rate is unknown there (the database reads NaN too) and the pair's
     first row inside the range is the first to count."""
-    ids, spans = [], []
+    ids: list[int] = []
+    spans: list[tuple] = []
     for pair_id in pair_ids:
-        last = session.execute(select(Bbo.id, Bbo.server_time).where(Bbo.coin_id == pair_id, Bbo.server_time < lo_ms)
+        last = session.execute(select(Bbo.id, Bbo.server_time, Bbo.local_recv_time)
+                               .where(Bbo.coin_id == pair_id, Bbo.server_time < lo_ms)
                                .order_by(Bbo.server_time.desc(), Bbo.id.desc()).limit(1)).first()
         if last is None:
             continue
-        row_id, at = last
-        found = [s for s in subscription_spans(session, scope_range(session, at, lo_ms, now_ms), [pair_id], now_ms,
-                                               (at, lo_ms)) if s[1] == "bbo"]
-        if merge_intervals((s[3], s[4]) for s in found) == [(at, lo_ms)]:
+        # as in data._with_usdc_rate: it was in force at ``lo_ms`` if the coverage it was received in goes on past that
+        row_id, at, received = last
+        received = max(received, at)
+        past = max(lo_ms, received) + 1
+        found = [s for s in subscription_spans(session, scope_range(session, at, past, now_ms), [pair_id], now_ms,
+                                               (at, past)) if s[1] == "bbo"]
+        covered = merge_intervals((s[3], s[4]) for s in found)
+        if any(start <= received and end > lo_ms for start, end in covered):
             ids.append(row_id)
-            spans.extend(found)
+            spans.extend((*s[:3], s[3], min(s[4], lo_ms)) for s in found if s[3] < lo_ms)
     return ids, spans
 
 
@@ -244,6 +252,9 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
             stablecoins: StableMap | None = None, chunk_rows: int = CHUNK_ROWS, make_zip: bool = False,
             progress: Callable[[str], None] = lambda _msg: None) -> ExportSummary:
     with session_factory() as session:
+        # One snapshot of the database for everything read below: whatever a collector writes meanwhile, also one
+        # that stalled so long that its run counts as crashed, the files and the coverage agree.
+        session.connection(execution_options={"isolation_level": "REPEATABLE READ", "postgresql_readonly": True})
         scope = scope_fn(session)
         runs, conns = scope.runs, scope.conns
         cutoff_ms = _snapshot_cutoff(scope, window)
@@ -256,57 +267,63 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
         assets = {a.id: (a.name, a.sz_decimals) for a in session.execute(
             select(Asset.id, Asset.name, Asset.sz_decimals)
             .where(Asset.id.in_(list(by_coin) or [-1])).order_by(Asset.name))}
-    out.mkdir(parents=True, exist_ok=True)
-    lo_ms, hi_ms = window or (None, cutoff_ms)
-    label = f"run {next(iter(runs))}" if window is None else f"runs {', '.join(map(str, runs))} in the range"
+        out.mkdir(parents=True, exist_ok=True)
+        lo_ms, hi_ms = window or (None, cutoff_ms)
+        label = f"run {next(iter(runs))}" if window is None else f"runs {', '.join(map(str, runs))} in the range"
 
-    if coins is not None:
-        wanted = set(coins)
-        missing = wanted - {a[0] for a in assets.values()}
-        if missing:
-            raise ValueError(f"not in {label}: {', '.join(sorted(missing))}")
-        assets = {k: v for k, v in assets.items() if v[0] in wanted}
-    coin_ids = list(assets)
-    conn_ids = list(conns)
-    name_of = {k: v[0] for k, v in assets.items()}
+        if coins is not None:
+            wanted = set(coins)
+            missing = wanted - {a[0] for a in assets.values()}
+            if missing:
+                raise ValueError(f"not in {label}: {', '.join(sorted(missing))}")
+            assets = {k: v for k, v in assets.items() if v[0] in wanted}
+        coin_ids = list(assets)
+        conn_ids = list(conns)
+        name_of = {k: v[0] for k, v in assets.items()}
+        # A range takes every row in it, whatever its connection: one that started after the range can have replayed
+        # trades from inside it, and its starting book can carry a slightly earlier exchange time.
+        seeding_conn_ids = conn_ids if window is None else [*conn_ids, *session.scalars(
+            select(Connection.id).where(Connection.init_time >= window[1], Connection.id.not_in(conn_ids),
+                                        Connection.init_time < window[1] + CLOCK_SLACK_MS))]
 
-    def in_range(col, lo, hi) -> list:
-        return [*([col >= lo] if lo is not None else []), *([col < hi] if hi is not None else [])]
-    first_run = next(iter(runs.values()))
-    funding_span = clip or (first_run.init_time, scope.run_end[first_run.id])
-    quote_ids: list[int] = []
-    quote_spans: list[tuple] = []
-    if lo_ms is not None:
-        with session_factory() as session:
+        def in_range(col, lo, hi) -> list:
+            return [*([col >= lo] if lo is not None else []), *([col < hi] if hi is not None else [])]
+        first_run = next(iter(runs.values()))
+        funding_span = clip or (first_run.init_time, scope.run_end[first_run.id])
+        quote_ids: list[int] = []
+        quote_spans: list[tuple] = []
+        if lo_ms is not None:
+            pairs = set(stablecoins.pair_of.values()) if stablecoins is not None else set()
             quote_ids, quote_spans = _quotes_in_force(
-                session, [i for i, (name, _szd) in assets.items() if is_spot(name)], lo_ms, now_ms)
+                session, [i for i, (name, _szd) in assets.items() if name in pairs], lo_ms, now_ms)
 
-    # -- coverage.csv ----------------------------------------------------------------------------
-    with open(out / "coverage.csv", "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(["coin", "channel", "connection_id", "start_ms", "end_ms", "start_utc", "end_utc"])
-        for coin_id, (name, _szd) in assets.items():
-            spans = [*(s for s in quote_spans if s[0] == coin_id), *by_coin[coin_id]]
-            for _coin, channel, conn_id, begin, end in spans:
-                w.writerow([name, channel, conn_id, begin, end, _utc(begin), _utc(end)])
+        # -- coverage.csv ----------------------------------------------------------------------------
+        with open(out / "coverage.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["coin", "channel", "connection_id", "start_ms", "end_ms", "start_utc", "end_utc"])
+            for coin_id, (name, _szd) in assets.items():
+                spans = [*(s for s in quote_spans if s[0] == coin_id), *by_coin[coin_id]]
+                for _coin, channel, conn_id, begin, end in spans:
+                    w.writerow([name, channel, conn_id, begin, end, _utc(begin), _utc(end)])
 
-    counts: dict[str, dict[str, int]] = {t.name: {} for t in _TABLES}
-    bounds: dict[str, list[int]] = {}
-    ids = np.array(sorted(name_of), dtype="int64")
-    names = pa.array([name_of[i] for i in ids.tolist()], pa.string())
-    with session_factory() as session:
+        counts: dict[str, dict[str, int]] = {t.name: {} for t in _TABLES}
+        bounds: dict[str, list[int]] = {}
+        ids = np.array(sorted(name_of), dtype="int64")
+        names = pa.array([name_of[i] for i in ids.tolist()], pa.string())
         for table in _TABLES:
             read = ["coin_id", *table.extra, *table.columns]
             model = table.model
             observed = "connection_id" in table.columns         # received by the collector, so it has gaps
             if observed:
-                wanted_rows = and_(model.connection_id.in_(conn_ids or [-1]), model.coin_id.in_(coin_ids or [-1]),
+                wanted_rows = and_(model.coin_id.in_(coin_ids or [-1]),
                                    *in_range(getattr(model, table.time), lo_ms, hi_ms))
+                if window is None:
+                    wanted_rows = and_(wanted_rows, model.connection_id.in_(conn_ids or [-1]))
             else:
                 wanted_rows = and_(model.coin_id.in_(coin_ids or [-1]),
                                    *in_range(getattr(model, table.time), *funding_span))
             if table.flag == "is_snapshot":     # the first row of each (connection, coin) is its starting state
-                seed_ids = first_row_ids(session, table.name, conn_ids, coin_ids, hi_ms)
+                seed_ids = first_row_ids(session, table.name, seeding_conn_ids, coin_ids, hi_ms)
                 seeds = np.fromiter(seed_ids, "int64", len(seed_ids))
                 flag = partial(_is_seed, seeds)
             elif table.flag == "replay":
@@ -458,7 +475,8 @@ def _readme(scope: RangeScope, window: tuple[int, int] | None, s: ExportSummary)
             notes += ("\n\nThe collector was restarted between runs: the time between one run's end and the "
                       "next run's start is a **gap** (see `coverage.csv`; `gaps` in `coins.csv` counts it).")
     for run_id in (i for i in scope.runs if i in scope.derived):
-        notes += (f"\n\nRun {run_id} was not closed (the collector process ended abruptly); its end "
+        notes += (f"\n\nRun {run_id} was not closed: the collector process ended abruptly, or had stored nothing for "
+                  f"{ACTIVE_WINDOW_MS // 60_000} minutes when this was exported. Its end "
                   f"({_utc(scope.run_end[run_id])} UTC) is derived from its last stored row.")
     if s.cutoff_ms is not None:
         notes += (f"\n\nThis export is a snapshot: run {s.live_run_id} was still collecting, so the rows of every "
@@ -467,7 +485,7 @@ def _readme(scope: RangeScope, window: tuple[int, int] | None, s: ExportSummary)
     if window is not None:
         notes += ("\n\nThe range can start in the middle of a connection: such a connection has no starting-book "
                   "(`is_snapshot`) row, because its snapshot was taken before the range began."
-                  "\n\nFor each spot pair (e.g. `@230`, USDH/USDC) that was collected without a gap up to the "
+                  "\n\nFor each stablecoin/USDC pair (e.g. `@230`, USDH/USDC) that was collected without a gap up to the "
                   "start, `bbo.parquet` also holds the pair's last row before the start (the pair's quote in force "
                   "at the start) and `coverage.csv` its coverage from that row, so a non-USDC coin's `usdc_rate` is "
                   "known from its first row. That row counts in `bbo_rows` and `first_utc` of the pair.")

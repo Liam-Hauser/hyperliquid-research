@@ -55,7 +55,7 @@ def last_activity(session: Session, conns: list[Connection], now_ms: int, *,
     deadline = monotonic() + budget_s
     last: dict[int, int] = {}
     cut_short = 0
-    for conn in conns:
+    for conn in sorted(conns, key=lambda c: c.init_time, reverse=True):     # newest first: the budget cannot starve a live one
         latest = conn.init_time
         try:
             if monotonic() >= deadline:

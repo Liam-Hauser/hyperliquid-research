@@ -59,6 +59,8 @@ def _seed(s, *, ended=True):
             bid_px=160 * PX, bid_sz=PX, bid_n=1, ask_px=161 * PX, ask_sz=PX, ask_n=1),
         Bbo(coin_id=other.id, connection_id=c_old.id, server_time=T0 - 50, local_recv_time=T0 - 50,
             bid_px=PX, bid_sz=PX, bid_n=1, ask_px=PX, ask_sz=PX, ask_n=1),       # other run: excluded
+        Trade(coin_id=w.id, connection_id=c_old.id, tid=1, server_time=T0 - 60, local_recv_time=T0 - 59,
+              side="B", px=PX, sz=PX),                                            # other run: excluded
         Trade(coin_id=w.id, connection_id=c1.id, tid=7, server_time=T0 + 30, local_recv_time=T0 + 31,
               side="A", px=207 * PX // 10_000, sz=15 * PX // 10, hash="0xh", buyer="0xb", seller="0xs",
               mid_at_recv=2075 * PX // 100_000, best_bid_at_recv=207 * PX // 10_000,
@@ -655,3 +657,39 @@ def test_a_crashed_runs_coin_that_stored_nothing_exports_with_zero_gaps(md_sessi
     with open(tmp_path / "o" / "coins.csv", encoding="utf-8") as f:
         (coin,) = list(csv.DictReader(f))
     assert coin["coin"] == "W" and coin["gaps"] == "0" and coin["covered_minutes"] == "0.0"
+
+
+def test_an_export_reads_one_moment_whatever_a_stalled_collector_writes_meanwhile(md_session, md_session_factory,
+                                                                                  tmp_path):
+    """A live run whose newest row is old counts as crashed, so no cutoff protects the export."""
+    run_id = _seed(md_session, ended=False)
+    w, conn = md_session.execute(select(Bbo.coin_id, Bbo.connection_id).order_by(Bbo.server_time.desc())).first()
+    wrote = []
+
+    def collector_catches_up(message):
+        if message.startswith("bbo") and not wrote:              # bbo.parquet is read, trades.parquet is not yet
+            wrote.append(message)
+            with md_session_factory() as s:
+                s.add(Trade(coin_id=w, connection_id=conn, tid=99, server_time=T0 + 590_000,
+                            local_recv_time=T0 + 590_001, side="A", px=PX, sz=PX))
+                s.commit()
+
+    now = T0 + 600_000 + 10 * 60_000
+    kwargs = dict(log_dir=tmp_path, now_ms=now)
+    during = export_run(md_session_factory, run_id, tmp_path / "a", progress=collector_catches_up, **kwargs)
+    assert wrote and during.cutoff_ms is None and during.unclosed_run_ids == [run_id]
+    assert during.trade_rows == 2
+    assert "had stored nothing for 5 minutes" in (tmp_path / "a" / "README.md").read_text(encoding="utf-8")
+    assert export_run(md_session_factory, run_id, tmp_path / "b", **kwargs).trade_rows == 3
+
+
+def test_a_range_has_the_trades_in_it_that_a_later_connection_replayed(md_session, md_session_factory, tmp_path):
+    _seed_campaign(md_session)
+    w = md_session.scalar(select(Asset.id).where(Asset.name == "W"))
+    later = md_session.scalar(select(Connection.id).where(Connection.init_time == RUN_C_AT))
+    md_session.add(Trade(coin_id=w, connection_id=later, tid=77, server_time=END - 10, local_recv_time=RUN_C_AT + 1,
+                         side="B", px=PX, sz=PX))
+    md_session.commit()
+    summary = export_range(md_session_factory, START, END, tmp_path / "o", log_dir=tmp_path)
+    rows = {r["tid"]: r["replay"] for r in pq.read_table(tmp_path / "o" / "trades.parquet").to_pylist()}
+    assert set(rows) == {1, 2, 5, 77} and rows[77] is True and len(summary.run_ids) == 2

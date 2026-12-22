@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,6 +20,7 @@ from pathlib import Path
 
 from sqlalchemy import text
 from sqlalchemy.engine import URL, make_url
+from sqlalchemy.engine import Connection as SqlConnection
 from sqlalchemy.pool import NullPool
 
 from research import db
@@ -96,16 +98,28 @@ def _server_major_and_size(url: str) -> tuple[int, int]:
 
 
 def _connection_args(parsed: URL) -> list[str]:
-    flags = (("--host", parsed.host), ("--port", parsed.port), ("--username", parsed.username))
-    return [part for flag, value in flags if value for part in (flag, str(value))] + ["--no-password"]
+    """The database as the tools take it: the whole URL, so ``sslmode`` and other parameters count here too, but
+    without the password (``_run_tool`` passes that in the environment)."""
+    if "sslpassword" in parsed.query:
+        raise SystemExit("the database URL has an sslpassword, which the PostgreSQL tools only take on their command "
+                         "line, where every user of this machine can read it; use a client key without a password")
+    url = URL.create("postgresql", parsed.username, host=parsed.host, port=parsed.port, database=parsed.database,
+                     query=parsed.query)       # URL.set(password=None) would keep the password
+    address, question_mark, query = url.difference_update_query(["password"]).render_as_string().partition("?")
+    return ["--dbname", address + question_mark + query.replace("+", "%20"), "--no-password"]   # libpq keeps a "+"
+
+
+def _password(parsed: URL) -> str | None:
+    in_query = parsed.query.get("password")
+    return in_query if isinstance(in_query, str) else parsed.password
 
 
 def _run_tool(argv: list, parsed: URL, timeout_s: int) -> str:
     """Run one PostgreSQL tool and return its stdout; SystemExit with its own error text if it fails or hangs."""
     tool = Path(argv[0]).stem
     env = {**os.environ, "PGCONNECT_TIMEOUT": "10"}
-    if parsed.password:
-        env["PGPASSWORD"] = parsed.password
+    if password := _password(parsed):
+        env["PGPASSWORD"] = password
     try:
         done = subprocess.run([str(a) for a in argv], env=env, stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, timeout=timeout_s)
@@ -134,16 +148,28 @@ def backup_database(url: str, out_dir: Path, *, now_utc: datetime) -> BackupResu
     partial = final.with_name(final.name + ".partial")
     started = time.monotonic()
     try:
-        _run_tool([pg_dump, "--format=custom", "--no-owner", "--file", partial, *_connection_args(parsed),
-                   "--dbname", parsed.database], parsed, TOOL_TIMEOUT_S)
+        _run_tool([pg_dump, "--format=custom", "--no-owner", "--file", partial, *_connection_args(parsed)],
+                  parsed, TOOL_TIMEOUT_S)
         contents = _run_tool([pg_restore, "--list", partial, "--no-password"], parsed, LIST_TIMEOUT_S)
         os.replace(partial, final)
     except BaseException:
-        partial.unlink(missing_ok=True)
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError as exc:      # Windows: a tool that was just stopped can still hold it; keep the real error
+            print(f"could not delete the unfinished {partial} ({exc}); delete it by hand", file=sys.stderr)
         raise
     written_by = re.search(r"Dumped by pg_dump version: (\d+)", contents)
     return BackupResult(final, final.stat().st_size, time.monotonic() - started,
                         int(written_by.group(1)) if written_by else None)
+
+
+def _refuse_if_in_use(conn: SqlConnection, name: str) -> None:
+    conn.execute(text("SELECT pg_stat_clear_snapshot()"))      # else a second look repeats the first answer
+    # client backends only: TimescaleDB's own background workers are always connected to its database
+    others = conn.execute(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                               "AND pid <> pg_backend_pid() AND backend_type = 'client backend'")).scalar()
+    if others:
+        raise SystemExit(f"{others} other connections to {name}; stop the collector and anything else using it first")
 
 
 def restore_database(dump: Path, url: str, *, replace: str | None = None) -> None:
@@ -170,14 +196,15 @@ def restore_database(dump: Path, url: str, *, replace: str | None = None) -> Non
             if has_schema and replace is None:
                 raise SystemExit(f"database {name!r} already has the market-data schema (a runs table); restoring "
                                  f"would mix two databases. To wipe it first: --replace {name}")
-            # client backends only: TimescaleDB's own background workers are always connected to its database
-            others = conn.execute(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
-                                       "AND pid <> pg_backend_pid() AND backend_type = 'client backend'")).scalar()
-            if replace is not None and others:
-                raise SystemExit(f"{others} other connections to {name}; stop the collector and anything else "
-                                 "using it first")
-        if replace is not None and has_schema:
-            with engine.begin() as conn:
+            if replace is not None:
+                _refuse_if_in_use(conn, name)
+            if has_schema:
+                # Whoever connects from here on cannot write any more, and whoever did just before is seen.
+                tables = conn.execute(text("SELECT string_agg(format('public.%I', tablename), ', ') FROM pg_tables "
+                                           "WHERE schemaname = 'public'")).scalar()
+                conn.execute(text("SET LOCAL lock_timeout = '30s'"))
+                conn.execute(text(f"LOCK TABLE {tables} IN ACCESS EXCLUSIVE MODE"))
+                _refuse_if_in_use(conn, name)
                 conn.execute(text("DROP EXTENSION IF EXISTS timescaledb CASCADE"))
                 conn.execute(text("DROP SCHEMA public CASCADE"))
                 conn.execute(text("CREATE SCHEMA public"))
@@ -185,7 +212,7 @@ def restore_database(dump: Path, url: str, *, replace: str | None = None) -> Non
             conn.execute(text("CREATE EXTENSION IF NOT EXISTS timescaledb"))
             conn.execute(text("SELECT timescaledb_pre_restore()"))
         try:
-            _run_tool([pg_restore, "--no-owner", *_connection_args(parsed), "--dbname", name, dump], parsed,
+            _run_tool([pg_restore, "--no-owner", *_connection_args(parsed), dump], parsed,
                       TOOL_TIMEOUT_S)
         finally:
             with engine.begin() as conn:

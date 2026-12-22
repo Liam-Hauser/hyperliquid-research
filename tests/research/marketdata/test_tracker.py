@@ -297,8 +297,8 @@ def test_last_activity_has_a_total_time_budget(caplog):
     conns = [_conn(1, 1_000_000), _conn(2, 2_000_000), _conn(3, 3_000_000)]
     with caplog.at_level(logging.WARNING, logger="research.marketdata.coverage"):
         got = cov.last_activity(session, conns, now_ms=99_000_000, budget_s=60.0, monotonic=lambda: clock[0])
-    assert got[1] == 1_000_600                      # fully looked up within the budget
-    assert got[3] == 3_000_000                      # budget spent: its own init_time
+    assert got[3] == 3_000_600                      # the newest, fully looked up within the budget
+    assert got[1] == 1_000_000                      # budget spent: its own init_time
     assert 2_000_000 <= got[2] <= 2_000_600         # cut short: what was found so far, never below init
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1 and "60 s" in warnings[0] and "init_time" in warnings[0]
