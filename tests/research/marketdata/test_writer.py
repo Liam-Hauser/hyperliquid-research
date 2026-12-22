@@ -632,6 +632,20 @@ def test_cap_and_stop_timeout_spill_each_row_once(tmp_path, patch_writer):
         release.set()
 
 
+def test_stop_spills_without_the_lock_when_another_spill_is_stuck(tmp_path, caplog, patch_writer):
+    writer, _sink, release, in_sleep = _db_down_writer(tmp_path, patch_writer)
+    patch_writer(_SPILL_LOCK_TIMEOUT_S=0.05)
+    writer.start()
+    writer.submit(Bbo.__table__, _bbo_row(1))
+    assert in_sleep.wait(10)
+    try:
+        with writer._spill_lock, pytest.raises(TimeoutError, match="1 rows unwritten"):    # a spill that never ends
+            writer.stop(timeout_s=0.05)
+        assert _spilled_times(tmp_path / "unwritten.jsonl") == [1] and "spill lock still held" in caplog.text
+    finally:
+        release.set()
+
+
 def test_no_spill_path_means_no_cap(patch_writer):
     sink = FakeSink(failures=3)
     observed = []

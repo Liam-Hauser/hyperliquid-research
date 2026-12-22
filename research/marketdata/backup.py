@@ -7,6 +7,7 @@ environment, never on a command line or in a message, and they never prompt (`--
 
 from __future__ import annotations
 
+import argparse
 import glob
 import os
 import re
@@ -163,6 +164,22 @@ def backup_database(url: str, out_dir: Path, *, now_utc: datetime) -> BackupResu
                         int(written_by.group(1)) if written_by else None)
 
 
+def delete_old_backups(newest: Path, keep: int) -> list[Path]:
+    """Delete all but the ``keep`` newest dumps of the same database in ``newest``'s folder; the deleted ones. Goes
+    by the time in the file names, and touches only files named like a backup."""
+    if keep < 1:
+        raise ValueError(f"keep must be at least 1, got {keep}")
+    stamp = re.compile(r"_\d{4}-\d{2}-\d{2}T\d{4}Z\.dump")
+    database = newest.name[:-len("_YYYY-MM-DDTHHMMZ.dump")]
+    dumps = sorted((p for p in newest.parent.iterdir()
+                    if p.name.startswith(database) and stamp.fullmatch(p.name[len(database):])), key=lambda p: p.name)
+    others = [p for p in dumps if p != newest]      # a file from a clock that ran ahead must not push out the new one
+    old = others[:max(len(others) - (keep - 1), 0)]
+    for path in old:
+        path.unlink()
+    return old
+
+
 def _refuse_if_in_use(conn: SqlConnection, name: str) -> None:
     conn.execute(text("SELECT pg_stat_clear_snapshot()"))      # else a second look repeats the first answer
     # client backends only: TimescaleDB's own background workers are always connected to its database
@@ -221,11 +238,20 @@ def restore_database(dump: Path, url: str, *, replace: str | None = None) -> Non
         engine.dispose()
 
 
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
 def add_backup_parser(subparsers) -> None:
     p = subparsers.add_parser("backup", help="copy the whole database (MARKET_DATA_DATABASE_URL) to one dump file "
                                              "for another machine; read-only for the database")
     p.add_argument("--out", type=Path, default=DEFAULT_OUT_DIR, metavar="DIR",
                    help=f"folder for the dump, e.g. an external drive (default {DEFAULT_OUT_DIR}/)")
+    p.add_argument("--keep", type=_positive_int, metavar="N",
+                   help="after a good backup, delete all but the N newest dumps of this database in DIR (default: keep all)")
     p.set_defaults(func=run_backup)
 
 
@@ -234,6 +260,9 @@ def run_backup(args) -> None:
     needs = f"  made by pg_dump {result.pg_dump_major}: restore needs PostgreSQL {result.pg_dump_major} or newer" \
         if result.pg_dump_major else ""
     print(f"wrote {result.path}  {result.size_bytes / 1024 ** 2:,.1f} MB  in {result.seconds:,.0f} s{needs}")
+    if args.keep is not None:
+        for path in delete_old_backups(result.path, args.keep):
+            print(f"deleted the older {path}")
 
 
 def add_restore_parser(subparsers) -> None:

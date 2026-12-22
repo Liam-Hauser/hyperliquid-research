@@ -180,6 +180,34 @@ def test_a_client_key_password_is_refused_not_shown(tools, tmp_path):
     assert "hunter2" not in str(exc.value) and tools.calls == []
 
 
+def test_keep_deletes_only_older_dumps_of_the_same_database_and_only_after_a_good_backup(tools, tmp_path, monkeypatch, capsys):
+    others = ["hl_general_test_2026-01-01T0000Z.dump", "hl_general_2026-01-01T0000Z.dump.partial", "hl_general_notes.dump"]
+    old = [f"hl_general_2026-{month:02}-01T0000Z.dump" for month in (1, 2, 3)]
+    for name in others + old:
+        (tmp_path / name).write_bytes(b"x")
+    monkeypatch.setenv("MARKET_DATA_DATABASE_URL", FAKE_URL)
+    command = ["backup", "--out", str(tmp_path), "--keep", "2"]
+    tools.fail["pg_dump"] = "boom"
+    with pytest.raises(SystemExit):
+        main(command)
+    assert {p.name for p in tmp_path.iterdir()} == {*others, *old}
+    tools.fail.clear()
+    main(command)
+    left = {p.name for p in tmp_path.iterdir()} - set(others)
+    assert len(left) == 2 and old[2] in left and not left & set(old[:2])
+    assert {p.name for p in tmp_path.iterdir()} >= set(others) and capsys.readouterr().out.count("deleted the older") == 2
+    with pytest.raises(SystemExit):
+        main([*command[:-1], "0"])
+
+
+def test_keep_never_deletes_the_backup_just_made(tmp_path):
+    names = ["db_2026-01-01T0000Z.dump", "db_2027-01-01T0000Z.dump", "db_2027-01-02T0000Z.dump"]    # the clock once ran ahead
+    for name in names:
+        (tmp_path / name).write_bytes(b"x")
+    assert [p.name for p in backup.delete_old_backups(tmp_path / names[0], 2)] == [names[1]]
+    assert backup.delete_old_backups(tmp_path / names[0], 5) == []
+
+
 def test_backup_never_overwrites_an_existing_dump(tools, tmp_path):
     first = backup_database(FAKE_URL, tmp_path, now_utc=NOW).path
     first.write_bytes(b"precious")

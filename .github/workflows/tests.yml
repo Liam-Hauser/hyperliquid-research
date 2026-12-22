@@ -81,3 +81,7 @@ jobs:
         with: {python-version: "3.13", cache: pip, cache-dependency-path: constraints.txt}
       - run: pip install -r requirements-dev.txt $CONSTRAINTS
       - run: python -m pytest -q
+      - name: Our scheduled tasks in the real Task Scheduler (-rP shows what doctor saw from inside one)
+        if: hashFiles('tests/scripts/test_task_scheduler.py') != ''   # the public mirror has no server scripts
+        env: {RUN_TASK_SCHEDULER_TESTS: "1"}
+        run: python -m pytest -q -rP tests/scripts/test_task_scheduler.py
