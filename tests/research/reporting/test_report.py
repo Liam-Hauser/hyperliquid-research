@@ -7,7 +7,9 @@ from research.engine.ledger import LedgerSnapshot
 from research.reporting.report import write_report
 
 
-def test_write_report_creates_expected_files(tmp_path):
+def test_write_report_creates_expected_files(tmp_path, monkeypatch):
+    drawn = []
+    monkeypatch.setattr("matplotlib.axes.Axes.plot", lambda ax, x, y, **style: drawn.append(y))
     snapshot = LedgerSnapshot(
         cum_realized_pnl_usd=5.0, cum_fee_usd=0.5, cum_funding_usd=1.0,
         fills=[Fill(Side.LONG, 100.0, 1.0, 0.1, 1000)],
@@ -20,6 +22,7 @@ def test_write_report_creates_expected_files(tmp_path):
     assert os.path.exists(os.path.join(output_dir, "fills.csv"))
     assert os.path.exists(os.path.join(output_dir, "summary.json"))
     assert os.path.exists(os.path.join(output_dir, "equity_curve.png"))
+    assert drawn == [(0.0, 5.5)]
 
     with open(os.path.join(output_dir, "summary.json")) as f:
         written_summary = json.load(f)

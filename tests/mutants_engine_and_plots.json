@@ -1,0 +1,62 @@
+[
+ {
+  "file": "research/engine/simulation.py",
+  "find": "tuple(fills), equity_usd)",
+  "replace": "(), equity_usd)",
+  "description": "steps lose their fills"
+ },
+ {
+  "file": "research/engine/simulation.py",
+  "find": "yield Step(t_ms, asset, position_qty,",
+  "replace": "yield Step(t_ms, asset, abs(position_qty) + 1,",
+  "description": "wrong position in a step"
+ },
+ {
+  "file": "research/engine/simulation.py",
+  "find": "deque(self.steps(), maxlen=0)",
+  "replace": "self.steps()",
+  "description": "run() never iterates"
+ },
+ {
+  "file": "research/engine/simulation.py",
+  "find": "                self.ledger.apply(asset, fills)  #",
+  "replace": "                self.ledger.apply(asset, fills[:1])  #",
+  "description": "only the first fill of a bar is booked"
+ },
+ {
+  "file": "research/engine/ledger.py",
+  "find": "        return equity\n",
+  "replace": "        return s.cum_realized_pnl_usd\n",
+  "description": "a step's equity ignores the open position"
+ },
+ {
+  "file": "research/reporting/plots.py",
+  "find": "t_ms / DAY_MS",
+  "replace": "t_ms / 1000",
+  "description": "time axis in the wrong unit"
+ },
+ {
+  "file": "research/engine/simulation.py",
+  "find": "tuple(fills), equity_usd)",
+  "replace": "tuple(fills[::-1]), equity_usd)",
+  "description": "a step lists its fills backwards"
+ },
+ {
+  "file": "research/reporting/plots.py",
+  "find": "AutoDateLocator(tz=UTC, minticks=5, maxticks=10)",
+  "replace": "AutoDateLocator(minticks=5, maxticks=10)",
+  "description": "ticks follow the caller's time zone"
+ },
+ {
+  "file": "research/reporting/report.py",
+  "find": "plot_line(snapshot.equity_curve,",
+  "replace": "plot_line([],",
+  "description": "the report draws an empty equity curve"
+ },
+ {
+  "file": "research/reporting/plots.py",
+  "find": "ConciseDateFormatter(locator, tz=UTC)",
+  "replace": "ConciseDateFormatter(locator)",
+  "description": "tick labels follow the caller's time zone"
+ }
+]

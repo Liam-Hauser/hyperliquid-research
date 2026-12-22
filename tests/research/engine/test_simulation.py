@@ -168,3 +168,40 @@ def test_multi_asset_engine_gap_in_one_asset_does_not_affect_others():
     # own sequence is completely unaffected by X's gap.
     assert idea.seen_closes_by_ticker["X"] == [(100.0,), (100.0, 102.0)]
     assert idea.seen_closes_by_ticker["Y"] == [(50.0,), (50.0, 51.0), (50.0, 51.0, 52.0)]
+
+
+def test_steps_yield_what_the_ledger_records_and_go_only_as_far_as_the_caller():
+    """By hand: buy 1 at 100 on bar 2, funding of 0.001 x 101 paid on bar 3, marked at the closes 98 and 101."""
+    class BidAtClose(Idea):
+        intent_type = Quote
+
+        def on_bar(self, state, config):
+            return Quote(bid_px=state.bar_history[0].close, bid_sz=1.0, ask_px=1000.0, ask_sz=1.0)
+
+    bars = {"para:BIRD": [_bar(1000, 100.0), _bar(2000, 98.0), _bar(3000, 101.0, funding_rate=0.001)]}
+    ledger = PortfolioLedger()
+    steps = SimulationEngine(bars, BidAtClose(), TouchFillExecutionModel(fee_bps=0.0), ledger, config=None).steps()
+
+    first, second = next(steps), next(steps)
+    assert (first.t_ms, first.asset, first.position_qty, first.fills, first.equity_usd) == (1000, "para:BIRD", 0.0, (), 0.0)
+    assert (second.t_ms, second.position_qty, second.equity_usd) == (2000, 1.0, -2.0)
+    assert [(f.price, f.qty, f.t_ms) for f in second.fills] == [(100.0, 1.0, 2000)]
+    assert ledger.snapshot("para:BIRD").equity_curve == [(1000, 0.0), (2000, -2.0)]      # bar 3 is not simulated yet
+
+    (third,) = steps
+    assert third.fills == () and third.equity_usd == pytest.approx(1.0 - 0.101)
+
+
+def test_a_bar_that_touches_both_quotes_fills_both():
+    """By hand: buy at 99 and sell at 101 within bar 2, so flat again with 2 earned."""
+    class Straddle(Idea):
+        intent_type = Quote
+
+        def on_bar(self, state, config):
+            return Quote(bid_px=99.0, bid_sz=1.0, ask_px=101.0, ask_sz=1.0)
+
+    bars = {"para:BIRD": [_bar(1000, 100.0), _bar(2000, 100.0, low=98.0, high=102.0)]}
+    engine = SimulationEngine(bars, Straddle(), TouchFillExecutionModel(fee_bps=0.0), PortfolioLedger(), config=None)
+    *_, last = engine.steps()
+    assert [fill.price for fill in last.fills] == [99.0, 101.0]      # in the fill model's order
+    assert (last.position_qty, last.equity_usd) == (0.0, 2.0)

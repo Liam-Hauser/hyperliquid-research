@@ -3,14 +3,11 @@ from __future__ import annotations
 import csv
 import json
 import os
-
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+from pathlib import Path
 
 from research.engine.ledger import LedgerSnapshot
 from research.engine.metrics import compute_summary
+from research.reporting.plots import plot_line
 
 RESEARCH_DISCLAIMER = (
     "Absolute P&L is not predictive of live performance -- the execution "
@@ -38,17 +35,8 @@ def write_report(snapshot: LedgerSnapshot, output_dir: str) -> dict:
     with open(os.path.join(output_dir, "summary.json"), "w") as f:
         json.dump(summary_with_disclaimer, f, indent=2)
 
-    fig, ax = plt.subplots(figsize=(11, 5))
-    if snapshot.equity_curve:
-        t_values = [t for t, _ in snapshot.equity_curve]
-        equity_values = [e for _, e in snapshot.equity_curve]
-        ax.plot(t_values, equity_values, linewidth=1.2)
-    ax.set_title("Research run equity curve (relative P&L -- see summary.json disclaimer)")
-    ax.set_ylabel("Net P&L (USD)")
-    ax.grid(True)
-    fig.tight_layout()
-    fig.savefig(os.path.join(output_dir, "equity_curve.png"), dpi=150)
-    plt.close(fig)
+    plot_line(snapshot.equity_curve, Path(output_dir) / "equity_curve.png",
+              "Research run equity curve (relative P&L -- see summary.json disclaimer)", "Net P&L (USD)")
 
     # Return the disclaimer-INCLUDING dict, not the bare `summary` -- an
     # earlier draft returned `summary` here, so cli.py's sweep command

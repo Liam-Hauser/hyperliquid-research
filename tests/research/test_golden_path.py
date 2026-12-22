@@ -63,9 +63,9 @@ def test_golden_path_end_to_end_pnl_invariant(db_session, monkeypatch):
                     - snapshot.cum_fee_usd + unrealized)
 
     assert summary["net_pnl_usd"] == round(expected_net, 4)
-    # Guards against this test silently becoming a tautology if the fixture
-    # ever stops producing fills (both_sides_fill_fraction is 0.0 whether
-    # there are zero fills or simply no both-sided bars).
-    assert summary["fill_count"] > 0
-    # Not asserted against a threshold -- just surfaced, per spec §14.
-    assert 0.0 <= summary["both_sides_fill_fraction"] <= 1.0
+    # By hand: the funding skew of 0.5 x 87.6 = 43.8 bp centres the quotes on 100.5 x (1 - 0.00438) = 100.05981. Both
+    # sides fill in each of the four bars after the first, so the position is flat at every funding print. A bar earns
+    # 2 x 5 bp x 100.05981 = 0.10006 and pays 2 bp x 200.11962 = 0.040024.
+    assert (summary["fill_count"], summary["cum_funding_usd"], summary["cum_realized_pnl_usd"], summary["cum_fee_usd"],
+            summary["net_pnl_usd"]) == (8, 0.0, 0.4002, 0.1601, 0.2401)
+    assert summary["both_sides_fill_fraction"] == 1.0

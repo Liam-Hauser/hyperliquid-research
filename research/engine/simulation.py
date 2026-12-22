@@ -1,9 +1,23 @@
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Iterator
+from dataclasses import dataclass
+
 from research.domain.market_state import AssetState, Bar
-from research.engine.execution_models import ExecutionModel
+from research.engine.execution_models import ExecutionModel, Fill
 from research.engine.ledger import PortfolioLedger
 from research.ideas.base import Idea, Intent
+
+
+@dataclass(frozen=True)
+class Step:
+    """One asset after one bar."""
+    t_ms: int
+    asset: str
+    position_qty: float
+    fills: tuple[Fill, ...]     # this bar's
+    equity_usd: float           # marked at the bar's close
 
 
 class SimulationEngine:
@@ -38,6 +52,12 @@ class SimulationEngine:
         self.resting: dict[str, list[Intent]] = {asset: [] for asset in bars}
 
     def run(self) -> None:
+        """Simulate every bar; the results are in the ledger."""
+        deque(self.steps(), maxlen=0)
+
+    def steps(self) -> Iterator[Step]:
+        """Simulate bar by bar, only as far as the caller iterates; the ledger is up to date at every step.
+        Once per engine: a second call replays the bars on the same ledger."""
         index_by_asset = {
             asset: {bar.t_ms: i for i, bar in enumerate(asset_bars)}
             for asset, asset_bars in self.bars.items()
@@ -53,9 +73,8 @@ class SimulationEngine:
 
                 self.ledger.accrue_funding(asset, bar)
 
-                for resting in self.resting[asset]:
-                    fills = self.execution_model.fill(resting, bar)
-                    self.ledger.apply(asset, fills)  # applied in fill()'s returned order
+                fills = [fill for resting in self.resting[asset] for fill in self.execution_model.fill(resting, bar)]
+                self.ledger.apply(asset, fills)  # applied in fill()'s returned order
 
                 history = tuple(asset_bars[: idx + 1])  # through and including bar_k -- now fully realized
                 position_qty, position_avg_px, cum_funding_usd = self.ledger.position_snapshot(asset)
@@ -64,4 +83,5 @@ class SimulationEngine:
                 intent = self.idea.on_bar(state, self.config)  # rests through bar_{k+1}, not yet realized
                 self.resting[asset] = [intent] if intent else []
 
-                self.ledger.record_equity(asset, t_ms, bar.close)
+                equity_usd = self.ledger.record_equity(asset, t_ms, bar.close)
+                yield Step(t_ms, asset, position_qty, tuple(fills), equity_usd)

@@ -86,11 +86,12 @@ class PortfolioLedger:
         s = self._get(asset)
         return s.position_qty, s.position_avg_px if s.position_qty else None, s.cum_funding_usd
 
-    def record_equity(self, asset: str, t_ms: int, mark_price: float) -> None:
+    def record_equity(self, asset: str, t_ms: int, mark_price: float) -> float:
         s = self._get(asset)
         unrealized = 0.0 if s.position_qty == 0.0 else (mark_price - s.position_avg_px) * s.position_qty
         equity = s.cum_realized_pnl_usd + s.cum_funding_usd - s.cum_fee_usd + unrealized
         s.equity_curve.append((t_ms, equity))
+        return equity
 
     def snapshot(self, asset: str) -> LedgerSnapshot:
         s = self._get(asset)

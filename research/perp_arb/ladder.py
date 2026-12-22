@@ -83,7 +83,7 @@ from research.perp_arb.metrics import (
 )
 from research.perp_arb.pairs import DEFAULT_COINS, SPOT_PAIRS, THIN_COINS, spot_basis_snapshot
 from research.perp_arb.strategy import ExitTargetAboveThreshold, StrategyParams, held_positions
-from research.timeutil import format_utc, parse_time
+from research.timeutil import DAY_MS, format_utc, parse_time
 
 LEVELS = ("L0", "L1", "L2")
 CONSTANT_RATES = (("interest", 0.1095), ("0%", 0.0), ("5%", 0.05), ("10%", 0.10), ("15%", 0.15))
@@ -124,7 +124,6 @@ _HOURLY_TYPES = {"time": pa.timestamp("us", tz="UTC"), "coin": pa.large_string()
 # explicit, so a unit without report rows (or an all-null first frame) cannot fix a wrong schema for the file
 HOURLY_SCHEMA = pa.schema([(name, _HOURLY_TYPES.get(name, pa.float64()))
                            for name in [*HOURLY_COLUMNS, *REPORT_KEY_COLUMNS]])
-DAY_MS = 86_400_000
 DISCLAIMER = (
     "Research backtest, not advice and not a forecast. Maker legs are assumed filled at the touch without adverse "
     "selection (optimistic). L0/L1 are first order in the premium and trade a smoothed hourly average premium, "
