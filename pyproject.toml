@@ -6,3 +6,26 @@ markers = [
     "integration: scenario tests that use the hl_general_test database (skipped without MARKET_DATA_TEST_DATABASE_URL)",
     "perf: opt-in wall-time benchmarks (pytest-benchmark); deselected by default, run with -m perf",
 ]
+
+[tool.ruff]
+line-length = 140
+target-version = "py313"
+
+[tool.ruff.lint]
+# pyflakes, pycodestyle, import order, bugbear, blind excepts, modern syntax, comprehensions, commented-out code
+select = ["F", "E", "W", "I", "B", "BLE", "UP", "C4", "ERA", "RUF100"]
+ignore = [
+    "E741",   # `l` for a line is fine in a one-line scope
+    "C408",   # dict(a=1) reads better than a literal for keyword-like records
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/scripts/*" = ["E501"]   # embedded PowerShell
+"alembic_*/versions/*" = ["E501"]
+
+[tool.mypy]
+files = ["research", "scripts"]
+python_version = "3.13"
+ignore_missing_imports = true   # pandas, pyarrow, psycopg2 and websocket-client ship no complete types
+warn_unused_ignores = true
+warn_redundant_casts = true

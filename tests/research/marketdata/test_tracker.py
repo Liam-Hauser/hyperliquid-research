@@ -1,11 +1,11 @@
 import os
 
 import pytest
+from _fakes import make_asset
 from sqlalchemy import create_engine, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
-from _fakes import make_asset
 from research.marketdata.schema import (
     Asset,
     Connection,
@@ -208,8 +208,9 @@ def test_a_later_connections_rows_do_not_extend_a_crashed_connections_end(md_ses
 
 
 def test_a_timeout_leaves_that_run_open_and_closes_the_others(md_session, md_session_factory, monkeypatch, caplog):
-    import research.marketdata.tracker as tr
     from sqlalchemy.exc import OperationalError
+
+    import research.marketdata.tracker as tr
     ok, bad, c_ok, c_bad1, c_bad2, c_empty, bad2 = _crashed_campaign(md_session)
     real = tr.last_activity
 
@@ -287,6 +288,7 @@ def test_last_activity_has_a_total_time_budget(caplog):
     """Past the budget the remaining connections end at their init_time (a WARNING says so) instead of
     holding a collector start for minutes."""
     import logging
+
     import research.marketdata.coverage as cov
 
     clock = [0.0]
@@ -339,7 +341,7 @@ def test_open_connection_while_db_down_raises(md_engine):
     engine = create_engine(dead)
     try:
         tracker = CollectionTracker(sessionmaker(bind=engine))
-        with pytest.raises(Exception) as exc:  # noqa: B017 - any DB error; must not return
+        with pytest.raises(Exception) as exc:
             tracker.open_connection(1, 1_000)
         assert "OperationalError" in type(exc.value).__name__
     finally:

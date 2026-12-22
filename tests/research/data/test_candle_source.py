@@ -1,3 +1,5 @@
+import pytest
+
 from research.data.candle_source import ApiCandleSource, DbCandleSource
 from research.data.universe import MarketInfo
 
@@ -48,3 +50,14 @@ class ThreeBarClient:
 def test_api_source_returns_the_half_open_range_start_inclusive_end_exclusive():
     rows = ApiCandleSource(ThreeBarClient()).candles(MARKET, H, 2 * H)
     assert [r["server_time"] for r in rows] == [H]       # the API's inclusive endTime bar (2H) is trimmed to match the DB query
+
+
+def test_db_source_without_an_asset_row_fails_as_one_bad_market():
+    class Session:
+        def commit(self):
+            pass
+
+    src = DbCandleSource(Session(), client=None, backfill=lambda *a: None, resolve=lambda *a: None,
+                         series=lambda *a: [])
+    with pytest.raises(RuntimeError, match="xyz:SP500"):       # the screen skips a market on RuntimeError
+        src.candles(MARKET, 5, 9)

@@ -87,7 +87,7 @@ def spot_basis_snapshot(client, coins: Sequence[str]) -> pd.DataFrame:
     validate_spot_pairs(spot_meta, coins)
     spot_ctx = {ctx["coin"]: ctx for ctx in spot_ctxs}
     perp_meta, perp_ctxs = client.meta_and_asset_ctxs()
-    perp_ctx = {asset["name"]: ctx for asset, ctx in zip(perp_meta["universe"], perp_ctxs)}
+    perp_ctx = {asset["name"]: ctx for asset, ctx in zip(perp_meta["universe"], perp_ctxs, strict=True)}
     rows = []
     for coin in coins:
         row = spot_pair_of(coin)
@@ -130,7 +130,7 @@ def discover_pairs(client) -> pd.DataFrame:
     perp_meta, perp_ctxs = client.meta_and_asset_ctxs()
     now = now_ms()
     rows = []
-    for asset, perp in zip(perp_meta["universe"], perp_ctxs):
+    for asset, perp in zip(perp_meta["universe"], perp_ctxs, strict=True):
         coin = asset["name"]
         perp_mid = float("nan") if asset.get("isDelisted") else _mid_px(perp)
         for entry in spot_meta["universe"]:

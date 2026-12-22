@@ -16,9 +16,10 @@ import itertools
 import logging
 import threading
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
-from typing import Any, Callable
+from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import func, select, text
 
@@ -27,7 +28,18 @@ from research.data.hl_market_client import default_client
 from research.marketdata.coins import is_spot, kind_of
 from research.marketdata.coverage import merge_intervals, scope_range, subscription_intervals
 from research.marketdata.dashboard import (
-    ASCII_GLYPHS, BOLD, CYAN, DIM, ENTER_SCREEN, GREEN, LEAVE_SCREEN, RED, YELLOW, fit_line, paint, rule,
+    ASCII_GLYPHS,
+    BOLD,
+    CYAN,
+    DIM,
+    ENTER_SCREEN,
+    GREEN,
+    LEAVE_SCREEN,
+    RED,
+    YELLOW,
+    fit_line,
+    paint,
+    rule,
 )
 from research.marketdata.schema import Asset, Bbo, Trade
 from research.marketdata.stablecoins import StableMap, load_stablecoins
@@ -145,7 +157,7 @@ def load_inventory(session_factory, client, *, now_ms: Callable[[], int] | None 
     if fetched is None and client is not None:
         try:
             fetched = load_stablecoins(client)
-        except Exception:  # noqa: BLE001 - the overview still works without it
+        except Exception:   # the overview still works without it
             logger.warning("could not load stablecoins from the API", exc_info=True)
     with session_factory() as session:
         counts = load_counts(session, register_cancel)
@@ -236,7 +248,7 @@ def _timeline_header(first: int, x: int, shown: int, bucket_ms: int) -> str:
     while k < shown:
         t = (first + x + k) * bucket_ms
         if t % every == 0 or k == 0:
-            stamp = datetime.fromtimestamp(t / 1000, timezone.utc)
+            stamp = datetime.fromtimestamp(t / 1000, UTC)
             daily = every >= 24 * HOUR_MS or (stamp.hour == 0 and stamp.minute == 0) or k == 0
             label = "|" + stamp.strftime("%m-%d" if daily else "%H:%M")
             for j, ch in enumerate(label):
@@ -249,7 +261,7 @@ def _timeline_header(first: int, x: int, shown: int, bucket_ms: int) -> str:
 
 
 def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset: int | None,
-                     y_offset: int, glyphs: dict[str, str], color: bool, status: list[str] = (),
+                     y_offset: int, glyphs: dict[str, str], color: bool, status: Sequence[str] = (),
                      loading: bool = False, bucket_ms: int = HOUR_MS) -> tuple[list[str], int, int, int]:
     """Screen lines, the clamped (x_offset, y_offset) and the largest x_offset (in timeline cells
     of ``bucket_ms`` each). ``x_offset`` None = show the latest cells."""
@@ -290,8 +302,8 @@ def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset
                f"{_fmt_hours(c.covered_ms):>7} {c.gaps:>4} ")
         segs = [(row, "")]
         cells = bucket_cells(c.intervals, first + x, shown, bucket_ms)
-        lo = c.intervals[0][0] // bucket_ms if c.intervals else None
-        hi = (c.intervals[-1][1] - 1) // bucket_ms if c.intervals else None   # end is exclusive
+        collected = range(c.intervals[0][0] // bucket_ms,
+                          (c.intervals[-1][1] - 1) // bucket_ms + 1) if c.intervals else range(0)   # ends are exclusive
         drawn = []
         for k, frac in enumerate(cells):
             hour = first + x + k
@@ -299,7 +311,7 @@ def render_inventory(inv: Inventory | None, *, width: int, height: int, x_offset
                 drawn.append((glyphs["full"], GREEN))
             elif frac > 0:
                 drawn.append((glyphs["half"], YELLOW))
-            elif lo is not None and lo <= hour <= hi:
+            elif hour in collected:
                 drawn.append((glyphs["gap"], RED))
             else:
                 drawn.append((" ", ""))
@@ -385,7 +397,7 @@ class InventoryView:
             self._cache, self._cache_at = inv, time.monotonic()
             if current():
                 self.inventory = inv
-        except Exception as exc:  # noqa: BLE001 - shown on screen, never raised into the collector
+        except Exception as exc:   # shown on screen, never raised into the collector
             if current():
                 logger.warning("inventory load failed", exc_info=True)
                 base = self.inventory or Inventory((), timeutil.now_ms())
@@ -429,7 +441,7 @@ class InventoryView:
         return True
 
     def render(self, *, width: int, height: int, glyphs: dict[str, str], color: bool,
-               status: list[str] = ()) -> list[str]:
+               status: Sequence[str] = ()) -> list[str]:
         inv = self.inventory
         zoom = self.zoom if self.zoom is not None else (auto_zoom(inv, width) if inv is not None else 3)
         self._shown_zoom = zoom

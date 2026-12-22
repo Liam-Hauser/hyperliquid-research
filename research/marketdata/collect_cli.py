@@ -2,7 +2,7 @@
 
 Single responsibility: turn CLI arguments plus MARKET_DATA_DATABASE_URL into a configured
 `MarketDataCollector` (session factory, market client, logging, batch writer with quarantine and spill
-files) and run it, asking Windows not to sleep meanwhile.
+files) and run it, asking the machine not to sleep meanwhile.
 All collection logic lives in `research.marketdata.collector`; the viewing commands in `viewer_cli`."""
 
 from __future__ import annotations
@@ -12,9 +12,10 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Callable
+from typing import TextIO
 
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -22,6 +23,7 @@ from sqlalchemy.engine import make_url
 from research import db
 from research.cli_types import csv_list, number, utc_time
 from research.data.hl_market_client import default_client
+from research.marketdata.assets import NoAvailableCoins, describe_unavailable, find_unavailable, sync_perp_assets
 from research.marketdata.coins import is_spot, kind_of
 from research.marketdata.collector import MarketDataCollector
 from research.marketdata.dashboard import EventBuffer, TerminalDashboard, dashboard_supported
@@ -29,11 +31,11 @@ from research.marketdata.diskguard import STOP_GB, DiskGuard
 from research.marketdata.funding_sync import funding_client
 from research.marketdata.inventory import InventoryView, make_loader
 from research.marketdata.keepawake import keep_awake
-from research.marketdata.stablecoins import NO_QUOTES, resolve_quotes
-from research.marketdata.status_file import DEFAULT_PATH as DEFAULT_STATUS_FILE, StatusFileWriter
 from research.marketdata.parsers import ASSET_CTX_CHANNEL, DATA_CHANNELS
-from research.marketdata.assets import NoAvailableCoins, describe_unavailable, find_unavailable, sync_perp_assets
 from research.marketdata.selection import SelectionRow, read_selection, write_selection
+from research.marketdata.stablecoins import NO_QUOTES, resolve_quotes
+from research.marketdata.status_file import DEFAULT_PATH as DEFAULT_STATUS_FILE
+from research.marketdata.status_file import StatusFileWriter
 from research.marketdata.universe import UNIVERSES, CoinVolume, list_perp_volumes, select_volume_ladder
 from research.marketdata.writer import BatchWriter
 
@@ -66,28 +68,37 @@ def _duration_s(args, now: datetime) -> float:
     return left
 
 
+def _lock_exclusively(fh: TextIO) -> None:
+    """Take the OS lock on an open file without waiting; OSError when another handle holds it."""
+    if sys.platform == "win32":
+        import msvcrt
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 class InstanceLock:
     """Exclusive lock file: one collector per machine (two would double the websocket subscriptions
-    and break Hyperliquid's per-IP limit). Windows only (``msvcrt``); closing the handle, or the
-    process ending even on a crash, releases it."""
+    and break Hyperliquid's per-IP limit). Closing the handle, or the process ending even on a crash,
+    releases it."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._fh = None
+        self._fh: TextIO | None = None
 
     def acquire(self) -> bool:
         """True if this process now holds the lock. False if another process holds it, or if the
         file cannot even be opened: either way, do not start."""
-        import msvcrt
-        fh = None
+        fh: TextIO | None = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 fh = open(self.path, "a+")
             except PermissionError:
                 fh = open(self.path)   # created by an elevated process: a read-only handle locks just as well
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            _lock_exclusively(fh)
         except OSError:
             if fh is not None:
                 fh.close()
@@ -103,11 +114,13 @@ class InstanceLock:
 
 def default_lock_path() -> Path:
     """The one-collector-per-machine lock file: ``$HL_COLLECTOR_LOCK`` if set, else
-    ``%PROGRAMDATA%/hl-collector/collect.lock`` -- the same file whichever folder a collector starts in."""
+    ``hl-collector/collect.lock`` in ``%PROGRAMDATA%`` (Windows) or ``/var/tmp`` (macOS, Linux) -- the same
+    file whichever folder a collector starts in and whoever starts it."""
     override = os.environ.get(LOCK_ENV)
     if override:
         return Path(override)
-    return Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "hl-collector" / LOCK_NAME
+    shared = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") if os.name == "nt" else Path("/var/tmp")
+    return shared / "hl-collector" / LOCK_NAME
 
 
 class DailyFileHandler(logging.FileHandler):
@@ -116,10 +129,10 @@ class DailyFileHandler(logging.FileHandler):
     later days ``<base>.<YYYY-MM-DD>.log``; files of this run older than ``keep_days`` are deleted."""
 
     def __init__(self, path: Path, keep_days: int = LOG_KEEP_DAYS,
-                 today: "Callable[[], str] | None" = None) -> None:
+                 today: Callable[[], str] | None = None) -> None:
         self._base = Path(path)
         self._keep_days = keep_days
-        self._today = today or (lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+        self._today = today or (lambda: datetime.now(UTC).strftime("%Y-%m-%d"))
         self._day = self._today()
         super().__init__(self._base, encoding="utf-8")
 
@@ -275,6 +288,7 @@ def _resolve_coins(args, client) -> tuple[list[str], str, bool]:
     selection file). With --selection-file: an existing file wins over --coins/--by-volume; otherwise
     the fresh selection is validated strictly and only then written to it."""
     path = args.selection_file
+    selected: list[tuple[str, str, float | None]]
     if path is not None and path.exists():
         try:
             rows = read_selection(path)
@@ -294,7 +308,7 @@ def _resolve_coins(args, client) -> tuple[list[str], str, bool]:
             if unknown or delisted:
                 raise _ConfigError(f"{describe_unavailable(unknown, delisted)} (selection file {path} not written)")
     if path is not None:
-        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         write_selection(path, [SelectionRow(n, u, v, stamp) for n, u, v in selected])
         logger.info("wrote %d coins to selection file %s", len(selected), path)
     return [n for n, _, _ in selected], notes_prefix, False
@@ -304,7 +318,7 @@ def run_collect(args, log_dir: str | Path = "logs", lock_path: str | Path | None
     _check_selection_flags(args)
     _check_ctx_channel(args)
     url = db.market_database_url("collect into")   # fail before creating any file, engine or connection
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     duration_s = _duration_s(args, now)
     stamp = now.strftime("%Y%m%dT%H%M%S")
     log_dir = Path(log_dir)

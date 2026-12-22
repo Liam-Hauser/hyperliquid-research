@@ -86,7 +86,7 @@ def _snap(exact: Decimal, step: int, scale: int) -> int | None:
     """The multiple of ``step`` nearest ``exact`` (a value times ``scale``) if it is within float noise of it,
     else None. The noise is relative to the value but never below that of 1.0 (``scale`` units)."""
     point = int((exact / step).to_integral_value()) * step
-    return point if abs(exact - point) <= max(abs(exact), scale) * FLOAT_NOISE_REL else None
+    return point if abs(exact - point) <= max(abs(exact), Decimal(scale)) * FLOAT_NOISE_REL else None
 
 
 def on_grid(value: str, scale: int, grid: Grid | None, kind: str) -> tuple[int, str]:
@@ -108,7 +108,7 @@ def on_grid(value: str, scale: int, grid: Grid | None, kind: str) -> tuple[int, 
     if not exact.is_finite() or abs(exact) > INT64_MAX:
         raise ValueError(f"{value!r} is not a finite number that fits 64 bits at scale {scale}")
     steps = (1,) if grid is None else (_step(int(exact.to_integral_value()), scale, grid, kind), 1)
-    for verdict, step in zip(("snapped", "off_grid"), steps):
+    for verdict, step in zip(("snapped", "off_grid"), steps, strict=False):
         if (snapped := _snap(exact, step, scale)) is not None:
             return snapped, verdict
     raise ValueError(f"{value!r} is neither on the grid nor within float noise of it at scale {scale}")

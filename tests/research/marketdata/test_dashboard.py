@@ -4,8 +4,9 @@ import logging
 import re
 
 from _fakes import Keys, make_snap
-from research.marketdata.status_file import CoinSnapshot
+
 from research.marketdata.dashboard import EventBuffer, Extras, TerminalDashboard, render
+from research.marketdata.status_file import CoinSnapshot
 
 PX = 10**8
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -164,7 +165,9 @@ def test_driver_shows_bbo_rate_from_consecutive_snapshots():
     dash = TerminalDashboard(None, stream=out, key_source=Keys(), size=lambda: (110, 40), redraw_interval_s=0)
     first = snap()
     later = snap(now_ms=first.now_ms + 2_000, coins=[CoinSnapshot("BTC", 73748 * PX, 73749 * PX, 5_040, 0, None)])
-    btc_line = lambda: next(l for l in ANSI.sub("", out.getvalue()).splitlines() if " BTC " in l)
+    def btc_line():
+        return next(l for l in ANSI.sub("", out.getvalue()).splitlines() if " BTC " in l)
+
     dash.tick(lambda: first)
     assert " 0.0 " not in btc_line()                  # one snapshot: no rate yet, not zero
     _reset(out)
@@ -191,15 +194,6 @@ def test_ascii_fallback_when_the_terminal_encoding_lacks_the_glyphs():
     dash.tick(lambda: snap())
     dash.close()
     assert "hl collector | run 12 | RUNNING" in ANSI.sub("", out.getvalue())
-
-
-def test_function_keys_never_toggle(keyboard):
-    from research.marketdata import dashboard as d
-    keyboard(["\x00", "D", "\xe0", "d", "d"])            # F10, Ctrl+F7-ish, then a real 'd'
-    assert d.windows_key() is None
-    assert d.windows_key() is None
-    assert d.windows_key() == "d"
-    assert d.windows_key() is None
 
 
 def test_close_restores_console_even_if_interrupted_mid_write():
@@ -257,12 +251,6 @@ def test_offset_is_clamped_and_no_indicator_when_everything_fits():
     assert not any("coins " in l and " of " in l for l in few)
 
 
-def test_arrow_and_page_keys_map_to_names(keyboard):
-    from research.marketdata import dashboard as d
-    keyboard(["\xe0", "H", "\xe0", "P", "\x00", "I", "\xe0", "Q", "\xe0", "G", "\xe0", "O", "\x00", "D"])
-    assert [d.windows_key() for _ in range(7)] == ["up", "down", "pgup", "pgdn", "home", "end", None]
-
-
 def test_driver_scrolls_on_keys_and_redraws_at_once(monkeypatch):
     import research.marketdata.dashboard as d
     from research.marketdata.dashboard import table_rows
@@ -290,7 +278,7 @@ def test_driver_scrolls_on_keys_and_redraws_at_once(monkeypatch):
     assert f"coins {3 + page}-" in frame()
     keys.keys += ["end"]
     dash.tick(lambda: s)
-    assert f"-100 of 100" in frame()
+    assert "-100 of 100" in frame()
     keys.keys += ["home", "up", "k"]
     dash.tick(lambda: s)
     assert "coins 1-" in frame()

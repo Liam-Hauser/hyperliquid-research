@@ -35,7 +35,7 @@ def discover_markets(client, include_delisted: bool = False) -> list[MarketInfo]
             continue
         dex = entry["name"]
         meta, ctxs = client.meta_and_asset_ctxs(dex)
-        for asset, ctx in zip(meta["universe"], ctxs):
+        for asset, ctx in zip(meta["universe"], ctxs, strict=True):
             name = asset["name"]
             if ":" not in name:
                 continue

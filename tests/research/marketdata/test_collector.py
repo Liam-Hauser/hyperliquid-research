@@ -6,7 +6,6 @@ import time
 import pytest
 import requests
 import websocket
-
 from _fakes import (
     COIN_IDS,
     PX,
@@ -28,6 +27,7 @@ from _fakes import (
     trade_msg,
     wait_until,
 )
+
 from research.marketdata.collector import (
     FUNDING_SYNC_OFFSET_S,
     MarketDataCollector,
@@ -375,7 +375,7 @@ def test_resumed_then_quiet_again_between_ticks_does_both(caplog, channel):
         tick()
     assert [m for m in _msgs(caplog, logging.INFO) if m.startswith("resumed:")] == [
         f"resumed: {channel} for ETH after 3 s quiet"]
-    assert [m for m in _msgs(caplog, logging.WARNING)] == [
+    assert _msgs(caplog, logging.WARNING) == [
         f"stale: no {channel} message for ETH in 2 s", f"stale: no {channel} message for ETH in 3 s"]
 
 

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from research.marketdata.coins import is_spot
 from research.marketdata.diskguard import STOP_GB, warn_level_gb
 from research.marketdata.stablecoins import QuoteInfo
-from research.marketdata.status_file import STALE_AFTER_S, CollectorSnapshot, Extras
+from research.marketdata.status_file import STALE_AFTER_S, CoinSnapshot, CollectorSnapshot, Extras
 from research.marketdata.units import PX_SCALE, from_fixed
 
 RATE_WINDOW_S = 10.0        # bbo/s is averaged over this window
@@ -147,7 +147,7 @@ class CoinRow:
     last: str
 
 
-def _usdc_mid(coin: str, mid: float, quotes: QuoteInfo, books: dict[str, CollectorSnapshot]) -> str:
+def _usdc_mid(coin: str, mid: float, quotes: QuoteInfo, books: dict[str, CoinSnapshot]) -> str:
     """``mid`` in USDC: unchanged for USDC-priced coins, times the stablecoin/USDC pair's live mid
     otherwise ("-" until that pair has a book). Display only; stored prices stay raw."""
     pair = quotes.pair_for(coin)
@@ -162,7 +162,8 @@ def _usdc_mid(coin: str, mid: float, quotes: QuoteInfo, books: dict[str, Collect
 def coin_rows(snap: CollectorSnapshot, quotes: QuoteInfo, rates: dict[str, float],
               start: int = 0, stop: int | None = None) -> list[CoinRow]:
     """Rows ``start:stop`` of the table, stablecoin pairs last; only those rows are built."""
-    perps, spots = [], []
+    perps: list[CoinSnapshot] = []
+    spots: list[CoinSnapshot] = []
     for c in snap.coins:
         (spots if is_spot(c.coin) else perps).append(c)
     convert = bool(quotes.pair_of)   # some coin is not priced in USDC: the table has a mid-USDC column

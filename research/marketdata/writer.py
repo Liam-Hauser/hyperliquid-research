@@ -506,6 +506,7 @@ class BatchWriter:
 
     def _append_spill_locked(self, rows: list[_Item]) -> None:
         """Append rows to spill_path as JSON lines; the caller holds _spill_lock. Raises on failure."""
+        assert self._spill_path is not None    # every caller checks
         with open(self._spill_path, "a", encoding="utf-8") as f:
             for table, row in rows:
                 f.write(json.dumps({"table": table.name, "row": row}, default=repr) + "\n")

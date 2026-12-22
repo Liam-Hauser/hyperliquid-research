@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import time
 from collections import deque
+from typing import Any
 
 import requests
 
@@ -68,14 +69,12 @@ class HyperliquidMarketClient:
         self._weights.append((self._clock(), weight))
         self._weight_used += weight
 
-    def _post(self, payload: dict) -> dict | list:
+    def _post(self, payload: dict) -> Any:
         """POST with optional cache, pacing, and retry (with exponential backoff) on HTTP 429,
         connection errors and timeouts. Other HTTP errors are raised immediately."""
-        key = None
-        if self._cache is not None:
-            key = json.dumps(payload, sort_keys=True)
-            if key in self._cache:
-                return self._cache[key]
+        key = json.dumps(payload, sort_keys=True)
+        if self._cache is not None and key in self._cache:
+            return self._cache[key]
         for attempt in range(self.max_retries + 1):
             self._wait_for_weight()
             self._pace()
@@ -94,7 +93,7 @@ class HyperliquidMarketClient:
             break
         if self.max_weight_per_min is not None and payload.get("type") == "candleSnapshot":
             self._charge(len(data) / CANDLE_BARS_PER_WEIGHT)
-        if key is not None:
+        if self._cache is not None:
             self._cache[key] = data
         return data
 

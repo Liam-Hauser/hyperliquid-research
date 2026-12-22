@@ -1,10 +1,10 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from research.basis.calendar import HOUR_MS, NY, placebo_anchor_ms, weekends
 
 
 def utc_ms(y, m, d, h=0, mi=0):
-    return int(datetime(y, m, d, h, mi, tzinfo=timezone.utc).timestamp() * 1000)
+    return int(datetime(y, m, d, h, mi, tzinfo=UTC).timestamp() * 1000)
 
 
 def test_winter_weekend_is_utc_offset_by_est():

@@ -3,9 +3,9 @@
 With q_t = +1 for a buyer-initiated trade ("B") and -1 for a seller-initiated one ("A"), the spread is
 s = 2 Cov(dlog p_t, q_t) / Var(q_t) over the pairs t = 2..n of a day's trades in trade order (a Roll-type estimator
 that uses the side). Only pairs of consecutive trades on the same collector connection count: every gap or outage
-ends a connection, and a price change across one is not a spread signal. It is a fraction of price for the FULL spread; a fill pays half. Floored at one tick: the most
-common nonzero |dp| of the day over the day's mean price, so a day whose estimate is below the grid the book can
-quote on is read as "one tick wide".
+ends a connection, and a price change across one is not a spread signal. It is a fraction of price for the FULL
+spread; a fill pays half. Floored at one tick: the most common nonzero |dp| of the day over the day's mean price, so a
+day whose estimate is below the grid the book can quote on is read as "one tick wide".
 """
 import numpy as np
 import pandas as pd

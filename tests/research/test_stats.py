@@ -3,10 +3,23 @@ import math
 import numpy as np
 import pytest
 
-from research.stats import (_bartlett_sums, block_bootstrap_sharpe_ci, block_bootstrap_sharpe_ci_rows,
-                            bootstrap_ci_median, default_block_length, default_hac_lags, hac_sharpe, hac_sharpe_rows,
-                            hit_rate, long_run_variance, median, paired_differences, percentile, sign_persistence,
-                            unranked_reason)
+from research.stats import (
+    _bartlett_sums,
+    block_bootstrap_sharpe_ci,
+    block_bootstrap_sharpe_ci_rows,
+    bootstrap_ci_median,
+    default_block_length,
+    default_hac_lags,
+    hac_sharpe,
+    hac_sharpe_rows,
+    hit_rate,
+    long_run_variance,
+    median,
+    paired_differences,
+    percentile,
+    sign_persistence,
+    unranked_reason,
+)
 
 
 def test_median():
@@ -244,7 +257,7 @@ def test_block_bootstrap_gathered_in_chunks_equals_one_gather(monkeypatch, chunk
     monkeypatch.undo()
     if chunk_elements is not None:
         monkeypatch.setattr("research.stats._GATHER_CHUNK_ELEMENTS", chunk_elements)
-    for now, before in zip(block_bootstrap_sharpe_ci_rows(rows, 2, periods_per_year=8760), whole):
+    for now, before in zip(block_bootstrap_sharpe_ci_rows(rows, 2, periods_per_year=8760), whole, strict=True):
         np.testing.assert_array_equal(now, before)
 
 

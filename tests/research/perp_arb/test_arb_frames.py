@@ -1,14 +1,24 @@
 import numpy as np
 import pandas as pd
 import pytest
+from arb_fakes import FakeClient, candle, funding_frame_rows, hourly_candles, market_frame, trade_rows
 
 from research.perp_arb import frames
 from research.perp_arb.frames import (
-    FRAME_COLUMNS, daily_extremes, excluded_hour_counts, executable_base, funding_base,
-    load_checked_funding, load_rate_csv, maintenance_margin, max_leverages, measured_spreads,
-    rate_on_grid, with_assumed_half_spread, with_rate,
+    FRAME_COLUMNS,
+    daily_extremes,
+    excluded_hour_counts,
+    executable_base,
+    funding_base,
+    load_checked_funding,
+    load_rate_csv,
+    maintenance_margin,
+    max_leverages,
+    measured_spreads,
+    rate_on_grid,
+    with_assumed_half_spread,
+    with_rate,
 )
-from arb_fakes import FakeClient, candle, funding_frame_rows, hourly_candles, market_frame, trade_rows
 
 PREMIUM = 0.0003778          # inside the clamp band: Phi_h = interest / 8 = 1.25e-5
 RATE = 1.25e-5
@@ -298,7 +308,8 @@ def test_executable_base_rejects_a_frame_with_r_8h_and_a_coin_without_overlappin
 
 def test_executable_rejects_bad_assumed_half_spread():
     with pytest.raises(ValueError, match="assumed_half_spread"):
-        with_assumed_half_spread(executable_base(funding_input([0.0003] * 3, [RATE] * 3), exec_client([100], [100]), spreads_frame([])), np.nan)
+        with_assumed_half_spread(executable_base(funding_input([0.0003] * 3, [RATE] * 3), exec_client([100], [100]),
+                                                 spreads_frame([])), np.nan)
 
 
 def test_measured_spreads_unknown_coin_is_empty(monkeypatch):

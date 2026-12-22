@@ -6,10 +6,10 @@ import threading
 import time
 
 import pytest
+from _fakes import PX, FakeMarketClient, ScriptedWs, asset_ctx_msg, bbo_msg, trades_msg
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
-from _fakes import PX, FakeMarketClient, ScriptedWs, asset_ctx_msg, bbo_msg, trades_msg
 from research.marketdata.collector import MarketDataCollector
 from research.marketdata.schema import (
     AssetCtx,

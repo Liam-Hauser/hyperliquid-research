@@ -6,9 +6,8 @@ session. `--source db` is the only path that touches a database, it WRITES to it
 
 from __future__ import annotations
 
-import argparse
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import requests
 
@@ -86,7 +85,7 @@ def leg_coverage(rows: list[dict], start_ms: int, now_ms: int | None = None, err
 def _default_source(args, client):
     if args.source == "api":
         return ApiCandleSource(client, args.interval)
-    from research.data.reference_db import make_session_factory   # only reached for --source db
+    from research.data.reference_db import make_session_factory  # only reached for --source db
     return DbCandleSource(make_session_factory()(), client, args.interval)
 
 
@@ -117,7 +116,7 @@ def run_screen(args, client=None, source=None, now: datetime | None = None) -> d
     cfg = _config(args, start_ms, end_ms)
     if args.no_lag:
         _say("NOTE: --no-lag is a look-ahead diagnostic; its results are never ranked and never called an edge")
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     fills = load_fills_csv(args.fills_csv) if args.fills_csv else None   # fail fast, before any network call
 
     markets = discover_markets(client, include_delisted=(args.universe == "all"))

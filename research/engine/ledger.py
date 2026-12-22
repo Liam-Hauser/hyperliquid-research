@@ -18,7 +18,7 @@ class LedgerSnapshot:
 @dataclass
 class _AssetLedgerState:
     position_qty: float = 0.0
-    position_avg_px: float | None = None
+    position_avg_px: float = 0.0           # only meaningful while position_qty != 0
     cum_funding_usd: float = 0.0
     cum_realized_pnl_usd: float = 0.0
     cum_fee_usd: float = 0.0
@@ -59,7 +59,6 @@ class PortfolioLedger:
             s.cum_fee_usd += f.fee_usd
 
             if s.position_qty == 0.0:
-                # Open from flat: avg_px can't be computed against None.
                 s.position_qty = signed_fill_qty
                 s.position_avg_px = f.price
             elif (s.position_qty > 0) == (signed_fill_qty > 0):
@@ -78,20 +77,14 @@ class PortfolioLedger:
 
                 new_qty = s.position_qty + signed_fill_qty
                 if abs(signed_fill_qty) > abs(s.position_qty):
-                    # Reverse: excess opens a new position in the new direction.
-                    s.position_qty = new_qty
-                    s.position_avg_px = f.price
-                else:
-                    s.position_qty = new_qty
-                    if s.position_qty == 0.0:
-                        s.position_avg_px = None
-                    # else: avg_px unchanged, only qty shrinks.
+                    s.position_avg_px = f.price   # a reversal opens the excess in the new direction
+                s.position_qty = new_qty          # else the average is unchanged, only the quantity shrinks
 
             s.fills.append(f)
 
     def position_snapshot(self, asset: str) -> tuple[float, float | None, float]:
         s = self._get(asset)
-        return s.position_qty, s.position_avg_px, s.cum_funding_usd
+        return s.position_qty, s.position_avg_px if s.position_qty else None, s.cum_funding_usd
 
     def record_equity(self, asset: str, t_ms: int, mark_price: float) -> None:
         s = self._get(asset)

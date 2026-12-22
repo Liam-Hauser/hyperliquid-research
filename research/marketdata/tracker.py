@@ -51,7 +51,7 @@ def git_hash() -> str | None:
             timeout=GIT_TIMEOUT_S,
             check=True,
         )
-    except Exception:
+    except (OSError, subprocess.SubprocessError):   # no git, no repository, or too slow
         return None
     return result.stdout.strip() or None
 

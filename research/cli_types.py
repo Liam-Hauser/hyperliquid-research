@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import math
-from datetime import datetime, timezone
-from typing import Callable, Collection
+from collections.abc import Callable, Collection
+from datetime import UTC, datetime
 
 from research.timeutil import parse_time
 
@@ -17,8 +17,7 @@ def csv_list(allowed: Collection[str] | None = None, what: str = "items") -> Cal
         items = list(dict.fromkeys(item.strip() for item in value.split(",") if item.strip()))
         if not items:
             raise argparse.ArgumentTypeError(f"expected a comma-separated list of {what}")
-        bad = [item for item in items if allowed is not None and item not in allowed]
-        if bad:
+        if allowed is not None and (bad := [item for item in items if item not in allowed]):
             raise argparse.ArgumentTypeError(f"unsupported {what}: {', '.join(bad)} (supported: {', '.join(allowed)})")
         return items
     return parse
@@ -44,6 +43,6 @@ def number(cast: Callable[[str], float], *, lo: float | None = None, hi: float |
 def utc_time(value: str) -> datetime:
     """A moment like 2026-11-26T12:00 or "2026-11-26 12:00" (UTC unless it carries an offset or Z)."""
     try:
-        return datetime.fromtimestamp(parse_time(value) / 1000, timezone.utc)
+        return datetime.fromtimestamp(parse_time(value) / 1000, UTC)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from None

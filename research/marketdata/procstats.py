@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import os
+import sys
 import time
 from collections.abc import Callable
 
@@ -11,7 +12,7 @@ from collections.abc import Callable
 @functools.cache   # the ctypes setup is too costly to repeat per redraw
 def _memory_reader() -> Callable[[], tuple[float, float] | None]:
     """A reader of (resident MB, peak resident MB): the working set and its peak on Windows."""
-    if os.name == "nt":
+    if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
 
@@ -38,13 +39,40 @@ def _memory_reader() -> Callable[[], tuple[float, float] | None]:
             return counters.WorkingSetSize / 2**20, counters.PeakWorkingSetSize / 2**20
         return read
     import resource
-    import sys
     unit = 2**20 if sys.platform == "darwin" else 1024   # ru_maxrss: bytes on macOS, KB on Linux
+    resident = _macos_resident_mb() if sys.platform == "darwin" else _linux_resident_mb
 
     def read_unix() -> tuple[float, float]:
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / unit   # peak only
-        return peak, peak
+        return resident(), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / unit
     return read_unix
+
+
+def _linux_resident_mb() -> float:
+    if sys.platform == "win32":
+        raise OSError("no /proc on Windows")
+    with open("/proc/self/statm", encoding="ascii") as fh:
+        return int(fh.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**20
+
+
+def _macos_resident_mb() -> Callable[[], float]:
+    """A reader of the resident size from ``proc_pidinfo`` (``getrusage`` only knows the peak)."""
+    import ctypes
+
+    class TaskInfo(ctypes.Structure):   # struct proc_taskinfo, <sys/proc_info.h>
+        _fields_ = [("virtual_size", ctypes.c_uint64), ("resident_size", ctypes.c_uint64),
+                    ("times", ctypes.c_uint64 * 4), ("counters", ctypes.c_int32 * 12)]
+
+    proc_pidinfo = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidinfo
+    proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    task_info_flavor = 4   # PROC_PIDTASKINFO
+    info = TaskInfo()
+    size = ctypes.sizeof(info)
+
+    def read() -> float:
+        if proc_pidinfo(os.getpid(), task_info_flavor, 0, ctypes.byref(info), size) != size:
+            raise OSError(ctypes.get_errno(), "proc_pidinfo failed")
+        return info.resident_size / 2**20
+    return read
 
 
 def _read_memory(position: int) -> float | None:

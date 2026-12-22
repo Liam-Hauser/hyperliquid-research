@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from research.domain.market_state import AssetState
 from research.config import SimpleQuoterConfig
+from research.domain.market_state import AssetState
 from research.ideas.base import Idea, Quote
 
 HOURS_PER_YEAR = 24 * 365

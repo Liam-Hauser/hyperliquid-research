@@ -5,7 +5,9 @@ database (`backfill-funding`)."""
 
 from __future__ import annotations
 
-from sqlalchemy import or_
+from typing import cast
+
+from sqlalchemy import CursorResult, or_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -53,4 +55,4 @@ def backfill_candles(session: Session, client: HyperliquidMarketClient, dex: str
         ),
     )
     result = session.execute(stmt)
-    return result.rowcount
+    return cast(CursorResult, result).rowcount

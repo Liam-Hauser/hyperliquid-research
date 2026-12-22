@@ -1,4 +1,4 @@
-from research.data.schema import Asset, Base, Candle
+from research.data.schema import Base
 
 
 def test_tables_registered_on_metadata():

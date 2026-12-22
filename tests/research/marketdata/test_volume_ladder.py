@@ -1,10 +1,14 @@
 """Volume-ladder coin selection: discovery over native + HIP-3 and log-spaced picking. No network."""
 import math
+from itertools import pairwise
 
 import pytest
 
 from research.marketdata.universe import (
-    UNIVERSES, CoinVolume, list_perp_volumes, select_volume_ladder,
+    UNIVERSES,
+    CoinVolume,
+    list_perp_volumes,
+    select_volume_ladder,
 )
 
 
@@ -82,7 +86,7 @@ def test_ladder_spacing_is_close_to_even_on_dense_data():
     coins = _ladder([1.07 ** k for k in range(300)])          # dense log grid
     picked = select_volume_ladder(coins, 6)
     logs = [math.log(c.day_ntl_vlm) for c in picked]
-    gaps = [a - b for a, b in zip(logs, logs[1:])]
+    gaps = [a - b for a, b in pairwise(logs)]
     assert max(gaps) - min(gaps) < 2 * math.log(1.07)
 
 

@@ -6,11 +6,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from research.basis.calendar import HOUR_MS, Weekend, fmt_utc, weekend_touches_holiday
-from research.basis.estimator import (WindowResult, placebo_window, round_trip_cost_bps,
-                                       sensitivity_surface, weekend_window)
+from research.basis.estimator import WindowResult, placebo_window, round_trip_cost_bps, sensitivity_surface, weekend_window
 from research.basis.gap_series import INTERVAL_MS, align_bars, build_gap_path
-from research.stats import (bootstrap_ci_median, hit_rate, median, paired_differences,
-                                   percentile, sign_persistence, unranked_reason)
+from research.stats import bootstrap_ci_median, hit_rate, median, paired_differences, percentile, sign_persistence, unranked_reason
 
 
 @dataclass(frozen=True)
@@ -107,6 +105,10 @@ def _window_row(wk: Weekend, w: WindowResult, p: WindowResult) -> dict:
     }
 
 
+def _net_by_anchor(windows: list[WindowResult]) -> dict[int, float]:
+    return {w.anchor_ms: w.net_bps for w in windows if w.net_bps is not None}
+
+
 def screen_pair(name_a: str, name_b: str, scale_a: float, scale_b: float, rows_a: list[dict],
                 rows_b: list[dict], cfg: ScreenConfig, weekends_: list[Weekend]) -> PairResult:
     bars = align_bars(rows_a, rows_b)
@@ -119,9 +121,9 @@ def screen_pair(name_a: str, name_b: str, scale_a: float, scale_b: float, rows_a
               for wk in weekends_]
 
     traded = [r for r in wk_res if r.valid and r.traded]
-    nets = [r.net_bps for r in traded]
-    weekend_net = {r.anchor_ms: r.net_bps for r in traded}
-    placebo_net = {r.anchor_ms: r.net_bps for r in pl_res if r.valid and r.traded}
+    weekend_net = _net_by_anchor(wk_res)
+    nets = list(weekend_net.values())
+    placebo_net = _net_by_anchor(pl_res)
     diffs = paired_differences(weekend_net, placebo_net)
 
     ci = bootstrap_ci_median(nets, cfg.bootstrap_b, cfg.seed) if nets else (None, None)
@@ -138,8 +140,8 @@ def screen_pair(name_a: str, name_b: str, scale_a: float, scale_b: float, rows_a
     min_leg_notional = min(notional_a, notional_b)
 
     by_month: dict[str, list[float]] = {}
-    for r in traded:
-        by_month.setdefault(_month(r.anchor_ms), []).append(r.net_bps)
+    for anchor_ms, net_bps in weekend_net.items():
+        by_month.setdefault(_month(anchor_ms), []).append(net_bps)
     monthly = {m: {"n": len(v), "median_net_bps": median(v)} for m, v in sorted(by_month.items())}
 
     reason = unranked_reason(len(traded), min_leg_notional, cfg.min_windows, cfg.min_window_notional_usd)
@@ -149,7 +151,7 @@ def screen_pair(name_a: str, name_b: str, scale_a: float, scale_b: float, rows_a
         reason = "no_lag diagnostic (never ranked)"      # a look-ahead diagnostic is never a result
     edge_supported = (reason is None and ci[0] is not None and ci[0] > 0
                       and ex_ci[0] is not None and ex_ci[0] > 0)
-    grosses = [r.gross_bps for r in traded]
+    grosses = [r.gross_bps for r in traded if r.gross_bps is not None]
     slippage = {s: (median(grosses) - round_trip_cost_bps(cfg.fee_bps, float(s))) if grosses else None
                 for s in (0, 1, 2, 3)}
 
@@ -171,7 +173,7 @@ def screen_pair(name_a: str, name_b: str, scale_a: float, scale_b: float, rows_a
         slippage_sensitivity=slippage, monthly=monthly,
         surface=sensitivity_surface(path, weekends_, list(cfg.entry_hours), list(cfg.exit_hours),
                                      list(cfg.thetas), cost, cfg.lag),
-        windows=[_window_row(wk, w, p) for wk, w, p in zip(weekends_, wk_res, pl_res)],
+        windows=[_window_row(wk, w, p) for wk, w, p in zip(weekends_, wk_res, pl_res, strict=True)],
         gap_paths=gap_path_by_hour(path, weekends_, cfg.max_gap_path_hour),
     )
 
@@ -179,8 +181,8 @@ def screen_pair(name_a: str, name_b: str, scale_a: float, scale_b: float, rows_a
 def rank_results(results: list[PairResult]) -> list[PairResult]:
     """Eligible pairs sorted by median net bps (descending) get rank 1..n; ineligible pairs
     keep rank None and their unranked_reason. Returns the eligible ones in rank order."""
-    eligible = [r for r in results if r.unranked_reason is None and r.median_net_bps is not None]
-    eligible.sort(key=lambda r: r.median_net_bps, reverse=True)
+    ranked = [(r.median_net_bps, r) for r in results if r.unranked_reason is None and r.median_net_bps is not None]
+    eligible = [r for _, r in sorted(ranked, key=lambda pair: pair[0], reverse=True)]
     for i, r in enumerate(eligible, start=1):
         r.rank = i
     return eligible

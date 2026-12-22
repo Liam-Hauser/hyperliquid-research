@@ -9,8 +9,8 @@ import urllib.error
 import urllib.request
 
 import pytest
-
 from _fakes import PX, QUOTES, big_snap, make_snap
+
 from research.cli import build_arg_parser, main
 from research.marketdata import status_page
 from research.marketdata.collector import CoinSnapshot

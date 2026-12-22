@@ -1,19 +1,24 @@
 """Long unattended runs: --until, the one-collector-per-machine lock and daily log files.
 No database, network or websocket: the collector and market client are patched."""
 import logging
+import os
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from research.cli import build_arg_parser, main
 from research.marketdata.collect_cli import (
-    LOCK_ENV, DailyFileHandler, InstanceLock, default_lock_path, run_collect,
+    LOCK_ENV,
+    DailyFileHandler,
+    InstanceLock,
+    default_lock_path,
+    run_collect,
 )
 
-NOW = datetime(2026, 11, 26, 10, 0, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 11, 26, 10, 0, 0, tzinfo=UTC)
 
 pytestmark = pytest.mark.usefixtures("isolated", "db_url")
 
@@ -67,11 +72,13 @@ def test_hours_and_until_are_mutually_exclusive_and_one_is_required(patched, ext
     patched.assert_not_called()
 
 
-def test_default_lock_path_is_machine_wide_not_per_folder(monkeypatch, tmp_path):
+def test_default_lock_path_is_machine_wide_not_per_folder_or_user(monkeypatch, tmp_path):
     monkeypatch.delenv(LOCK_ENV, raising=False)
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "pd"))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "per_user"))
+    shared = tmp_path / "pd" if os.name == "nt" else Path("/var/tmp")
     path = default_lock_path()
-    assert path == tmp_path / "pd" / "hl-collector" / "collect.lock"
+    assert path == shared / "hl-collector" / "collect.lock"
     monkeypatch.chdir(tmp_path / "..")
     assert default_lock_path() == path   # the same file whichever folder a collector starts in
 

@@ -1,6 +1,6 @@
 from research.domain.market_state import Bar, Side
+from research.engine.execution_models import TouchFillExecutionModel
 from research.ideas.base import Quote
-from research.engine.execution_models import Fill, TouchFillExecutionModel
 
 
 def _bar(low, high, close=None):

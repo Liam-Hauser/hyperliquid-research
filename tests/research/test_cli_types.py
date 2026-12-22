@@ -2,7 +2,7 @@
 import argparse
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -65,7 +65,7 @@ def test_port_style_range():
 
 
 def test_utc_time_parses_naive_z_lowercase_z_and_offsets():
-    noon = datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)
+    noon = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
     for text in ("2026-11-26T12:00", "2026-11-26 12:00Z", "2026-11-26 12:00z", "2026-11-26T13:00+01:00"):
         assert utc_time(text) == noon
     with pytest.raises(argparse.ArgumentTypeError):

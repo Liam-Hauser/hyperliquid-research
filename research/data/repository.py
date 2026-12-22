@@ -132,7 +132,7 @@ def bar_series(session: Session, dex: str, ticker: str, coin_id: int, start_ms: 
     funding = load_funding(wire_coin(dex, ticker), start_ms - interval_ms, end_ms)
     funding_by_floored_time = {
         _floor_to_interval(t_ms, interval): rate
-        for t_ms, rate in zip(funding["time"].dt.as_unit("ms").astype("int64"), funding["funding_rate"])
+        for t_ms, rate in zip(funding["time"].dt.as_unit("ms").astype("int64"), funding["funding_rate"], strict=True)
     }
     return [
         Bar(dex=dex, ticker=ticker, t_ms=c["server_time"], open=c["open"],

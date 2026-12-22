@@ -9,9 +9,7 @@ observed at or after the entry bar can influence the direction.
 
 from __future__ import annotations
 
-from dataclasses import replace
-
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from research.basis.calendar import HOUR_MS, Weekend, placebo_anchor_ms
 from research.stats import median
@@ -35,7 +33,7 @@ class WindowResult:
     g_in: float | None
     g_out: float | None
     gross_bps: float | None
-    net_bps: float | None
+    net_bps: float | None    # None unless valid and traded
 
 
 def _invalid(anchor_ms: int, kind: str, reason: str) -> WindowResult:
@@ -101,7 +99,7 @@ def sensitivity_surface(path: dict[int, float], weekends_: list[Weekend], entry_
         for k in exit_after_reopen_hours:
             for th in thetas:
                 res = [weekend_window(path, wk, e, k, th, cost_bps, lag) for wk in weekends_]
-                nets = [r.net_bps for r in res if r.valid and r.traded]
+                nets = [r.net_bps for r in res if r.net_bps is not None]
                 rows.append({
                     "entry_hour": e, "exit_after_reopen_h": k, "theta_bps": th,
                     "n_valid": sum(1 for r in res if r.valid), "n_traded": len(nets),

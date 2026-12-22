@@ -2,6 +2,7 @@
 import csv
 import time
 import zipfile
+from datetime import UTC
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -10,7 +11,14 @@ from sqlalchemy import select
 
 from research.marketdata.export import export_range, export_run, selection_from_logs
 from research.marketdata.schema import (
-    Asset, AssetCtx, Bbo, Connection, ConnectionSubscription, FundingRate, Run, Trade,
+    Asset,
+    AssetCtx,
+    Bbo,
+    Connection,
+    ConnectionSubscription,
+    FundingRate,
+    Run,
+    Trade,
 )
 from research.marketdata.stablecoins import StableMap
 
@@ -463,8 +471,8 @@ def test_range_refusals(md_session, md_session_factory, tmp_path):
 # -- the `export` command ------------------------------------------------------------------------------
 
 def _iso(ms):
-    from datetime import datetime, timezone
-    return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    from datetime import datetime
+    return datetime.fromtimestamp(ms / 1000, UTC).strftime("%Y-%m-%dT%H:%M:%S")
 
 
 @pytest.fixture
@@ -621,8 +629,9 @@ def test_a_latest_run_is_a_snapshot_only_while_its_last_row_is_recent(md_session
 
 def test_a_timeout_finding_an_unclosed_runs_last_row_is_a_clear_error(md_session, md_session_factory, tmp_path,
                                                                      monkeypatch):
-    import research.marketdata.coverage as cov
     from sqlalchemy.exc import OperationalError
+
+    import research.marketdata.coverage as cov
     _, r2, _ = _seed_with_crashed_middle_run(md_session)
 
     def timeout(*a, **k):

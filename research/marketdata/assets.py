@@ -12,8 +12,8 @@ from __future__ import annotations
 from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session
 
-from research.marketdata.schema import Asset
 from research.marketdata.coins import dex_of, is_spot
+from research.marketdata.schema import Asset
 
 SPOT_INDEX_BASE = 10000
 HIP3_INDEX_BASE = 100000

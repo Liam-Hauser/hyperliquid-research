@@ -64,10 +64,11 @@ def last_activity(session: Session, conns: list[Connection], now_ms: int, *,
             coin_ids = list(session.scalars(
                 select(ConnectionSubscription.coin_id).where(ConnectionSubscription.connection_id == conn.id)
                 .distinct()))
-            for table in (Bbo, Trade, AssetCtx):
+            # the ctx stream has no exchange time: it is windowed and ordered on our receive time
+            for table, times in ((Bbo, (Bbo.server_time, Bbo.local_recv_time)),
+                                 (Trade, (Trade.server_time, Trade.local_recv_time)),
+                                 (AssetCtx, (AssetCtx.local_recv_time,))):
                 lo = conn.init_time - ACTIVITY_LOOKBACK_MS[table.__tablename__]
-                # the ctx stream has no exchange time: it is windowed and ordered on our receive time
-                times = (table.local_recv_time,) if table is AssetCtx else (table.server_time, table.local_recv_time)
                 for coin_id in coin_ids:
                     if monotonic() >= deadline:
                         raise _BudgetSpent
@@ -157,7 +158,8 @@ def _effective_ends(runs: dict[int, Run], conns: dict[int, Connection], d_run: d
                     d_conn: dict[int, int], live: set[int]) -> tuple[dict[int, int], dict[int, int]]:
     run_end = {i: (r.ended_time if r.ended_time is not None else d_run[i]) for i, r in runs.items()}
     conn_end = {i: (c.ended_time if c.ended_time is not None else d_conn.get(i, run_end[c.run_id]))
-                for i, c in conns.items() if not (c.ended_time is None and c.run_id in live)}
+                for i, c in conns.items()
+                if c.run_id is not None and not (c.ended_time is None and c.run_id in live)}
     return run_end, conn_end
 
 

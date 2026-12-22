@@ -9,16 +9,16 @@ the private schema repository's head (cebb650c0520), so the collector and the re
 Generated from a reflection of a database built by that chain; tests/research/marketdata/test_alembic_marketdata.py
 builds this one in a scratch database and compares the two object by object, so a drift fails a test.
 """
-from typing import Sequence, Union
+from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "market_data_baseline"
-down_revision: Union[str, Sequence[str], None] = None
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | Sequence[str] | None = None
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 # server_time / local_recv_time are bigint epoch ms, so chunk and compression durations are integer milliseconds and
 # each hypertable needs an integer_now function. Every primary-key column must be in segmentby or orderby.

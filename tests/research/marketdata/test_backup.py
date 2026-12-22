@@ -2,81 +2,101 @@
 
 The fake `subprocess.run` records every pg_dump/pg_restore call; only the round-trip test runs the real tools, and
 only against hl_general_test plus a scratch database it creates and always drops."""
+import os
 import subprocess
-from shutil import which as real_which
 from collections import namedtuple
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
+from shutil import which as real_which
 
 import pandas as pd
 import pytest
+from conftest import SCRATCH_DB
 from sqlalchemy import create_engine, text
 from sqlalchemy.pool import NullPool
+from test_export import T0, _seed
 
 from research.cli import main
 from research.db import session_factory
 from research.marketdata import backup
 from research.marketdata.backup import backup_database, find_pg_tool, restore_database
 from research.marketdata.data import load_bbo, load_gaps, load_trades
-from conftest import SCRATCH_DB
-from test_export import T0, _seed
 
-NOW = datetime(2026, 11, 22, 18, 30, 45, tzinfo=timezone.utc)
+NOW = datetime(2026, 11, 22, 18, 30, 45, tzinfo=UTC)
 
 
 # -- find_pg_tool ---------------------------------------------------------------------------------------------
 
-def _install(root: Path, major: int, *, tools=("pg_dump.exe",)) -> Path:
+PG_DUMP = "pg_dump.exe" if os.name == "nt" else "pg_dump"
+
+
+def _install(root: Path, major: int) -> Path:
     bin_dir = root / "PostgreSQL" / str(major) / "bin"
     bin_dir.mkdir(parents=True)
-    for tool in tools:
-        (bin_dir / tool).write_bytes(b"")
+    (bin_dir / PG_DUMP).write_bytes(b"")
+    (bin_dir / PG_DUMP).chmod(0o755)
     return bin_dir
 
 
 @pytest.fixture
-def program_files(tmp_path, monkeypatch):
-    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+def pg_installs(tmp_path, monkeypatch):
+    monkeypatch.setattr(backup, "_install_patterns",
+                        lambda: [os.path.join(tmp_path, "PostgreSQL", "{major}", "bin")])
     monkeypatch.setattr(backup.shutil, "which", lambda name, path=None: real_which(name, path=path) if path else None)
     return tmp_path   # the real lookup inside an install's bin folder, never on the machine's PATH
 
 
-def test_find_pg_tool_takes_the_server_major_over_missing_older_or_newer_installs(program_files):
-    _install(program_files, 15)
-    _install(program_files, 16)
-    wanted = _install(program_files, 17)
-    _install(program_files, 18)
-    (program_files / "PostgreSQL" / "19").mkdir()                      # an install without bin
+def test_find_pg_tool_takes_the_server_major_over_missing_older_or_newer_installs(pg_installs):
+    _install(pg_installs, 15)
+    _install(pg_installs, 16)
+    wanted = _install(pg_installs, 17)
+    _install(pg_installs, 18)
+    (pg_installs / "PostgreSQL" / "19").mkdir()                      # an install without bin
     assert find_pg_tool("pg_dump", 17).parent == wanted
     assert find_pg_tool("pg_dump", 17).stem == "pg_dump"
 
 
-def test_find_pg_tool_falls_back_to_the_lowest_newer_major(program_files):
-    _install(program_files, 16)
-    wanted = _install(program_files, 18)
-    _install(program_files, 19)
+def test_find_pg_tool_falls_back_to_the_lowest_newer_major(pg_installs):
+    _install(pg_installs, 16)
+    wanted = _install(pg_installs, 18)
+    _install(pg_installs, 19)
     assert find_pg_tool("pg_dump", 17).parent == wanted
 
 
-def test_find_pg_tool_names_what_it_searched_when_nothing_fits(program_files):
-    _install(program_files, 16)
+def test_find_pg_tool_names_what_it_searched_when_nothing_fits(pg_installs):
+    _install(pg_installs, 16)
     with pytest.raises(SystemExit) as exc:
         find_pg_tool("pg_dump", 17)
     message = str(exc.value)
-    assert "pg_dump" in message and "17" in message and str(program_files) in message and "PATH" in message
+    assert "pg_dump" in message and "17" in message and str(pg_installs) in message and "PATH" in message
+
+
+def test_the_first_install_location_wins_a_tie(pg_installs, monkeypatch):
+    first, second = (os.path.join(pg_installs, place, "PostgreSQL", "{major}", "bin") for place in ("a", "b"))
+    wanted = _install(pg_installs / "a", 17)
+    _install(pg_installs / "b", 17)
+    monkeypatch.setattr(backup, "_install_patterns", lambda: [first, second])
+    assert find_pg_tool("pg_dump", 17).parent == wanted
+
+
+def test_install_patterns_cover_this_platforms_installers(monkeypatch):
+    monkeypatch.setenv("ProgramFiles", "PF")
+    expected = os.path.join("PF", "PostgreSQL", "{major}", "bin") if os.name == "nt" \
+        else "/opt/homebrew/opt/postgresql@{major}/bin"
+    assert expected in backup._install_patterns()
 
 
 @pytest.mark.parametrize("path_major, expected", [(17, Path("/usr/bin/pg_dump")), (18, "install 17"), (16, "install 17")])
-def test_find_pg_tool_uses_the_path_tool_only_when_it_is_the_right_major(program_files, monkeypatch, path_major,
+def test_find_pg_tool_uses_the_path_tool_only_when_it_is_the_right_major(pg_installs, monkeypatch, path_major,
                                                                          expected):
-    installed = _install(program_files, 17)
+    installed = _install(pg_installs, 17)
     real = backup.shutil.which
     monkeypatch.setattr(backup.shutil, "which", lambda name, path=None: real(name, path=path) if path
                         else "/usr/bin/pg_dump")
     monkeypatch.setattr(backup.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(
         argv, 0, stdout=f"pg_dump (PostgreSQL) {path_major}.1\n", stderr=""))
     found = find_pg_tool("pg_dump", 17)
-    assert found == (installed / "pg_dump.exe" if expected == "install 17" else expected)
+    assert found == (installed / PG_DUMP if expected == "install 17" else expected)
 
 
 # -- backup_database with recorded subprocess calls -----------------------------------------------------------
@@ -246,7 +266,7 @@ def test_a_backup_restores_into_another_database_with_identical_data(md_session,
     restored = session_factory(scratch_url)
     original_frames = _frames(md_session_factory)
     assert len(original_frames[0]) == 4
-    for original, copy in zip(original_frames, _frames(restored)):
+    for original, copy in zip(original_frames, _frames(restored), strict=True):
         pd.testing.assert_frame_equal(original, copy)
     restored.kw["bind"].dispose()                                       # pooled sessions count as other connections
 
@@ -254,7 +274,7 @@ def test_a_backup_restores_into_another_database_with_identical_data(md_session,
         restore_database(dump, scratch_url)
     assert _runs_in(scratch_url) == 2
     restore_database(dump, scratch_url, replace=SCRATCH_DB)
-    for original, copy in zip(original_frames, _frames(restored)):
+    for original, copy in zip(original_frames, _frames(restored), strict=True):
         pd.testing.assert_frame_equal(original, copy)
     restored.kw["bind"].dispose()
 

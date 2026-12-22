@@ -1,7 +1,7 @@
 import math
 import random
 
-from research.data.equivalence import (detect_scale, group_markets, underlying_key)
+from research.data.equivalence import detect_scale, group_markets, underlying_key
 from research.data.universe import MarketInfo
 
 H = 3_600_000
@@ -58,7 +58,7 @@ def test_a_ten_to_twenty_percent_price_difference_like_oil_contract_months_is_re
 
 def test_too_little_overlap_is_no_overlap():
     ref = walk(6, n=200)
-    leg = {t: p for t, p in list(ref.items())[:30]}
+    leg = dict(list(ref.items())[:30])
     assert detect_scale(ref, leg).reason == "no_overlap"
 
 

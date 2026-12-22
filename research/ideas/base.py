@@ -7,7 +7,7 @@ from typing import Any, ClassVar
 from research.domain.market_state import AssetState
 
 
-class Intent(ABC):
+class Intent:
     """Marker base for a closed family: TargetInventory, Quote."""
 
 

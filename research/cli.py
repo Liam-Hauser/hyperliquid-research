@@ -4,7 +4,7 @@ import argparse
 import csv
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from research.basis.screen_cli import add_screen_parser
 from research.config import SimpleQuoterConfig
@@ -140,7 +140,7 @@ def _run_one(args, funding_skew_weight: float, out_dir: str, session_factory) ->
 
 
 def _timestamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
 def run_backfill(args) -> None:

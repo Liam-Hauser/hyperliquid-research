@@ -2,10 +2,10 @@ import json
 import threading
 
 import pytest
+from _fakes import make_asset
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
-from _fakes import make_asset
 from research.marketdata.schema import Bbo, Trade
 from research.marketdata.writer import BatchWriter, reload_jsonl
 

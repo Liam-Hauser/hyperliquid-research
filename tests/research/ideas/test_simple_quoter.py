@@ -1,5 +1,5 @@
-from research.domain.market_state import AssetState, Bar
 from research.config import SimpleQuoterConfig
+from research.domain.market_state import AssetState, Bar
 from research.ideas.simple_quoter import SimpleQuoterIdea, annualize
 
 

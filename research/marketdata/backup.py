@@ -7,13 +7,14 @@ environment, never on a command line or in a message, and they never prompt (`--
 
 from __future__ import annotations
 
+import glob
 import os
 import re
 import shutil
 import subprocess
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import text
@@ -47,26 +48,38 @@ def _major_reported_by(tool: str) -> int | None:
     return int(found.group(1)) if found else None
 
 
+def _install_patterns() -> list[str]:
+    """Where installers put the PostgreSQL tools, ``{major}`` standing for the major version."""
+    if os.name == "nt":
+        return [os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "PostgreSQL", "{major}", "bin")]
+    return ["/opt/homebrew/opt/postgresql@{major}/bin", "/usr/local/opt/postgresql@{major}/bin",   # Homebrew
+            "/Applications/Postgres.app/Contents/Versions/{major}/bin",
+            "/Library/PostgreSQL/{major}/bin",                                                     # EDB, macOS
+            "/usr/lib/postgresql/{major}/bin", "/usr/pgsql-{major}/bin"]                           # Debian, Red Hat
+
+
 def find_pg_tool(name: str, server_major: int) -> Path:
     """``pg_dump`` / ``pg_restore`` of the server's major version, else of the lowest newer one. Never a newer one
     when the server's is installed: a dump from a newer pg_dump may not restore on the PostgreSQL 17 of another
-    machine, and an older tool refuses the server. Looks on PATH (asking the tool its version) and in
-    ``<ProgramFiles>/PostgreSQL/<major>/bin``."""
+    machine, and an older tool refuses the server. Looks on PATH (asking the tool its version) and in the
+    folders PostgreSQL's installers use (``_install_patterns``)."""
     candidates: dict[int, Path] = {}
-    root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "PostgreSQL"
-    for folder in sorted(root.glob("[0-9]*"), key=lambda d: d.name):
-        if folder.name.isdigit() and (found := shutil.which(name, path=str(folder / "bin"))):
-            candidates[int(folder.name)] = Path(found)
+    patterns = _install_patterns()
+    for pattern in reversed(patterns):   # the first pattern wins a tie
+        for bin_dir in glob.glob(pattern.format(major="[0-9]*")):
+            major = re.fullmatch(re.escape(pattern).replace(r"\{major\}", r"(\d+)"), bin_dir)
+            if major and (found := shutil.which(name, path=bin_dir)):
+                candidates[int(major.group(1))] = Path(found)
     on_path = shutil.which(name)
     path_major = _major_reported_by(on_path) if on_path else None
-    if path_major is not None:
+    if on_path and path_major is not None:
         candidates[path_major] = Path(on_path)   # PATH is the user's own choice: it wins a tie
     usable = [major for major in candidates if major >= server_major]
     if usable:
         return candidates[min(usable)]
     raise SystemExit(f"{name} for PostgreSQL {server_major} or newer not found: searched PATH "
                      f"({f'found major {path_major}' if path_major is not None else 'not found'}) and "
-                     f"{root}{os.sep}<major>{os.sep}bin (majors with {name}: {sorted(candidates) or 'none'}). "
+                     f"{', '.join(p.format(major='<major>') for p in patterns)} (majors with {name}: {sorted(candidates) or 'none'}). "
                      f"Install the PostgreSQL {server_major} command line tools or put their folder on PATH.")
 
 
@@ -115,7 +128,7 @@ def backup_database(url: str, out_dir: Path, *, now_utc: datetime) -> BackupResu
                          f"database is {size / 1024 ** 3:.1f} GB and a backup needs "
                          f"{FREE_SPACE_FACTOR:g}x that to be safe")
     pg_dump, pg_restore = find_pg_tool("pg_dump", major), find_pg_tool("pg_restore", major)
-    final = out_dir / f"{parsed.database}_{now_utc.astimezone(timezone.utc):%Y-%m-%dT%H%M}Z.dump"
+    final = out_dir / f"{parsed.database}_{now_utc.astimezone(UTC):%Y-%m-%dT%H%M}Z.dump"
     if final.exists():
         raise SystemExit(f"{final} already exists (backups are named by the minute); not overwriting it")
     partial = final.with_name(final.name + ".partial")
@@ -190,7 +203,7 @@ def add_backup_parser(subparsers) -> None:
 
 
 def run_backup(args) -> None:
-    result = backup_database(db.database_url(), args.out, now_utc=datetime.now(timezone.utc))
+    result = backup_database(db.database_url(), args.out, now_utc=datetime.now(UTC))
     needs = f"  made by pg_dump {result.pg_dump_major}: restore needs PostgreSQL {result.pg_dump_major} or newer" \
         if result.pg_dump_major else ""
     print(f"wrote {result.path}  {result.size_bytes / 1024 ** 2:,.1f} MB  in {result.seconds:,.0f} s{needs}")

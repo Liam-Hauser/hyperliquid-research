@@ -6,7 +6,6 @@ Capital per unit perp notional is 1 + 1/L (the spot leg's notional plus the perp
 additive in the returns: a fixed capital, no reinvestment.
 """
 import math
-from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -14,7 +13,11 @@ import pandas as pd
 
 from research.perp_arb.accounting import COMPONENTS
 from research.stats import (
-    block_bootstrap_sharpe_ci_rows, default_block_length, default_hac_lags, hac_sharpe_rows, percentile,
+    block_bootstrap_sharpe_ci_rows,
+    default_block_length,
+    default_hac_lags,
+    hac_sharpe_rows,
+    percentile,
 )
 
 HOURS_PER_YEAR = 8760
@@ -23,12 +26,12 @@ CAPITALS_USD = (1_000, 10_000)
 BOOTSTRAP_RESAMPLES = 500
 
 
-def margin_cost(held: np.ndarray, r_8h: np.ndarray, leverage: float) -> np.ndarray:
+def margin_cost(held: np.ndarray, r_8h: np.ndarray, leverage: float | np.ndarray) -> np.ndarray:
     """Per row, the financing cost of the perp margin per unit notional: |held| r_8h / 8 / L."""
     return np.abs(held).astype(float) * r_8h / 8 / leverage
 
 
-def capital_returns(total: np.ndarray, margin: np.ndarray, leverage: float) -> np.ndarray:
+def capital_returns(total: np.ndarray, margin: np.ndarray, leverage: float | np.ndarray) -> np.ndarray:
     """Excess return on capital per hour: (total - margin) / (1 + 1/L), margin = margin_cost.
 
     The perp margin earns nothing on Hyperliquid, so it also costs r. Applied to every row: an exit row has held 0
@@ -124,14 +127,14 @@ def period_masks(times: pd.DatetimeIndex, regime_id: np.ndarray, overlap_start=N
     return masks
 
 
-def leg_notional_usd(capital_usd: float, leverage: float) -> float:
+def leg_notional_usd[T: (float, np.ndarray)](capital_usd: float, leverage: T) -> T:
     """Notional of each leg that capital supports: spot N + perp margin N/L = C."""
     return capital_usd * leverage / (1 + leverage)
 
 
 def summarise_arrays(values: np.ndarray, components: dict[str, np.ndarray], held: np.ndarray, margin: np.ndarray,
                      hold_hours: np.ndarray, perp_side: np.ndarray, trade_first: np.ndarray, trade_last: np.ndarray,
-                     adverse_moves: np.ndarray, *, leverages: Sequence[float], maintenance_margin: float,
+                     adverse_moves: np.ndarray, *, leverages: np.ndarray, maintenance_margin: float,
                      bootstrap: bool) -> dict:
     """One period's metrics at every leverage at once, on numpy arrays (the ladder's hot path): values the period's
     capital returns and margin (margin_cost) its financing, one row per leverage ((leverages, n) arrays),
@@ -153,7 +156,6 @@ def summarise_arrays(values: np.ndarray, components: dict[str, np.ndarray], held
     returns_conditional_on_survival is True when n_liquidated > 0: the period's returns assume those trades
     survived, so they are not the returns of a strategy that would have been liquidated."""
     n = values.shape[1]
-    leverages = np.asarray(leverages, dtype=float)
     nan = np.full(len(leverages), math.nan)
     n_trades = len(hold_hours)
     mean_hold = float(hold_hours.mean()) if n_trades else math.nan

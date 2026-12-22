@@ -1,10 +1,11 @@
-# Exact versions the test suite passed with (Python 3.13, Windows). Install with
+# Exact versions the test suite passed with (Python 3.13; Windows, macOS and Linux). Install with
 #   pip install -r requirements-dev.txt -c constraints.txt
 # so a reinstall in the middle of a campaign gets the same packages, not whatever pip resolves that day.
 # requirements*.txt stay the loose, human-edited lists; regenerate this file from a venv that passes the suite
 # (the dependency closure of requirements-dev.txt only), and tests/test_dependencies.py checks the two agree.
 
 alembic==1.19.1
+ast_serialize==0.13.1
 certifi==2026.7.22
 charset-normalizer==3.5.1
 colorama==0.4.6
@@ -16,12 +17,16 @@ greenlet==3.5.5
 idna==3.19
 iniconfig==2.3.0
 kiwisolver==1.5.0
+librt==0.17.0
 Mako==1.4.1
 MarkupSafe==3.0.3
 matplotlib==3.11.1
+mypy==2.5.0
+mypy_extensions==1.2.0
 numpy==2.5.2
 packaging==26.3
 pandas==3.0.5
+pathspec==1.1.1
 pillow==12.3.0
 pluggy==1.6.0
 psycopg2-binary==2.9.12
@@ -29,13 +34,14 @@ py-cpuinfo2==10.1.1
 pyarrow==26.0.1
 Pygments==2.21.0
 pyparsing==3.3.2
-pytest==9.1.1
 pytest-benchmark==5.3.1
 pytest-mock==3.15.1
+pytest==9.1.1
 python-dateutil==2.9.0.post0
 python-dotenv==1.2.3
-requests==2.34.2
 requests-mock==1.12.1
+requests==2.34.2
+ruff==0.17.8
 six==1.17.0
 SQLAlchemy==2.0.52
 typing_extensions==4.16.0

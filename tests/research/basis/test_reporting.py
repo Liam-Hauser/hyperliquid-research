@@ -1,9 +1,9 @@
 import csv
 import json
 
-from research.data.equivalence import Group, GroupLeg, Rejection
 from research.basis.reporting import DISCLAIMER, write_screen_report
 from research.basis.screener import ScreenConfig, rank_results, screen_pair
+from research.data.equivalence import Group, GroupLeg, Rejection
 
 
 def test_report_files_disclaimer_placement_and_parseable_csvs(tmp_path, build_rows):

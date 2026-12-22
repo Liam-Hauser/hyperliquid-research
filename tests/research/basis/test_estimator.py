@@ -1,8 +1,7 @@
 import pytest
 
 from research.basis.calendar import HOUR_MS, Weekend, placebo_anchor_ms
-from research.basis.estimator import (evaluate_window, placebo_window, round_trip_cost_bps,
-                                       sensitivity_surface, weekend_window)
+from research.basis.estimator import evaluate_window, placebo_window, round_trip_cost_bps, sensitivity_surface, weekend_window
 
 A = 1_000 * HOUR_MS          # an arbitrary anchor on the hour grid
 EXIT = A + 50 * HOUR_MS

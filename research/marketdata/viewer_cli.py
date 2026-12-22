@@ -4,23 +4,31 @@ None of them starts a collector, so they never take its instance lock."""
 
 from __future__ import annotations
 
+import functools
 import json
 import os
-import shutil
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from research import db
 from research.cli_types import number
 from research.marketdata import status_page
 from research.marketdata.dashboard import (
-    FOOTER_ROWS, HEADER_ROWS, RemoteFrame, TerminalDashboard, dashboard_supported, glyphs_for, render,
-    windows_key,
+    FOOTER_ROWS,
+    HEADER_ROWS,
+    RemoteFrame,
+    TerminalDashboard,
+    dashboard_supported,
+    glyphs_for,
+    render,
 )
 from research.marketdata.inventory import InventoryView, make_loader, print_plain, run_viewer
-from research.marketdata.status_file import DEFAULT_PATH as DEFAULT_STATUS_FILE, parse_status, status_age_s
+from research.marketdata.stablecoins import QuoteInfo
+from research.marketdata.status_file import DEFAULT_PATH as DEFAULT_STATUS_FILE
+from research.marketdata.status_file import CollectorSnapshot, Extras, parse_status, status_age_s
+from research.marketdata.terminal import key_input, read_key, terminal_size
 
 # The status page retries a failed bind this often (Tailscale's address appears only once it is up).
 STATUS_PAGE_RETRY_S = 30.0
@@ -48,9 +56,9 @@ def run_inventory(args) -> None:
         print_plain(loader, sys.stdout)
         return
     try:
-        run_viewer(InventoryView(loader), stream=sys.stdout, key_source=windows_key,
-                   size=lambda: tuple(shutil.get_terminal_size((120, 40))),
-                   glyphs=glyphs_for(sys.stdout), color=True)
+        with key_input(sys.stdout):
+            run_viewer(InventoryView(loader), stream=sys.stdout, key_source=read_key,
+                       size=functools.partial(terminal_size, (120, 40)), glyphs=glyphs_for(sys.stdout), color=True)
     except KeyboardInterrupt:
         pass
 
@@ -74,8 +82,8 @@ class StatusWatcher:
         self.path = Path(path)
         self._clock = clock
         self._raw: bytes | None = None
-        self._doc: dict | None = None
-        self._parsed: tuple | None = None     # (snapshot, quotes, extras) of the last good file
+        self._doc: dict = {}                  # the last good file, and what it says
+        self._parsed: tuple[CollectorSnapshot, QuoteInfo, Extras] | None = None
         self._message = "no status file yet"
 
     def __call__(self) -> RemoteFrame | str:
@@ -97,12 +105,13 @@ class StatusWatcher:
                     self._message = f"{self.path}: {exc}; waiting"
         if self._parsed is None:
             return self._message
-        return RemoteFrame(*self._parsed, status_age_s(self._doc, self._clock()))
+        snap, quotes, extras = self._parsed
+        return RemoteFrame(snap, quotes, extras, status_age_s(self._doc, self._clock()))
 
 
-def run_watch(args, *, stream=None, key_source: Callable[[], str | None] = windows_key,
+def run_watch(args, *, stream=None, key_source: Callable[[], str | None] = read_key,
               size: Callable[[], tuple[int, int]] | None = None,
-              source: Callable[[], "RemoteFrame | str"] | None = None,
+              source: Callable[[], RemoteFrame | str] | None = None,
               sleep: Callable[[float], None] = time.sleep) -> int:
     """Draw the collector's dashboard from its status file until q/Esc/Ctrl+C. Keys are polled every
     ``WATCH_POLL_S``; the file is read and the screen redrawn about once a second. Not a terminal:
@@ -114,7 +123,7 @@ def run_watch(args, *, stream=None, key_source: Callable[[], str | None] = windo
         if isinstance(frame, str):
             print(frame, file=stream)
             return 1
-        lines = render(frame.snap, frame.extras, width=shutil.get_terminal_size((120, 40)).columns,
+        lines = render(frame.snap, frame.extras, width=terminal_size((120, 40))[0],
                        height=len(frame.snap.coins) + HEADER_ROWS + FOOTER_ROWS, color=False,
                        glyphs=glyphs_for(stream), quotes=frame.quotes, age_s=frame.age_s, remote=True)
         print("\n".join(line.rstrip() for line in lines), file=stream)

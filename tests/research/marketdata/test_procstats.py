@@ -1,3 +1,4 @@
+import mmap
 from unittest.mock import patch
 
 from research.marketdata import procstats
@@ -12,6 +13,14 @@ def test_peak_rss_keeps_a_freed_allocation():
     block = b"\x01" * (64 * 2**20)            # written, so its pages are resident
     del block
     assert procstats.peak_rss_mb() >= resident_before + 60
+
+
+def test_rss_falls_again_when_memory_is_returned():
+    size = 64 * 2**20
+    with mmap.mmap(-1, size) as block:        # unlike bytes, returned to the system at once when closed
+        block.write(b"\x01" * size)
+        held = procstats.rss_mb()
+    assert procstats.rss_mb() <= held - 60
 
 
 def test_cpu_meter_reports_between_readings_and_a_window_holds_the_value_back():

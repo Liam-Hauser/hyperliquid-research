@@ -10,7 +10,14 @@ from sqlalchemy import select
 
 from research.marketdata import data
 from research.marketdata.schema import (
-    Asset, AssetCtx, Bbo, Connection, ConnectionSubscription, FundingRate, Run, Trade,
+    Asset,
+    AssetCtx,
+    Bbo,
+    Connection,
+    ConnectionSubscription,
+    FundingRate,
+    Run,
+    Trade,
 )
 from research.marketdata.stablecoins import StableMap
 from research.timeutil import parse_time
@@ -268,7 +275,7 @@ def test_unknown_coin_raises(md_session, md_session_factory):
 
 def test_coverage_and_gaps_across_two_runs(md_session, md_session_factory):
     btc = _asset(md_session, "BTC")
-    eth = _asset(md_session, "ETH", index=1)
+    _asset(md_session, "ETH", index=1)
     run1 = Run(kind="collector", init_time=DAY, ended_time=DAY + 10 * M)
     run2 = Run(kind="collector", init_time=DAY + 20 * M, ended_time=DAY + 30 * M)
     md_session.add_all([run1, run2])

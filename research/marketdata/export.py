@@ -18,7 +18,8 @@ however large the run is. A run that is still collecting is exported as a snapsh
 A range ``[start, end)`` takes the rows whose ``server_time`` lies in it from every
 connection of every run that overlaps it; ``coverage.csv`` is clipped to it, so the time between two
 runs shows up as a gap. The one addition: each spot pair also brings its last bbo row before the start and
-its coverage from there (see ``_quotes_in_force``), so ``usdc_rate`` reads the same as from the database. ``research.marketdata.data`` reads these folders back (``source=<folder>``).
+its coverage from there (see ``_quotes_in_force``), so ``usdc_rate`` reads the same as from the database.
+``research.marketdata.data`` reads these folders back (``source=<folder>``).
 """
 
 from __future__ import annotations
@@ -27,9 +28,11 @@ import csv
 import re
 import shutil
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
-from typing import Callable
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -98,7 +101,7 @@ def selection_from_logs(run_id: int, log_dir: str | Path) -> dict[str, float]:
 @dataclass(frozen=True)
 class _Table:
     name: str                    # the file stem
-    model: type
+    model: Any                   # the ORM class
     columns: tuple[str, ...]     # written after ``coin``, in file order
     flag: str | None             # the computed bool column, written last
     order: tuple[str, ...]       # row order, coin first
@@ -154,6 +157,10 @@ def _snapshot_cutoff(scope: RangeScope, window: tuple[int, int] | None) -> int |
 
 def _now(given_ms: int | None) -> int:
     return now_ms() if given_ms is None else given_ms
+
+
+def _is_seed(seed_ids: np.ndarray, chunk: dict[str, pa.Array]) -> np.ndarray:
+    return np.isin(chunk["id"].to_numpy(), seed_ids)
 
 
 def export_run(session_factory, run_id: int, out_dir: str | Path, *, now_ms: int | None = None,
@@ -267,7 +274,8 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
         return [*([col >= lo] if lo is not None else []), *([col < hi] if hi is not None else [])]
     first_run = next(iter(runs.values()))
     funding_span = clip or (first_run.init_time, scope.run_end[first_run.id])
-    quote_ids, quote_spans = [], []
+    quote_ids: list[int] = []
+    quote_spans: list[tuple] = []
     if lo_ms is not None:
         with session_factory() as session:
             quote_ids, quote_spans = _quotes_in_force(
@@ -300,9 +308,9 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
             if table.flag == "is_snapshot":     # the first row of each (connection, coin) is its starting state
                 seed_ids = first_row_ids(session, table.name, conn_ids, coin_ids, hi_ms)
                 seeds = np.fromiter(seed_ids, "int64", len(seed_ids))
-                flag = lambda chunk: np.isin(chunk["id"].to_numpy(), seeds)       # noqa: E731
+                flag = partial(_is_seed, seeds)
             elif table.flag == "replay":
-                flag = lambda chunk: database_replay(session, chunk)              # noqa: E731
+                flag = partial(database_replay, session)
             if table.name == "bbo" and quote_ids:      # rows before the range, whatever their connection
                 wanted_rows = or_(wanted_rows, Bbo.id.in_(quote_ids))
             query = (select(*(getattr(model, c) for c in read)).where(wanted_rows)
@@ -316,7 +324,7 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
                     at = chunk[table.time].to_numpy()
                     # sorted by coin, then time: each coin is one run of rows, first and last time at its ends
                     present, start, count = np.unique(coin_id, return_index=True, return_counts=True)
-                    for cid, i, k in zip(present.tolist(), start.tolist(), count.tolist()):
+                    for cid, i, k in zip(present.tolist(), start.tolist(), count.tolist(), strict=True):
                         name = name_of[cid]
                         counts[table.name][name] = counts[table.name].get(name, 0) + k
                         if observed:
@@ -479,7 +487,8 @@ Collected from Hyperliquid's public websocket (`bbo`, `trades` and `activeAssetC
 | `asset_ctx.parquet` | every change of a perp's oracle/mark/funding context (empty for spot pairs) |
 | `funding.parquet` | the settled hourly funding rates inside the span above (from the exchange's history) |
 | `coverage.csv` | when each (coin, channel) was being collected — anything outside is a **gap**, not a quiet market |
-| `coins.csv` | per coin: type (`native`, `hip3`, `spot`), stablecoin, size decimals, row counts per file, first/last row, minutes covered, gaps, 24 h volume when selected |
+| `coins.csv` | per coin: type (`native`, `hip3`, `spot`), stablecoin, size decimals, row counts per file, first/last \
+row, minutes covered, gaps, 24 h volume when selected |
 
 `first_utc` can be earlier than the collection start: on (re)subscribe Hyperliquid re-sends a coin's
 last trades, which may be minutes or hours old on quiet coins. They are real trades, kept as received.

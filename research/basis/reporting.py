@@ -12,8 +12,8 @@ import json
 import os
 from dataclasses import asdict
 
-from research.data.equivalence import Group, Rejection
 from research.basis.screener import PairResult, ScreenConfig
+from research.data.equivalence import Group, Rejection
 
 DISCLAIMER = (
     "Absolute figures are not predictive of live performance: the screener uses hourly candle closes, "

@@ -53,8 +53,8 @@ class SimulationEngine:
 
                 self.ledger.accrue_funding(asset, bar)
 
-                for intent in self.resting[asset]:
-                    fills = self.execution_model.fill(intent, bar)
+                for resting in self.resting[asset]:
+                    fills = self.execution_model.fill(resting, bar)
                     self.ledger.apply(asset, fills)  # applied in fill()'s returned order
 
                 history = tuple(asset_bars[: idx + 1])  # through and including bar_k -- now fully realized

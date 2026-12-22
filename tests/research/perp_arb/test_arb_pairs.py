@@ -1,16 +1,22 @@
 import copy
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 import pytest
+from arb_fakes import FakeClient, candle
 
 from research.perp_arb import pairs
 from research.perp_arb.pairs import (
+    DEFAULT_COINS,
+    DISCOVERY_COLUMNS,
+    SPOT_PAIRS,
+    THIN_COINS,
     _match_base_token,
-    DEFAULT_COINS, DISCOVERY_COLUMNS, SPOT_PAIRS, THIN_COINS, discover_pairs, spot_basis_snapshot, spot_pair_of,
+    discover_pairs,
+    spot_basis_snapshot,
+    spot_pair_of,
     validate_spot_pairs,
 )
-from arb_fakes import FakeClient, candle
 
 SPOT_META = {
     "tokens": [{"index": 0, "name": "USDC"}, {"index": 197, "name": "UBTC"}, {"index": 150, "name": "HYPE"}],
@@ -88,9 +94,9 @@ def test_spot_basis_snapshot_keys_ctx_by_coin():
     assert list(frame.columns) == ["pair", "base_token", "wrapped", "spot_mid", "oracle_px", "basis_bp"]
 
 
-NOW_MS = int(datetime(2026, 12, 6, tzinfo=timezone.utc).timestamp() * 1000)
+NOW_MS = int(datetime(2026, 12, 6, tzinfo=UTC).timestamp() * 1000)
 DAY_MS = 86_400_000
-FIRST_BTC_BAR_MS = int(datetime(2024, 11, 1, tzinfo=timezone.utc).timestamp() * 1000)
+FIRST_BTC_BAR_MS = int(datetime(2024, 11, 1, tzinfo=UTC).timestamp() * 1000)
 
 DISCOVERY_PERP_META = {"universe": [{"name": "BTC"}, {"name": "kPEPE"}, {"name": "HYPE"}, {"name": "ETH"},
                                     {"name": "OLD", "isDelisted": True}]}

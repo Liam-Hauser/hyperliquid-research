@@ -35,7 +35,7 @@ A row whose needed mark or rate is missing, or that is not tradable while a trad
 closes into it, contributes 0 for that input and is flagged `gap`: the exit mark is the last tradable row's.
 A non-finite cost (fee, half-spread, borrow) is an error, never a silent 0.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
@@ -47,6 +47,11 @@ TRADE_COLUMNS = ["coin", "perp_side", "entry_time", "exit_time", "hours", "conve
 COMPONENTS = ["convergence_pnl", "funding_pnl", "rate_pnl", "borrow_pnl", "fee_pnl", "spread_pnl"]
 HOUR_MS = 3_600_000
 SPREAD_COLUMNS = ("spot_half_spread", "perp_half_spread")
+
+
+def _absent() -> np.ndarray:
+    """The arrays of the marks a frame does not have."""
+    return np.empty(0)
 
 
 @dataclass(frozen=True)
@@ -62,11 +67,11 @@ class MarketArrays:
     r_8h: np.ndarray
     half_spread: np.ndarray
     marks: str
-    premium_change: np.ndarray | None = None       # premium marks: p_h - p_{h-1}
-    perp_close: np.ndarray | None = None           # price marks: the closes and their changes
-    spot_close: np.ndarray | None = None
-    perp_change: np.ndarray | None = None
-    spot_change: np.ndarray | None = None
+    premium_change: np.ndarray = field(default_factory=_absent)           # premium marks: p_h - p_{h-1}
+    perp_close: np.ndarray = field(default_factory=_absent)               # price marks: the closes and their changes
+    spot_close: np.ndarray = field(default_factory=_absent)
+    perp_change: np.ndarray = field(default_factory=_absent)
+    spot_change: np.ndarray = field(default_factory=_absent)
 
 
 def _previous(values: np.ndarray, first) -> np.ndarray:

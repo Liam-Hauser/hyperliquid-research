@@ -11,21 +11,29 @@ from __future__ import annotations
 
 import collections
 import logging
-import os
-import shutil
 import sys
 import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Iterable, TextIO
+from typing import TYPE_CHECKING, TextIO
 
 from research.marketdata.procstats import CpuMeter, rss_mb
 from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo
 from research.marketdata.status_file import CollectorSnapshot, Extras
-from research.timeutil import format_utc
+from research.marketdata.terminal import enable_ansi, key_input, read_key, terminal_size
 from research.marketdata.view import (
-    EVENT_LINES, RateTracker, coin_rows, collector_state, db_state, disk_level, fmt_duration,
-    outage_count, queue_level, recent_events,
+    EVENT_LINES,
+    RateTracker,
+    coin_rows,
+    collector_state,
+    db_state,
+    disk_level,
+    fmt_duration,
+    outage_count,
+    queue_level,
+    recent_events,
 )
+from research.timeutil import format_utc
 
 if TYPE_CHECKING:
     from research.marketdata.inventory import InventoryView
@@ -110,7 +118,7 @@ def render_message(message: str, *, width: int, height: int, color: bool,
     """A frame that is only a message (e.g. ``watch`` before the status file exists)."""
     lines = [fit_line(rule(f"hl collector {glyphs['sep']} watch", width, YELLOW), width, color), "",
              fit_line([(f" {message}", YELLOW)], width, color), ""]
-    lines.append(fit_line([(f" [q] quit", DIM)], width, color))
+    lines.append(fit_line([(" [q] quit", DIM)], width, color))
     return lines[:max(1, height)]
 
 
@@ -217,50 +225,12 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
     return [fit_line(segs, width, color) for segs in lines]
 
 
-def _console_mode(kernel32, std_handle: int) -> tuple[int, int] | None:
-    """(handle, mode) of a standard console handle (-10 stdin, -11 stdout, -12 stderr); None if it
-    is not a console."""
-    import ctypes
-    handle = kernel32.GetStdHandle(std_handle)
-    mode = ctypes.c_uint32()
-    return (handle, mode.value) if kernel32.GetConsoleMode(handle, ctypes.byref(mode)) else None
-
-
-def enable_ansi(stream: TextIO) -> bool:
-    """Turn on ANSI escape handling for a Windows console (no-op elsewhere); False if impossible."""
-    if os.name != "nt":
-        return True
-    try:
-        import ctypes
-        kernel32 = ctypes.WinDLL("kernel32")
-        console = _console_mode(kernel32, -11 if stream is sys.stdout else -12)
-        return console is not None and bool(kernel32.SetConsoleMode(console[0], console[1] | 0x0004))
-    except Exception:  # noqa: BLE001
-        return False
-
-
-_SPECIAL_KEYS = {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn", "G": "home", "O": "end",
-                 "K": "left", "M": "right"}
 _SCROLL_KEYS = {"up": -1, "k": -1, "down": 1, "j": 1}
-
-
-def windows_key() -> str | None:
-    """A pending key press from the Windows console, if any (never blocks)."""
-    try:
-        import msvcrt
-    except ImportError:
-        return None
-    if not msvcrt.kbhit():
-        return None
-    key = msvcrt.getwch()
-    if key in ("\x00", "\xe0"):   # function/arrow keys arrive as a prefix + code (F10 = "\x00" "D")
-        return _SPECIAL_KEYS.get(msvcrt.getwch())
-    return key
 
 
 # -- events from the log ------------------------------------------------------------------------
 
-_CONTROL_TO_SPACE = {i: " " for i in [*range(32), 127]}
+_CONTROL_TO_SPACE = dict.fromkeys([*range(32), 127], " ")
 
 
 class EventBuffer(logging.Handler):
@@ -275,6 +245,7 @@ class EventBuffer(logging.Handler):
         self.errors = 0
 
     def snapshot(self) -> tuple[tuple[tuple[str, int, str], ...], int]:
+        assert self.lock is not None   # Handler.__init__ made it
         with self.lock:   # other threads append under the handler lock
             return tuple(self.events), self.errors
 
@@ -302,7 +273,7 @@ class TerminalDashboard:
     restored when hidden or closed. ``key_source`` returns a pending key or None."""
 
     def __init__(self, console: logging.Handler | None = None, *, stream: TextIO | None = None,
-                 key_source: Callable[[], str | None] = windows_key, color: bool = True,
+                 key_source: Callable[[], str | None] = read_key, color: bool = True,
                  visible: bool = True, size: Callable[[], tuple[int, int]] | None = None,
                  redraw_interval_s: float = 1.0,
                  inventory: InventoryView | None = None, quotes: QuoteInfo = NO_QUOTES) -> None:
@@ -321,10 +292,10 @@ class TerminalDashboard:
         self._offset = 0
         self._inventory = inventory      # opened with "i"; loads only while open
         self._quotes = quotes
-        self._inventory_open = False
+        self._overview: InventoryView | None = None      # the inventory while it is open
         self._seen_version = -1
-        self._saved_input_mode: tuple[int, int] | None = None
-        self._size = size or (lambda: tuple(shutil.get_terminal_size((110, 40))))
+        self._key_input = key_input(self._stream)
+        self._size = size or terminal_size
         self._events = EventBuffer()
         self._rates = RateTracker()
         self._cpu = CpuMeter(CPU_WINDOW_S)
@@ -339,7 +310,7 @@ class TerminalDashboard:
         if not self._started:
             self._started = True
             logging.getLogger().addHandler(self._events)
-            self._disable_quick_edit()
+            self._key_input.__enter__()
             if self._want_visible:
                 self._show()
         width, height = self._size()
@@ -347,14 +318,14 @@ class TerminalDashboard:
         changed = False
         while (key := self._keys()) is not None:
             if key.lower() == "d":
-                if self._shown and self._inventory_open:   # hiding also stops the overview
-                    self._inventory_open = False
-                    self._inventory.close()
+                if self._shown and self._overview is not None:   # hiding also stops the overview
+                    self._overview.close()
+                    self._overview = None
                 self._hide() if self._shown else self._show()
             elif key.lower() == "i" and self._inventory is not None and self._shown:
-                self._inventory_open = not self._inventory_open
-                self._inventory.open() if self._inventory_open else self._inventory.close()
-            elif self._inventory_open and self._inventory.key(key, max(1, height - 10)):
+                self._overview = self._inventory if self._overview is None else None
+                self._inventory.open() if self._overview is not None else self._inventory.close()
+            elif self._overview is not None and self._overview.key(key, max(1, height - 10)):
                 pass
             elif key in _SCROLL_KEYS:
                 self._offset += _SCROLL_KEYS[key]
@@ -368,7 +339,7 @@ class TerminalDashboard:
                 continue
             changed = True
         now = time.monotonic()
-        if self._inventory_open and self._inventory.version != self._seen_version:
+        if self._overview is not None and self._overview.version != self._seen_version:
             changed = True                      # new data arrived from the loader
         if not self._shown or (not changed and now - self._last_draw < self._redraw_interval_s):
             return
@@ -379,21 +350,20 @@ class TerminalDashboard:
                                    glyphs=self._glyphs)
         else:
             lines = self._frame_lines(frame, width, height, page)
-        if self._inventory_open:
-            self._seen_version = self._inventory.version
-            lines = self._inventory.render(width=max(40, width - 1), height=height,
-                                           glyphs=self._glyphs, color=self._color, status=lines[:4])
+        if self._overview is not None:
+            self._seen_version = self._overview.version
+            lines = self._overview.render(width=max(40, width - 1), height=height,
+                                          glyphs=self._glyphs, color=self._color, status=lines[:4])
         self._write(paint(lines))
 
     def _frame_lines(self, frame: CollectorSnapshot | RemoteFrame, width: int, height: int,
                      page: int) -> list[str]:
         remote = isinstance(frame, RemoteFrame)
-        snap = frame.snap if remote else frame
+        if isinstance(frame, CollectorSnapshot):
+            extras = Extras(self._cpu.percent(), rss_mb(), *self._events.snapshot())
+            frame = RemoteFrame(frame, self._quotes, extras, None)
+        snap, quotes, extras, age_s = frame.snap, frame.quotes, frame.extras, frame.age_s
         self._offset = clamp_offset(self._offset, len(snap.coins), page)
-        if remote:   # the collector's numbers
-            extras, quotes, age_s = frame.extras, frame.quotes, frame.age_s
-        else:
-            extras, quotes, age_s = Extras(self._cpu.percent(), rss_mb(), *self._events.snapshot()), self._quotes, None
         return render(snap, extras, width=max(40, width - 1), height=height, color=self._color,
                       glyphs=self._glyphs, offset=self._offset, quotes=quotes, rates=self._rates.update(snap),
                       remote=remote, age_s=age_s)
@@ -402,14 +372,15 @@ class TerminalDashboard:
         if self._closed:
             return
         self._closed = True
-        if self._inventory_open:
-            self._inventory.close()
+        if self._overview is not None:
+            self._overview.close()
         try:
             if self._shown:
                 self._hide(announce=False)
         finally:
             logging.getLogger().removeHandler(self._events)
-            self._restore_quick_edit()
+            if self._started:
+                self._key_input.__exit__(None, None, None)
 
     # internals
     def _show(self) -> None:
@@ -425,34 +396,6 @@ class TerminalDashboard:
         self._write(LEAVE_SCREEN)
         if announce:
             self._write("dashboard hidden -- press d to show it again\n")
-
-    def _disable_quick_edit(self) -> None:
-        """Classic cmd/conhost pauses all console output while text is selected (QuickEdit), which
-        would block the collector's main loop on a write; turn it off until close(). Windows
-        Terminal does not pause on selection; this is a no-op where it does not apply (and for a
-        stream that is not the real console)."""
-        if os.name != "nt" or self._stream is not sys.stdout:
-            return
-        try:
-            import ctypes
-            kernel32 = ctypes.WinDLL("kernel32")
-            console = _console_mode(kernel32, -10)            # stdin: QuickEdit is an input mode
-            quick_edit, extended = 0x0040, 0x0080
-            if console and console[1] & quick_edit and kernel32.SetConsoleMode(
-                    console[0], (console[1] & ~quick_edit) | extended):
-                self._saved_input_mode = console
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _restore_quick_edit(self) -> None:
-        saved, self._saved_input_mode = self._saved_input_mode, None
-        if saved is None:
-            return
-        try:
-            import ctypes
-            ctypes.WinDLL("kernel32").SetConsoleMode(saved[0], saved[1])
-        except Exception:  # noqa: BLE001
-            pass
 
     def _write(self, text: str) -> None:
         try:

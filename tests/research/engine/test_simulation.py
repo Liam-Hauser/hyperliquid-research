@@ -1,8 +1,10 @@
+import pytest
+
 from research.domain.market_state import Bar
-from research.ideas.base import Idea, Quote, TargetInventory
 from research.engine.execution_models import TouchFillExecutionModel
 from research.engine.ledger import PortfolioLedger
 from research.engine.simulation import SimulationEngine
+from research.ideas.base import Idea, Quote, TargetInventory
 
 
 def _bar(t_ms, close, low=None, high=None, funding_rate=None):
@@ -51,11 +53,8 @@ def test_engine_rejects_mismatched_idea_and_execution_model():
         def fill(self, intent, bar):
             return []
 
-    try:
+    with pytest.raises(ValueError):
         SimulationEngine(bars, idea, FakeTargetInventoryExecutionModel(), PortfolioLedger(), config=None)
-        assert False, "should have raised on mismatched intent_type"
-    except ValueError:
-        pass
 
 
 def test_decision_sees_history_through_current_bar_not_future():

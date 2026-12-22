@@ -1,8 +1,8 @@
 """Read/write ORM mappings onto the market-data database's tables. The ORM never
 creates or migrates them: alembic_marketdata/ builds them in an empty database
 (see .env.example), tested equal to the owner's private schema repository
-(market_making_hyperliquid), whose chain migrates `hl_general` / `hl_general_test`. Same precedent as `Asset` in research/data/schema.py, but on
-its OWN declarative base (`MarketDataBase`): research.data.schema.Base's
+(market_making_hyperliquid), whose chain migrates `hl_general` / `hl_general_test`.
+Same precedent as `Asset` in research/data/schema.py, but on its OWN declarative base (`MarketDataBase`): research.data.schema.Base's
 metadata must never see these tables, because tests/research/conftest.py
 deletes every row of every table on that Base and alembic_research
 autogenerates against it.

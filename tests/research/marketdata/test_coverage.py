@@ -4,7 +4,12 @@ from sqlalchemy import text
 from test_export import PX, T0, _seed_with_crashed_middle_run
 
 from research.marketdata.coverage import (
-    gaps, last_activity, merge_intervals, scope_range, scope_run, subscription_intervals,
+    gaps,
+    last_activity,
+    merge_intervals,
+    scope_range,
+    scope_run,
+    subscription_intervals,
 )
 from research.marketdata.schema import Asset, AssetCtx, Bbo, Connection, ConnectionSubscription, Run
 

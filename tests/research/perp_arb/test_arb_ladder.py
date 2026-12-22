@@ -20,16 +20,23 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
+from arb_fakes import (
+    DAY0_MS,
+    HOUR_MS,
+    SPOT_META,
+    exit_worker_process,
+    fake_client,
+    funding_frame_rows,
+    hourly_candles,
+    raise_worker_thread_variables,
+    synthetic_btc_client,
+)
 
 from research.perp_arb import frames, ladder
 from research.perp_arb.fees import FEE_TIERS, FeeTier
 from research.perp_arb.frames import UNKNOWN_COIN_PREFIX
 from research.perp_arb.funding_function import funding_rate_hourly
 from research.perp_arb.ladder import LadderConfig, load_ladder, run_ladder
-from arb_fakes import (
-    DAY0_MS, HOUR_MS, SPOT_META, exit_worker_process, fake_client, funding_frame_rows, hourly_candles,
-    raise_worker_thread_variables, synthetic_btc_client,
-)
 
 PREMIUMS = [0.0013, 0.0043, 0.0033, 0.0018, 0.0012, 0.0013]
 RATES = [0.0001, 0.000475, 0.00035, 0.0001625, 0.0000875, 0.0001]
@@ -371,7 +378,8 @@ def test_worker_processes_run_single_threaded_blas_and_the_parent_keeps_its_envi
     with pytest.raises(RuntimeError) as raised:
         run_ladder(["BTC"], "2025-01-01", "2025-01-02", config, out_dir=str(tmp_path), client=fake_client(), workers=2)
     assert json.loads(str(raised.value)) == {"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
-    assert (os.environ.get("OPENBLAS_NUM_THREADS"), os.environ["OMP_NUM_THREADS"], os.environ.get("MKL_NUM_THREADS"))         == (None, "7", None)
+    assert (os.environ.get("OPENBLAS_NUM_THREADS"), os.environ["OMP_NUM_THREADS"], os.environ.get("MKL_NUM_THREADS")) \
+        == (None, "7", None)
 
 
 def test_interrupted_run_leaves_no_complete_looking_file(funding_loads, monkeypatch, tmp_path):

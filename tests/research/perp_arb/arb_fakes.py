@@ -77,7 +77,7 @@ def hourly_rows(totals, held=None, *, r_8h=0.0, start="2025-01-01", coin="BTC") 
     n = len(totals)
     held = [0] * n if held is None else held
     times = pd.date_range(pd.Timestamp(start, tz="UTC"), periods=n, freq="h")
-    zeros = {name: 0.0 for name in ("convergence_pnl", "funding_pnl", "rate_pnl", "borrow_pnl", "fee_pnl", "spread_pnl")}
+    zeros = dict.fromkeys(("convergence_pnl", "funding_pnl", "rate_pnl", "borrow_pnl", "fee_pnl", "spread_pnl"), 0.0)
     return pd.DataFrame({"time": times, "coin": coin, "held": pd.Series(held, dtype="int8"), "r_8h": float(r_8h),
                          **zeros, "total": pd.Series(totals, dtype=float), "gap": False})
 

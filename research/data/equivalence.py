@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import pairwise
 
 from research.data.candle_fetch import INTERVAL_MS as _INTERVAL_MS_BY_KEY
 from research.data.universe import MarketInfo
@@ -34,7 +35,7 @@ def underlying_key(ticker: str) -> str:
 @dataclass(frozen=True)
 class ScaleResult:
     ok: bool
-    scale: float | None
+    scale: float | None       # None when not ok
     reason: str | None        # "no_overlap" | "ratio_off" | "low_corr" when not ok
     n_overlap: int
     median_ratio: float | None
@@ -50,7 +51,7 @@ def _pearson(xs: list[float], ys: list[float]) -> float | None:
     syy = sum((y - my) ** 2 for y in ys)
     if sxx == 0 or syy == 0:
         return None
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / math.sqrt(sxx * syy)
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True)) / math.sqrt(sxx * syy)
 
 
 def detect_scale(ref: dict[int, float], leg: dict[int, float], min_overlap: int = 48,
@@ -72,7 +73,7 @@ def detect_scale(ref: dict[int, float], leg: dict[int, float], min_overlap: int 
     if abs(med / scale - 1.0) > ratio_tol:
         return ScaleResult(False, None, "ratio_off", len(times), med, None)
     xs, ys = [], []
-    for t0, t1 in zip(times, times[1:]):
+    for t0, t1 in pairwise(times):
         if t1 - t0 == INTERVAL_MS:
             xs.append(math.log(ref[t1] / ref[t0]))
             ys.append(math.log(leg[t1] / leg[t0]))
@@ -114,25 +115,24 @@ def group_markets(markets: list[MarketInfo], closes_by_name: dict[str, dict[int,
     for key, members in sorted(by_key.items()):
         if len({m.dex for m in members}) < 2:
             continue
-        best = None
+        candidates = []
         for cand in members:
             results = {m.name: detect_scale(closes_by_name.get(cand.name, {}), closes_by_name.get(m.name, {}),
                                             min_overlap=min_overlap)
                        for m in members if m.name != cand.name}
             n_ok = sum(1 for r in results.values() if r.ok)
             rank = (-n_ok, -len(closes_by_name.get(cand.name, {})), cand.name)
-            if best is None or rank < best[0]:
-                best = (rank, cand, results)
-        _, ref, results = best
+            candidates.append((rank, cand, results))
+        _, ref, results = min(candidates, key=lambda candidate: candidate[0])
         legs = [GroupLeg(ref.name, 1.0)]
         for m in sorted(members, key=lambda x: x.name):
             if m.name == ref.name:
                 continue
             res = results[m.name]
-            if res.ok:
+            if res.scale is not None:
                 legs.append(GroupLeg(m.name, res.scale))
             else:
-                rejected.append(Rejection(m.name, key, res.reason))
+                rejected.append(Rejection(m.name, key, res.reason or "rejected"))
         if len(legs) >= 2:
             groups.append(Group(key, tuple(legs)))
         else:

@@ -5,9 +5,9 @@ convergence_h = q_{h-1}(p_h - p_{h-1}); funding_h = -q_h Phi_h; rate_h = -r_8h /
 import numpy as np
 import pandas as pd
 import pytest
+from arb_fakes import market_frame
 
 from research.perp_arb.accounting import HOURLY_COLUMNS, TRADE_COLUMNS, hourly_pnl, trades_from_hourly
-from arb_fakes import market_frame
 
 PNL_COLUMNS = ["convergence_pnl", "funding_pnl", "rate_pnl", "borrow_pnl", "fee_pnl", "spread_pnl", "total"]
 

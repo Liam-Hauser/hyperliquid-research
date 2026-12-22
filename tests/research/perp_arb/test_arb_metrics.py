@@ -3,13 +3,21 @@ import math
 import numpy as np
 import pandas as pd
 import pytest
+from arb_fakes import hourly_rows
 
 from research.perp_arb.accounting import COMPONENTS, TRADE_COLUMNS
 from research.perp_arb.metrics import (
-    HOURS_PER_YEAR, PerpBars, capital_returns, leg_notional_usd, leverage_not_run_reason, liquidation_distance,
-    margin_cost, period_masks, summarise_arrays, worst_adverse_moves,
+    HOURS_PER_YEAR,
+    PerpBars,
+    capital_returns,
+    leg_notional_usd,
+    leverage_not_run_reason,
+    liquidation_distance,
+    margin_cost,
+    period_masks,
+    summarise_arrays,
+    worst_adverse_moves,
 )
-from arb_fakes import hourly_rows
 
 NO_TRADES = pd.DataFrame(columns=TRADE_COLUMNS)
 
@@ -68,7 +76,7 @@ def summarise_hourly(hourly, trades, trade_rows_of, adverse, leverages, bootstra
     returns = capital_returns(hourly["total"].to_numpy(), margin, leverage_column)
     components = {name: hourly[name].to_numpy(dtype=float) for name in COMPONENTS}
     return summarise_arrays(returns, components, held, margin, trades["hours"].to_numpy(dtype=float),
-                            trades["perp_side"].to_numpy(), *trade_rows_of, adverse, leverages=leverages,
+                            trades["perp_side"].to_numpy(), *trade_rows_of, adverse, leverages=np.asarray(leverages, dtype=float),
                             maintenance_margin=0.0125, bootstrap=bootstrap)
 
 

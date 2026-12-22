@@ -21,6 +21,7 @@ from collections.abc import Callable, Collection
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
 
 from research.marketdata.assets import NoAvailableCoins, sync_perp_assets
 from research.marketdata.coins import is_spot
@@ -41,8 +42,8 @@ from research.marketdata.schema import Asset, AssetCtx, Bbo, FundingRate, Trade
 from research.marketdata.status_file import CoinSnapshot, CollectorSnapshot
 from research.marketdata.tracker import CollectionTracker, git_hash
 from research.marketdata.units import Grid
-from research.timeutil import format_utc, now_ms
 from research.marketdata.ws_client import DisconnectInfo, HyperliquidWsClient
+from research.timeutil import format_utc, now_ms
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +125,7 @@ class MarketDataCollector:
         self,
         coins: list[str],
         channels: list[str],
-        session_factory: Callable[[], Any],
+        session_factory: sessionmaker[Session],
         market_client: Any,
         *,
         duration_s: float,
@@ -268,7 +269,7 @@ class MarketDataCollector:
             notes = f"{self._notes_prefix} {notes}"
         try:   # runs a crashed process left open would block exports of any later range
             self._tracker.close_stale(now)
-        except Exception:  # noqa: BLE001 - housekeeping only: never prevent a collection
+        except Exception:   # housekeeping only: never prevent a collection
             logger.exception("closing stale runs failed; collecting anyway")
         run_id: int | None = None
         failed = False
@@ -332,7 +333,7 @@ class MarketDataCollector:
     def _ws_main(self) -> None:
         try:
             self._ws.run(self._stop)
-        except BaseException as exc:  # noqa: BLE001 - handed to the main thread
+        except BaseException as exc:   # handed to the main thread
             logger.exception("websocket thread crashed")
             self._ws_exc = exc
         finally:
@@ -348,7 +349,7 @@ class MarketDataCollector:
             if now >= due_ms:
                 try:
                     self._sync_funding_once(now)
-                except Exception:  # noqa: BLE001 - the thread must outlive any bug in a cycle
+                except Exception:   # the thread must outlive any bug in a cycle
                     logger.exception("funding sync cycle failed; retrying next hour")
                 due_ms = next_funding_sync_ms(now)
             if self._stop.wait(max(0.0, (due_ms - self._clock_ms()) / 1000)):
@@ -419,7 +420,7 @@ class MarketDataCollector:
             return
         try:
             self._ui.tick(self.snapshot)   # the ui builds the snapshot only when it draws
-        except Exception:  # noqa: BLE001 - a display bug must never stop collection
+        except Exception:   # a display bug must never stop collection
             # Close it rather than leave a frozen frame that looks live over a muted console.
             self._close_ui()
             self._ui = None
@@ -430,7 +431,7 @@ class MarketDataCollector:
             return
         try:
             self._status_writer.maybe_write(self.snapshot, time.monotonic())
-        except Exception:  # noqa: BLE001 - the status file must never stop collection
+        except Exception:   # the status file must never stop collection
             logger.exception("status file update failed and was disabled; collection continues")
             self._status_writer = None
 
@@ -491,7 +492,7 @@ class MarketDataCollector:
             return
         try:
             self._ui.close()
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.exception("dashboard close failed")
 
     def _check_writer(self, stats: dict[str, Any]) -> bool:
@@ -537,7 +538,7 @@ class MarketDataCollector:
         elapsed = max(now - then, 1e-9)
         rates = " ".join(
             f"{table}={(written.get(table, 0) - written_before.get(table, 0)) / elapsed:.1f}/s"
-            for table in (_BBO_TABLE.name, _TRADE_TABLE.name, _CTX_TABLE.name)
+            for table in (Bbo.__tablename__, Trade.__tablename__, AssetCtx.__tablename__)
         )
         cpu_pct = self._cpu.percent()
         mem = rss_mb()
@@ -568,7 +569,7 @@ class MarketDataCollector:
             verdict = self._disk_guard.check()
             free = self._disk_guard.lowest_gb
             self._disk_free_gb = float(free) if free is not None else None
-        except Exception:  # noqa: BLE001 - a guard bug must never stop collection
+        except Exception:   # a guard bug must never stop collection
             logger.exception("disk guard check failed; ignoring it this tick")
             self._disk_free_gb = None
             return
@@ -625,7 +626,7 @@ class MarketDataCollector:
             nonlocal reason, first_exc
             try:
                 fn()
-            except BaseException as exc:  # noqa: BLE001 - finish shutdown, re-raise below
+            except BaseException as exc:   # finish shutdown, re-raise below
                 logger.exception("shutdown step '%s' failed", name)
                 reason = "error"
                 first_exc = first_exc or exc
@@ -720,9 +721,9 @@ class MarketDataCollector:
             self._latest_bbo.clear()
             self._last_ctx.clear()   # a connection's first ctx message is always stored: never compare across connections
         self._retry_pending_closes()
-        connection_id = self._retry_db(
-            "open_connection", lambda: self._tracker.open_connection(self._run_id, ms)
-        )
+        run_id = self._run_id
+        assert run_id is not None   # run() records the run before it starts the websocket
+        connection_id = self._retry_db("open_connection", lambda: self._tracker.open_connection(run_id, ms))
         if connection_id is None:
             logger.warning("stopped before the connection row could be recorded")
             return
@@ -780,15 +781,15 @@ class MarketDataCollector:
                 self._drop_unattributed()
                 continue
             self._last_msg_ms[(channel, record.coin)] = recv_ms
-            if channel == ASSET_CTX_CHANNEL:
+            if isinstance(record, AssetCtxRecord):
                 self._store_ctx(record, coin_id, connection_id, recv_ms)
-            elif channel == "bbo":
+            elif isinstance(record, BboRecord):
                 self._coin_bbo[record.coin] = self._coin_bbo.get(record.coin, 0) + 1
                 self._latest_bbo[record.coin] = record
                 self._writer.submit(
                     _BBO_TABLE, self._bbo_row(record, coin_id, connection_id, recv_ms)
                 )
-            elif channel == "trades":
+            else:
                 self._num_trades += 1
                 # The first trades message per (connection, coin) is the subscribe snapshot.
                 if record.coin not in self._trades_seen:
@@ -814,7 +815,9 @@ class MarketDataCollector:
         then unsubscribe l2Book on this connection; later l2Book messages are ignored."""
         data = msg.get("data")
         coin = data.get("coin") if isinstance(data, dict) else None
-        coin_id = self._coin_ids.get(coin) if isinstance(coin, str) else None
+        if not isinstance(coin, str):
+            return
+        coin_id = self._coin_ids.get(coin)
         if coin_id is None or "bbo" not in self._allowed.get(coin, ()) or coin in self._book_seeded:
             return
         # Mark and unsubscribe before parsing: a malformed snapshot must not leave the
@@ -823,7 +826,7 @@ class MarketDataCollector:
         self._ws.unsubscribe_current("l2Book", coin)
         try:
             record = parse_book_top(msg, self._grids)
-        except Exception:  # noqa: BLE001 - one bad snapshot: no seed row, carry on
+        except Exception:   # one bad snapshot: no seed row, carry on
             if not self._bad_book_logged:
                 self._bad_book_logged = True
                 logger.exception("malformed l2Book snapshot for %s; no starting bbo row", coin)

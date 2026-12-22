@@ -143,17 +143,22 @@ def _parse_trade(trade: dict[str, Any], grids: Mapping[str, Grid]) -> TradeRecor
     )
 
 
-def _ctx_fixed(value: str | None, coin: str, field: str, *, kind: str | None = None, grid: Grid | None = None,
-               signed: bool = False) -> int | None:
-    """One ``ctx`` field (``field`` a SCALES key; None stays None) through ``exchange_fixed``. Oracle and impact
+def _ctx_fixed(value: str, coin: str, field: str, *, kind: str | None = None, grid: Grid | None = None,
+               signed: bool = False) -> int:
+    """One ``ctx`` field (``field`` a SCALES key) through ``exchange_fixed``. Oracle and impact
     prices need not sit on the tick grid, so only open interest (a sum of sizes, ``kind="sz"``) gets the coin's
-    grid. Prices and open interest must not be negative; rates (``signed``) may be."""
+    grid. Prices and open interest must not be negative; rates (``signed``) may be. ValueError for null: the stored
+    column of a field that is always sent takes none (``_optional_ctx_fixed`` is for the others)."""
     if value is None:
-        return None
+        raise ValueError(f"{field} is null")
     fixed = exchange_fixed(value, coin, grid, kind or field, field)
     if fixed < 0 and not signed:
         raise ValueError(f"negative {field}: {value!r}")
     return fixed
+
+
+def _optional_ctx_fixed(value: str | None, coin: str, field: str, *, signed: bool = False) -> int | None:
+    return None if value is None else _ctx_fixed(value, coin, field, signed=signed)
 
 
 def _parse_asset_ctx(data: dict[str, Any], grids: Mapping[str, Grid]) -> AssetCtxRecord:
@@ -164,10 +169,10 @@ def _parse_asset_ctx(data: dict[str, Any], grids: Mapping[str, Grid]) -> AssetCt
         coin=coin,
         oracle_px=_ctx_fixed(ctx["oraclePx"], coin, "oracle_px"),
         mark_px=_ctx_fixed(ctx["markPx"], coin, "mark_px"),
-        mid_px=_ctx_fixed(ctx.get("midPx"), coin, "mid_px"),
-        impact_bid_px=_ctx_fixed(impact_bid, coin, "impact_bid_px"),
-        impact_ask_px=_ctx_fixed(impact_ask, coin, "impact_ask_px"),
-        premium=_ctx_fixed(ctx.get("premium"), coin, "premium", signed=True),
+        mid_px=_optional_ctx_fixed(ctx.get("midPx"), coin, "mid_px"),
+        impact_bid_px=_optional_ctx_fixed(impact_bid, coin, "impact_bid_px"),
+        impact_ask_px=_optional_ctx_fixed(impact_ask, coin, "impact_ask_px"),
+        premium=_optional_ctx_fixed(ctx.get("premium"), coin, "premium", signed=True),
         funding=_ctx_fixed(ctx["funding"], coin, "funding", signed=True),
         open_interest=_ctx_fixed(ctx["openInterest"], coin, "open_interest", kind="sz", grid=grids.get(coin)),
     )

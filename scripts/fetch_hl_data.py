@@ -17,8 +17,13 @@ API limits worth knowing (from Hyperliquid's docs):
     historicalOrders  only the most recent 2,000 orders, no time filter
     userFunding       500 rows per response, paginated by time
 """
-import argparse, csv, json, os, sys, time
-from datetime import datetime, timezone
+import argparse
+import csv
+import json
+import os
+import sys
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import requests
@@ -54,11 +59,11 @@ def post(payload, tries=6):
 
 
 def ms(dt):
-    return int(dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
+    return int(dt.replace(tzinfo=UTC).timestamp() * 1000)
 
 
 def iso(t):
-    return datetime.fromtimestamp(t / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.fromtimestamp(t / 1000, tz=UTC).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def fetch_fills(addr, start, end):
@@ -115,8 +120,10 @@ def main():
     if not a.address or not a.address.startswith("0x") or len(a.address) != 42:
         sys.exit("Need --address 0x... (42 characters). This is your public wallet address, not a private key.")
     addr = a.address.lower()
-    out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
-    start = ms(datetime.strptime(a.start, "%Y-%m-%d")); end = int(time.time() * 1000)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    start = ms(datetime.strptime(a.start, "%Y-%m-%d"))
+    end = int(time.time() * 1000)
 
     print("fills ...", end=" ", flush=True)
     fills = fetch_fills(addr, start, end)
@@ -124,7 +131,8 @@ def main():
     if len(fills) >= 10000:
         print("  WARNING: hit the 10,000-fill API cap; older fills are not retrievable via this endpoint.")
     for f in fills:
-        f["time_utc"] = iso(f["time"]); f["taker"] = f.get("crossed")
+        f["time_utc"] = iso(f["time"])
+        f["taker"] = f.get("crossed")
     write_csv(out / "fills.csv", fills, ["time_utc", "time", "coin", "dir", "side", "px", "sz", "startPosition", "closedPnl",
                                          "fee", "feeToken", "builderFee", "oid", "tid", "cloid", "crossed", "hash"])
     (out / "fills.json").write_text(json.dumps(fills))

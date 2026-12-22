@@ -221,7 +221,7 @@ def test_rows_submitted_during_retry_sleep_are_flushed_on_stop():
     def run_stop():
         try:
             writer.stop(timeout_s=10)
-        except BaseException as exc:  # captured and asserted below
+        except BaseException as exc:  # noqa: BLE001 - captured and asserted below
             stop_errors.append(exc)
 
     stopper = threading.Thread(target=run_stop)
@@ -572,7 +572,7 @@ def test_stop_during_an_over_cap_outage_still_ends_the_writer_and_loses_nothing(
     def run_stop():
         try:
             writer.stop(timeout_s=10)
-        except BaseException as exc:  # asserted below
+        except BaseException as exc:  # noqa: BLE001 - asserted below
             stop_errors.append(exc)
 
     stopper = threading.Thread(target=run_stop)

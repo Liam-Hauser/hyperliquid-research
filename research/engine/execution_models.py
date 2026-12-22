@@ -17,17 +17,17 @@ class Fill:
     t_ms: int
 
 
-class ExecutionModel(ABC):
+class ExecutionModel[IntentT: Intent](ABC):
     SUPPORTED_INTENT: ClassVar[type[Intent]]  # which Intent subclass this model knows how to fill
 
     def accepts(self, intent_type: type[Intent]) -> bool:
         return intent_type is self.SUPPORTED_INTENT
 
     @abstractmethod
-    def fill(self, intent: Intent, bar: Bar) -> list[Fill]: ...
+    def fill(self, intent: IntentT, bar: Bar) -> list[Fill]: ...
 
 
-class TouchFillExecutionModel(ExecutionModel):
+class TouchFillExecutionModel(ExecutionModel[Quote]):
     """Bar-resolution fill approximation: a resting Quote fills if the bar's
     high/low touches its price, at full size, with no queue priority. Not a
     queue-accurate simulation -- can't distinguish "touched once" from

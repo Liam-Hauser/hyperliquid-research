@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -9,7 +9,7 @@ H = HOUR_MS
 
 
 def utc_ms(y, m, d):
-    return int(datetime(y, m, d, tzinfo=timezone.utc).timestamp() * 1000)
+    return int(datetime(y, m, d, tzinfo=UTC).timestamp() * 1000)
 
 
 START, END = utc_ms(2026, 1, 1), utc_ms(2026, 4, 1)
@@ -125,7 +125,9 @@ def test_a_market_listed_mid_range_only_counts_weekends_it_has_bars_for(build_ro
 def test_too_few_paired_weeks_blocks_ranking_and_edge_support(build_rows):
     a, b = build_rows(START, END, planted(also_midweek=False))
     drop = [(placebo_anchor_ms(wk), placebo_anchor_ms(wk) + 70 * H) for wk in WKS[2:]]   # placebo bars gone for all but 2 weeks
-    keep = lambda row: not any(lo <= row["server_time"] < hi for lo, hi in drop)
+    def keep(row):
+        return not any(lo <= row["server_time"] < hi for lo, hi in drop)
+
     r = screen_pair("a", "b", 1.0, 1.0, [x for x in a if keep(x)], [x for x in b if keep(x)], CFG, WKS)
     assert r.n_traded == len(WKS) and r.n_paired == 2
     assert r.unranked_reason == "n_paired 2 < 5" and r.edge_supported is False
@@ -160,7 +162,7 @@ def test_monthly_counts_and_medians_follow_the_weekend_anchor_month(build_rows):
     from collections import Counter
     a, b = build_rows(START, END, planted(also_midweek=False))
     r = screen_pair("a", "b", 1.0, 1.0, a, b, CFG, WKS)
-    expected = Counter(datetime.fromtimestamp(wk.anchor_ms / 1000, tz=timezone.utc).strftime("%Y-%m") for wk in WKS)
+    expected = Counter(datetime.fromtimestamp(wk.anchor_ms / 1000, tz=UTC).strftime("%Y-%m") for wk in WKS)
     assert {m: v["n"] for m, v in r.monthly.items()} == dict(expected)
     assert all(v["median_net_bps"] == pytest.approx(21.0, abs=0.01) for v in r.monthly.values())
 

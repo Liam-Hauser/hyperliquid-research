@@ -20,9 +20,10 @@ import pytest
 from research.perp_arb.strategy import ExitTargetAboveThreshold, StrategyParams, held_positions
 
 THETA = 0.001
+DEFAULT_PARAMS = StrategyParams()
 
 
-def run(delta, params=StrategyParams(), tradable=None, threshold=THETA):
+def run(delta, params=DEFAULT_PARAMS, tradable=None, threshold=THETA):
     delta = np.array(delta, dtype=float)
     tradable = np.ones(len(delta), dtype=bool) if tradable is None else np.array(tradable)
     return held_positions(delta, tradable, threshold, params).tolist()

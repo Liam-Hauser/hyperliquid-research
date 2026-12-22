@@ -7,8 +7,8 @@ from unittest.mock import patch
 import pytest
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, inspect, text
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
 load_dotenv()
@@ -109,7 +109,7 @@ def _all_usdc(monkeypatch):
     """CLI tests: every coin is USDC-priced unless a test overrides it (no API calls)."""
     from research.marketdata.stablecoins import QuoteInfo
     monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes",
-                        lambda client, coins: QuoteInfo({c: "USDC" for c in coins}, {}))
+                        lambda client, coins: QuoteInfo(dict.fromkeys(coins, "USDC"), {}))
 
 
 @pytest.fixture
@@ -149,7 +149,7 @@ def patched(market_client):
 
 @pytest.fixture
 def keyboard(monkeypatch):
-    """Fake msvcrt: ``keyboard(chars)`` queues the characters ``dashboard.windows_key`` reads."""
+    """Fake msvcrt: ``keyboard(chars)`` queues the characters ``terminal.read_key`` reads."""
     def feed(chars):
         pending = list(chars)
         fake = types.SimpleNamespace(kbhit=lambda: bool(pending), getwch=lambda: pending.pop(0))

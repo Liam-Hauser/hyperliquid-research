@@ -6,18 +6,17 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from conftest import REQUIRED_TABLES
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.pool import NullPool
-
-from conftest import REQUIRED_TABLES
 
 CHAIN = Path(__file__).resolve().parents[3] / "alembic_marketdata"
 
 # Each query returns sorted rows describing REQUIRED_TABLES (bound as :tables) in one database.
 FINGERPRINT_QUERIES = {
     # column order, not ordinal_position: a dropped column leaves a gap in ordinal_position
-    "columns": """select table_name, rank() over (partition by table_name order by ordinal_position), column_name, data_type, udt_name, character_maximum_length,
-                         is_nullable, column_default, is_identity, identity_generation
+    "columns": """select table_name, rank() over (partition by table_name order by ordinal_position), column_name, data_type, udt_name,
+                         character_maximum_length, is_nullable, column_default, is_identity, identity_generation
                   from information_schema.columns where table_schema = 'public' and table_name = any(:tables)""",
     "constraints": """select conrelid::regclass::text, conname, pg_get_constraintdef(oid) from pg_constraint
                       where connamespace = 'public'::regnamespace and conrelid::regclass::text = any(:tables)""",

@@ -9,18 +9,25 @@ from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
-
 from _fakes import PX, QUOTES, big_snap, make_collector, make_snap
+
 from research.cli import main
-from research.marketdata import viewer_cli
-from research.marketdata.viewer_cli import StatusWatcher, run_watch
-from research.marketdata import status_file
+from research.marketdata import status_file, viewer_cli
 from research.marketdata.dashboard import EventBuffer, RemoteFrame, TerminalDashboard, render
 from research.marketdata.parsers import BboRecord
 from research.marketdata.stablecoins import NO_QUOTES
 from research.marketdata.status_file import (
-    CoinSnapshot, CollectorSnapshot, Extras, StatusFileWriter, parse_status, quotes_to_json, read_status_file, snapshot_to_json, status_age_s,
+    CoinSnapshot,
+    CollectorSnapshot,
+    Extras,
+    StatusFileWriter,
+    parse_status,
+    quotes_to_json,
+    read_status_file,
+    snapshot_to_json,
+    status_age_s,
 )
+from research.marketdata.viewer_cli import StatusWatcher, run_watch
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 

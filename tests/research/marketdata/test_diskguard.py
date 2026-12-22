@@ -14,7 +14,7 @@ LOGGER = "research.marketdata.diskguard"
 def guard_with(monkeypatch):
     """``guard_with(values, paths)``: a guard whose free space for each path is read from a mutable dict."""
     def make(values, paths=("a",)):
-        free = dict(zip(paths, values)) if isinstance(values, (list, tuple)) else values
+        free = dict(zip(paths, values, strict=True)) if isinstance(values, (list, tuple)) else values
         monkeypatch.setattr(diskguard, "default_free_gb", lambda p: free[str(p)])
         return DiskGuard([Path(p) for p in paths]), free
     return make

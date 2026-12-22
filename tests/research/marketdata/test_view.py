@@ -2,14 +2,22 @@
 import logging
 
 import pytest
-
 from _fakes import PX, QUOTES, make_snap
+
 from research.marketdata.collector import CoinSnapshot
 from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo
 from research.marketdata.status_file import Extras
 from research.marketdata.view import (
-    RateTracker, coin_rows, collector_state, db_state, disk_level, fmt_duration, fmt_price, outage_count,
-    queue_level, recent_events,
+    RateTracker,
+    coin_rows,
+    collector_state,
+    db_state,
+    disk_level,
+    fmt_duration,
+    fmt_price,
+    outage_count,
+    queue_level,
+    recent_events,
 )
 
 

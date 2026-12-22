@@ -5,13 +5,22 @@ import threading
 from unittest.mock import patch
 
 import pytest
-
 from _fakes import Keys, make_snap
+
 from research.marketdata import data
 from research.marketdata.dashboard import ASCII_GLYPHS, UNICODE_GLYPHS, TerminalDashboard
 from research.marketdata.inventory import (
-    HOUR_MS, CoinInventory, Inventory, InventoryView, bucket_cells, build_inventory, load_counts,
-    load_inventory, make_loader, print_plain, render_inventory,
+    HOUR_MS,
+    CoinInventory,
+    Inventory,
+    InventoryView,
+    bucket_cells,
+    build_inventory,
+    load_counts,
+    load_inventory,
+    make_loader,
+    print_plain,
+    render_inventory,
 )
 from research.marketdata.schema import Asset, Bbo, Connection, ConnectionSubscription, Run, Trade
 from research.marketdata.stablecoins import StableMap
@@ -120,7 +129,7 @@ def test_render_scrolls_sideways_and_vertically():
                                            glyphs=UNICODE_GLYPHS, color=False)
     assert max_x > 0 and x == max_x                # default: latest hours
     text = "\n".join(plain(lines))
-    assert f"of 500" in text and "coins 1-" in text
+    assert "of 500" in text and "coins 1-" in text
     assert all(len(line) <= 120 for line in plain(lines)) and len(lines) <= 20
     _, x0, y5, _ = render_inventory(inv, width=120, height=20, x_offset=0, y_offset=5,
                                     glyphs=UNICODE_GLYPHS, color=False)
@@ -244,7 +253,8 @@ def test_queries_against_the_test_database(md_session, md_session_factory):
     # that row, exactly as data.load_coverage says, not at "now"
     assert inv.coins[0].intervals == ((T0, T0 + 2 * H), (T0 + 3 * H, T0 + 3 * H + 10))
     shown = data.load_coverage("BTC", T0, T0 + 5 * H, channel="bbo", source=md_session_factory)
-    assert [(t.value // 10**6, e.value // 10**6) for t, e in zip(shown["start"], shown["end"])]         == [(T0, T0 + 2 * H), (T0 + 3 * H, T0 + 3 * H + 10)]
+    assert [(t.value // 10**6, e.value // 10**6) for t, e in zip(shown["start"], shown["end"], strict=True)] \
+               == [(T0, T0 + 2 * H), (T0 + 3 * H, T0 + 3 * H + 10)]
 
 
 def test_spot_pairs_get_their_label_and_usdc_as_stable():

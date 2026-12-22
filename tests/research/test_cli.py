@@ -5,15 +5,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
-
 import pytest
 
 import research.cli as cli
 from research.cli import IDEA_REGISTRY, build_arg_parser, main
-from research.marketdata import funding_sync, viewer_cli
-from research.perp_arb import ladder, pairs
-from research.marketdata.assets import UnavailableCoins
 from research.ideas.simple_quoter import SimpleQuoterIdea
+from research.marketdata import funding_sync, viewer_cli
+from research.marketdata.assets import UnavailableCoins
+from research.perp_arb import ladder, pairs
 
 
 def test_idea_registry_contains_simple_quoter():

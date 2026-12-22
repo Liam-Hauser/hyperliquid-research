@@ -2,7 +2,6 @@ import json
 import logging
 
 import pytest
-
 from _fakes import (
     PX,
     TIMEOUT,
@@ -15,6 +14,7 @@ from _fakes import (
     trade,
     trade_msg,
 )
+
 from research.marketdata.parsers import (
     AssetCtxRecord,
     BboRecord,
@@ -432,6 +432,12 @@ def test_parse_asset_ctx_rejects_float_noise_beyond_scale():
 def test_parse_asset_ctx_rejects_negative(field):
     with pytest.raises(ValueError):
         parse_message(asset_ctx_msg(**{field: "-1.0"}), NO_GRIDS)
+
+
+@pytest.mark.parametrize("field", ["oraclePx", "markPx", "openInterest", "funding"])
+def test_parse_asset_ctx_rejects_null_where_the_column_takes_none(field):
+    with pytest.raises(ValueError, match="is null"):
+        parse_message(asset_ctx_msg(**{field: None}), NO_GRIDS)
 
 
 def test_parse_asset_ctx_open_interest_float_noise():

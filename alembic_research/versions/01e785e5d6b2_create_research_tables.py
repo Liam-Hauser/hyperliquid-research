@@ -1,13 +1,12 @@
 """create research tables
 
 Revision ID: 01e785e5d6b2
-Revises: 
+Revises:
 Create Date: 2026-09-11 10:44:55.083712
 
 """
-from alembic import op
 import sqlalchemy as sa
-
+from alembic import op
 
 # revision identifiers, used by Alembic.
 revision = '01e785e5d6b2'

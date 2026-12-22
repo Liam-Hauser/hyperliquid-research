@@ -5,8 +5,8 @@ import time
 
 import pytest
 import websocket
-
 from _fakes import TIMEOUT, FakeClock, Recorder, ScriptSocket, SocketFactory
+
 from research.marketdata.ws_client import WS_URL, DisconnectInfo, HyperliquidWsClient
 
 BBO_RAW = json.dumps({"channel": "bbo", "data": {"coin": "BTC", "time": 1, "bbo": [None, None]}})

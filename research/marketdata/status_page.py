@@ -23,10 +23,22 @@ from typing import Any
 
 from research.marketdata.stablecoins import QuoteInfo
 from research.marketdata.status_file import (
-    DEFAULT_PATH, CollectorSnapshot, Extras, parse_status, read_status_file, status_age_s,
+    DEFAULT_PATH,
+    CollectorSnapshot,
+    Extras,
+    parse_status,
+    read_status_file,
+    status_age_s,
 )
 from research.marketdata.view import (
-    RateTracker, coin_rows, collector_state, db_state, disk_level, fmt_duration, outage_count, queue_level,
+    RateTracker,
+    coin_rows,
+    collector_state,
+    db_state,
+    disk_level,
+    fmt_duration,
+    outage_count,
+    queue_level,
     recent_events,
 )
 
@@ -112,12 +124,12 @@ def _card(label: str, value: str, level: str = "") -> str:
 
 
 def _state_detail(snap: CollectorSnapshot, label: str, age_s: float | None) -> str:
-    if label == "STALE":
-        return "status time unknown: the status file has no valid write time"
     if label.startswith("STALE"):
+        if age_s is None:
+            return "status time unknown: the status file has no valid write time"
         return (f"status file last written {fmt_duration(age_s)} ago: the collector is not running "
                 f"(or its status file is not being updated)")
-    if label == "RECONNECTING":
+    if snap.down_since_ms is not None and label == "RECONNECTING":
         return f"websocket down for {fmt_duration((snap.now_ms - snap.down_since_ms) / 1000)}"
     return "waiting for the websocket" if label == "STARTING" else ""
 
@@ -225,7 +237,7 @@ class StatusHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
     timeout = REQUEST_TIMEOUT_S
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - silence request logging
+    def log_message(self, format: str, *args: Any) -> None:   # silence request logging
         pass
 
     def _send(self, code: int, body: bytes, content_type: str = "text/html; charset=utf-8") -> None:
@@ -237,7 +249,7 @@ class StatusHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         path = self.path.split("?", 1)[0].split("#", 1)[0]   # not urlsplit: "//host/x" would parse as a host
         if path != "/":
             self._send(404, b"not found\n", "text/plain; charset=utf-8")

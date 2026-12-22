@@ -58,6 +58,7 @@ def test_ensure_asset_returns_the_existing_row_without_writing():
 def test_aligned_pair_series_returns_only_bars_both_coins_have_in_the_half_open_range():
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
+
     from research.data.schema import Candle
 
     engine = create_engine("sqlite://")        # a throwaway in-memory, in-process engine: not a database server

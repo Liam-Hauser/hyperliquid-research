@@ -7,8 +7,8 @@ contracts priced in [0, 1], not perps."""
 from __future__ import annotations
 
 import math
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
-from typing import Collection, Iterable
 
 from research.data.universe import discover_markets
 
@@ -31,7 +31,7 @@ def list_perp_volumes(client, universes: Collection[str] = UNIVERSES) -> list[Co
     coins: list[CoinVolume] = []
     if "native" in universes:
         meta, ctxs = client.meta_and_asset_ctxs()
-        for asset, ctx in zip(meta["universe"], ctxs):
+        for asset, ctx in zip(meta["universe"], ctxs, strict=True):
             volume = float(ctx.get("dayNtlVlm") or 0)
             if not asset.get("isDelisted", False) and volume > 0:
                 coins.append(CoinVolume(asset["name"], "native", volume))

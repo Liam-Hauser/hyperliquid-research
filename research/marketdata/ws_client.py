@@ -73,7 +73,7 @@ class HyperliquidWsClient:
         connect_timeout_s: float = 10.0,
         backoff_initial_s: float = 1.0,
         backoff_max_s: float = 60.0,
-        socket_factory: Callable[..., Any] = None,  # type: ignore[assignment]
+        socket_factory: Callable[..., Any] | None = None,
         clock_ms: Callable[[], int] = now_ms,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -260,7 +260,7 @@ class HyperliquidWsClient:
     def _safe_call(name: str, callback: Callable[..., None], *args: Any) -> None:
         try:
             callback(*args)
-        except Exception:  # noqa: BLE001 - callback bugs must never drop the connection
+        except Exception:   # callback bugs must never drop the connection
             logger.exception("%s callback raised", name)
 
     @staticmethod

@@ -35,6 +35,7 @@ import logging
 import os
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -44,7 +45,11 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import sessionmaker
 
 from research.marketdata.coverage import (
-    ACTIVITY_LOOKBACK_MS, gaps, merge_intervals, scope_range, subscription_intervals,
+    ACTIVITY_LOOKBACK_MS,
+    gaps,
+    merge_intervals,
+    scope_range,
+    subscription_intervals,
 )
 from research.marketdata.parsers import CTX_VALUES, DATA_CHANNELS
 from research.marketdata.schema import Asset, AssetCtx, Bbo, FundingRate, Trade
@@ -85,7 +90,7 @@ def column_chunks(session, query, columns: list[str], chunk_rows: int = CHUNK_RO
     result = session.connection().execute(query.execution_options(stream_results=True, yield_per=chunk_rows))
     while rows := result.fetchmany(chunk_rows):
         yield {name: to_float_array(values, SCALES[name]) if name in SCALES else pa.array(values, ARROW_TYPES[name])
-               for name, values in zip(columns, zip(*rows))}
+               for name, values in zip(columns, zip(*rows, strict=True), strict=True)}
 
 
 # The time column each connection-tagged table is ordered, windowed and seeded by.
@@ -170,7 +175,7 @@ def database_replay(session, columns: dict[str, pa.Array]) -> np.ndarray:
     conn = columns["connection_id"].fill_null(0).to_numpy(zero_copy_only=False).astype("int64")
     no_book = np.logical_and.reduce([np.isnan(_numpy(columns[c])) for c in AT_RECV])
     candidate = no_book & columns["connection_id"].is_valid().to_numpy(zero_copy_only=False)
-    pairs = set(zip(conn[candidate].tolist(), coin_ids[candidate].tolist()))
+    pairs = set(zip(conn[candidate].tolist(), coin_ids[candidate].tolist(), strict=True))
     first = first_trade_recv(session, pairs, int(recv[candidate].max()) + CLOCK_SLACK_MS + 1 if pairs else 0)
     first_recv = np.full(len(recv), np.nan)
     for i in np.flatnonzero(candidate):
@@ -334,7 +339,7 @@ class _Folder:
         _unknown(names, self.coins)
         if not (self.path / file).is_file():
             raise ValueError(f"{self.path} has no {file}: it was exported before that channel was stored; re-export it")
-        filters = [("coin", "in", names)]
+        filters: list[tuple[str, str, Any]] = [("coin", "in", names)]
         if lo is not None:
             filters += [(time, ">=", lo), (time, "<", hi)]
         table = pq.read_table(self.path / file, columns=columns, filters=filters)
@@ -466,7 +471,7 @@ def _interval_of(ms: np.ndarray, intervals: list[tuple[int, int]]) -> np.ndarray
     """For each time (epoch ms), the index of the merged, sorted ``[start, end)`` interval holding it; -1 if none."""
     if not intervals:
         return np.full(len(ms), -1)
-    starts, ends = (np.array(col, dtype="int64") for col in zip(*intervals))
+    starts, ends = (np.array(col, dtype="int64") for col in zip(*intervals, strict=True))
     i = np.searchsorted(starts, ms, side="right") - 1
     return np.where((i >= 0) & (ms < ends[np.maximum(i, 0)]), i, -1)
 
@@ -627,7 +632,7 @@ def _spans(coins, start, end, channel: str | None, source, complement: bool) -> 
     rows = [(name, ch, s, e) for name in sorted(names) for ch in ([channel] if channel else CHANNELS)
             for s, e in (gaps(found.get((name, ch), []), lo, top) if complement and top > lo
                          else found.get((name, ch), []))]
-    cols = list(zip(*rows)) or [(), (), (), ()]
+    cols = list(zip(*rows, strict=True)) or [(), (), (), ()]
     return pd.DataFrame({"coin": _objects(cols[0]), "channel": _objects(cols[1]),
                          "start": _times(np.array(cols[2], dtype="int64")),
                          "end": _times(np.array(cols[3], dtype="int64"))})

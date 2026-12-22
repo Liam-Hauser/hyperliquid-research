@@ -60,4 +60,6 @@ class DbCandleSource:
                        self._interval)
         self._session.commit()
         coin_id = self._resolve(self._session, market.dex, market.ticker)
+        if coin_id is None:
+            raise RuntimeError(f"no asset row for {market.name} after its backfill")
         return self._series(self._session, coin_id, start_ms, end_ms, self._interval)

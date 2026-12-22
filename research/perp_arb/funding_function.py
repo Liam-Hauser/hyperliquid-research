@@ -44,7 +44,7 @@ FUNDING_CHECK_TOLERANCE = 6e-11
 LEGACY_OFFSET = 3e-4
 
 
-def rate_8h_from_annual(r_annual: float) -> float:
+def rate_8h_from_annual[T: (float, np.ndarray)](r_annual: T) -> T:
     return r_annual / PERIODS_8H_PER_YEAR
 
 

@@ -3,8 +3,8 @@ import os
 
 import pytest
 
-from research.data.universe import discover_markets
 from research.data.hl_market_client import HyperliquidMarketClient
+from research.data.universe import discover_markets
 
 pytestmark = [
     pytest.mark.live,

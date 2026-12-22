@@ -20,7 +20,6 @@ the big files are written as <name>.partial and renamed only when the run comple
 """
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import os
@@ -31,9 +30,9 @@ from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
-from itertools import islice
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from itertools import islice
 
 import numpy as np
 import pandas as pd
@@ -45,18 +44,42 @@ from research.data.aave_rates import fetch_borrow_rates
 from research.data.hl_market_client import HyperliquidMarketClient
 from research.marketdata.procstats import peak_rss_mb
 from research.perp_arb.accounting import (
-    COMPONENTS, HOURLY_COLUMNS, TRADE_COLUMNS, hourly_arrays, hourly_frame, market_arrays, trade_arrays, trades_frame,
+    COMPONENTS,
+    HOURLY_COLUMNS,
+    TRADE_COLUMNS,
+    hourly_arrays,
+    hourly_frame,
+    market_arrays,
+    trade_arrays,
+    trades_frame,
 )
 from research.perp_arb.fees import FEE_TABLE_RETRIEVED, FEE_TABLE_SOURCE_URL, FEE_TIERS, LEG_COMBOS, FeeTier, round_trip_cost
 from research.perp_arb.frames import (
-    HOUR, check_assumed_half_spread, daily_extremes, excluded_hour_counts, executable_base, funding_base,
-    load_checked_funding, load_rate_csv, maintenance_margin, max_leverages, measured_spreads, with_assumed_half_spread,
+    HOUR,
+    check_assumed_half_spread,
+    daily_extremes,
+    excluded_hour_counts,
+    executable_base,
+    funding_base,
+    load_checked_funding,
+    load_rate_csv,
+    maintenance_margin,
+    max_leverages,
+    measured_spreads,
+    with_assumed_half_spread,
     with_rate,
 )
 from research.perp_arb.funding_function import deviation, funding_regimes, rate_8h_from_annual
 from research.perp_arb.metrics import (
-    BOOTSTRAP_RESAMPLES, SPLIT_DATE, PerpBars, capital_returns, leverage_not_run_reason, margin_cost, period_masks,
-    summarise_arrays, worst_adverse_moves,
+    BOOTSTRAP_RESAMPLES,
+    SPLIT_DATE,
+    PerpBars,
+    capital_returns,
+    leverage_not_run_reason,
+    margin_cost,
+    period_masks,
+    summarise_arrays,
+    worst_adverse_moves,
 )
 from research.perp_arb.pairs import DEFAULT_COINS, SPOT_PAIRS, THIN_COINS, spot_basis_snapshot
 from research.perp_arb.strategy import ExitTargetAboveThreshold, StrategyParams, held_positions
@@ -253,7 +276,7 @@ class _MetricRows:
     preallocated column arrays (capacity: at most that many rows); the ladder rows index into them."""
 
     def __init__(self, capacity: int):
-        self.columns = {name: np.zeros(max(capacity, 1), dtype) for name, dtype in _METRIC_DTYPES.items()}
+        self.columns: dict[str, np.ndarray] = {name: np.zeros(max(capacity, 1), dtype) for name, dtype in _METRIC_DTYPES.items()}
         self.count = 0
 
     def reserve(self, count: int) -> int:
@@ -287,7 +310,7 @@ def _period_rows(hourly: dict[str, np.ndarray], trades: dict[str, np.ndarray], a
         metrics = summarise_arrays(
             returns[:, a:b], {name: hourly[name][a:b] for name in COMPONENTS}, held[a:b], financing[:, a:b],
             trades["hours"][own], trades["perp_side"][own], first[own] - a, np.minimum(last[own], b) - a, adverse[own],
-            leverages=leverages, maintenance_margin=margin, bootstrap=period in BOOTSTRAP_PERIODS)
+            leverages=leverage_column[:, 0], maintenance_margin=margin, bootstrap=period in BOOTSTRAP_PERIODS)
         rows.put(leverage_rows + position, {**metrics, "n_closed_at_gap": int(trades["closed_at_gap"][own].sum()),
                                             "n_open_at_end": int(trades["open_at_end"][own].sum())})
 
@@ -331,8 +354,8 @@ def _run_level(level: _Level, variant: str, config: LadderConfig, margin: float,
     market = market_arrays(frame, "prices" if level.name == "L2" else "premium") if runnable else None
     rows = _MetricRows(len({key for _, key, _ in cells}) * len(runnable) * len(periods))
     computed: dict[tuple, tuple] = {}         # key -> (not-run reason, first metric row, hourly, trades)
-    for (tier, legs, m, target), key, _ in cells:
-        if not runnable or key in computed:
+    for (tier, legs, _, target), key, _ in cells:
+        if market is None or key in computed:        # no market: no runnable leverage
             continue
         multiple, fees_k, _ = key
         threshold = 0.0 if tier is None else multiple * round_trip_cost(tier, legs, *spreads)
@@ -436,7 +459,7 @@ def _levels(unit: _Unit):
             yield _Level(name, unit.coin, unit.r_label, math.nan, funding, unit.extremes, "both", 0.0,
                          unit.overlap_start)
     del funding
-    if unit.executable is not None:
+    if unit.executable is not None and unit.executable_bars is not None:
         executable = with_rate(unit.executable, unit.r)
         directions = "both" if config.allow_short_spot else "long_spot"
         for half_spread_bp in config.assumed_half_spreads_bp:
@@ -583,14 +606,14 @@ class _ParquetPart:
 
     def __init__(self, path: str):
         self.partial = path + PARTIAL
-        self._writer = None
+        self._writer: pq.ParquetWriter | None = None
 
     def write(self, table: pa.Table) -> None:
         if self._writer is None:
             self._writer = pq.ParquetWriter(self.partial, table.schema)
         self._writer.write_table(table, row_group_size=max(table.num_rows, 1))
 
-    def __enter__(self) -> "_ParquetPart":
+    def __enter__(self) -> _ParquetPart:
         return self
 
     def __exit__(self, error_type, error, traceback) -> None:
@@ -740,7 +763,7 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
     now, UTC).
     """
     started_s = time.monotonic()
-    generated_at = generated_at or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    generated_at = generated_at or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     if os.path.exists(os.path.join(out_dir, LADDER_FILE)):
         raise FileExistsError(f"{out_dir} already holds a report ({LADDER_FILE})")
     client = client or HyperliquidMarketClient(max_retries=2, max_weight_per_min=600, cache=True)
@@ -765,7 +788,7 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
         executable_by_coin = _by_coin(executable_base(funding, client, spreads))
     del funding
 
-    units = []        # one per coin and r label: independent, so they run in parallel processes
+    units: list[_Unit] = []        # one per coin and r label: independent, so they run in parallel processes
     parts_dir = os.path.join(out_dir, PARTS_DIR)
     for coin in coins:
         executable = executable_by_coin[coin] if executable_by_coin else None
@@ -783,8 +806,9 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
                                os.path.join(parts_dir, str(len(units)))))
     workers = min(workers or default_workers(), len(units))
     os.makedirs(os.path.join(out_dir, "frames"), exist_ok=True)
-    if config.aave:                          # the downloaded series, so the run can be repeated with --rate-csv
-        dict(rates)[AAVE_LABEL].to_csv(os.path.join(out_dir, AAVE_RATE_FILE))
+    for label, r in rates:
+        if label == AAVE_LABEL and isinstance(r, pd.Series):      # the download, so --rate-csv can repeat the run
+            r.to_csv(os.path.join(out_dir, AAVE_RATE_FILE))
     os.makedirs(parts_dir, exist_ok=True)
     totals = {coin: _coin_totals() for coin in coins}
     if workers > 1:
@@ -905,7 +929,7 @@ def run_arb_backtest(args) -> None:
     config = LadderConfig(levels=tuple(args.levels), rate_csv=args.rate_csv, aave=AAVE_LABEL in args.rates,
                           rates_annual=tuple(rate for rate in CONSTANT_RATES if rate[0] in args.rates),
                           allow_short_spot=args.allow_short_spot, borrow_annual=args.borrow_annual_pct / 100)
-    generated_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    generated_at = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     out_dir = os.path.join(args.out_dir, generated_at)
     result = run_ladder(coins, args.start, args.end, config, out_dir=out_dir, source=args.source,
                         workers=args.workers, generated_at=generated_at)

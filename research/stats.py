@@ -262,7 +262,7 @@ def block_bootstrap_sharpe_ci_rows(xs: np.ndarray, block_length: int, b: int = 5
     if ok.all():
         low[live], high[live] = np.quantile(sharpe, quantiles, axis=1)
     else:
-        for row, row_sharpe, row_ok in zip(live, sharpe, ok):
+        for live_row, row_sharpe, row_ok in zip(live, sharpe, ok, strict=True):
             if row_ok.any():
-                low[row], high[row] = np.quantile(row_sharpe[row_ok], quantiles)
+                low[live_row], high[live_row] = np.quantile(row_sharpe[row_ok], quantiles)
     return low, high, n_dropped

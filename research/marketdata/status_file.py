@@ -14,9 +14,10 @@ import math
 import os
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 from research.marketdata.coins import is_spot
 from research.marketdata.diskguard import STOP_GB

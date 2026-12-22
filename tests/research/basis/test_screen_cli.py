@@ -1,12 +1,11 @@
 import argparse
 import csv
+from datetime import UTC, datetime
 
 import requests
-from datetime import datetime, timezone
 
-from research.basis.calendar import HOUR_MS, placebo_anchor_ms, weekends
+from research.basis.calendar import HOUR_MS, weekends
 from research.basis.screen_cli import add_screen_parser, leg_coverage, run_screen
-from research.data.universe import MarketInfo
 
 H = HOUR_MS
 
@@ -41,8 +40,8 @@ class FakeSource:
 
 
 def test_screen_end_to_end_with_fakes_writes_the_report_and_ranks_the_pair(tmp_path, build_rows):
-    start = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
-    end = int(datetime(2026, 4, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    start = int(datetime(2026, 1, 1, tzinfo=UTC).timestamp() * 1000)
+    end = int(datetime(2026, 4, 1, tzinfo=UTC).timestamp() * 1000)
     wks = weekends(start, end)
     pts = {}
     for wk in wks:
@@ -54,7 +53,7 @@ def test_screen_end_to_end_with_fakes_writes_the_report_and_ranks_the_pair(tmp_p
 
     args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--source", "api", "--min-windows", "5",
                   "--min-window-notional-usd", "1", "--out-dir", str(tmp_path)])
-    now = datetime(2026, 9, 25, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 9, 25, 12, 0, tzinfo=UTC)
     summary = run_screen(args, client=FakeClient(), source=src, now=now)
 
     assert sorted(src.asked) == ["mkts:US500", "xyz:SP500"]            # LONER (one dex) was never fetched
@@ -103,7 +102,7 @@ class OneDexClient:
 def test_an_empty_candidate_universe_still_writes_a_valid_empty_report(tmp_path):
     args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--source", "api", "--out-dir", str(tmp_path)])
     src = FakeSource({})
-    summary = run_screen(args, client=OneDexClient(), source=src, now=datetime(2026, 9, 25, tzinfo=timezone.utc))
+    summary = run_screen(args, client=OneDexClient(), source=src, now=datetime(2026, 9, 25, tzinfo=UTC))
     out = tmp_path / "20260925T000000Z"
     assert summary["pairs_screened"] == 0 and summary["pairs_ranked"] == 0 and src.asked == []
     assert list(csv.DictReader((out / "pairs.csv").read_text().splitlines())) == []
@@ -142,8 +141,8 @@ def test_leg_coverage_flags_history_cut_off_by_the_api_retention_window():
 
 def test_stale_thin_prints_do_not_break_scale_detection(tmp_path, build_rows):
     import random
-    start = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
-    end = int(datetime(2026, 4, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    start = int(datetime(2026, 1, 1, tzinfo=UTC).timestamp() * 1000)
+    end = int(datetime(2026, 4, 1, tzinfo=UTC).timestamp() * 1000)
     a, b = build_rows(start, end, lambda t: 0.5, base=7700.0, b_div=10.0)
     rng = random.Random(3)
     for i, row in enumerate(b):
@@ -153,7 +152,7 @@ def test_stale_thin_prints_do_not_break_scale_detection(tmp_path, build_rows):
             row["volume"] = 0.001
     args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--out-dir", str(tmp_path)])
     summary = run_screen(args, client=FakeClient(), source=FakeSource({"xyz:SP500": a, "mkts:US500": b}),
-                         now=datetime(2026, 9, 25, tzinfo=timezone.utc))
+                         now=datetime(2026, 9, 25, tzinfo=UTC))
     assert summary["pairs_screened"] == 1 and summary["rejected_count"] == 0
 
 
@@ -175,12 +174,12 @@ class FlakySource(FakeSource):
 
 
 def test_one_failing_market_is_recorded_and_the_run_still_writes_its_report(tmp_path, build_rows):
-    start = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
-    end = int(datetime(2026, 4, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    start = int(datetime(2026, 1, 1, tzinfo=UTC).timestamp() * 1000)
+    end = int(datetime(2026, 4, 1, tzinfo=UTC).timestamp() * 1000)
     a, b = build_rows(start, end, lambda t: 0.5, base=7700.0, b_div=10.0)
     args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--out-dir", str(tmp_path)])
     summary = run_screen(args, client=FakeClient(), source=FlakySource({"xyz:SP500": a, "mkts:US500": b}),
-                         now=datetime(2026, 9, 25, tzinfo=timezone.utc))
+                         now=datetime(2026, 9, 25, tzinfo=UTC))
     out = tmp_path / "20260925T000000Z"
     assert summary["pairs_screened"] == 0
     assert "ConnectionError" in summary["fetch_errors"]["mkts:US500"]
@@ -192,12 +191,12 @@ def test_one_failing_market_is_recorded_and_the_run_still_writes_its_report(tmp_
 def test_only_restricts_the_run_to_the_named_underlyings_using_aliases(tmp_path):
     src = FakeSource({"xyz:SP500": [], "mkts:US500": []})
     args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--only", "us500", "--out-dir", str(tmp_path)])
-    run_screen(args, client=FakeClient(), source=src, now=datetime(2026, 9, 25, tzinfo=timezone.utc))
+    run_screen(args, client=FakeClient(), source=src, now=datetime(2026, 9, 25, tzinfo=UTC))
     assert sorted(src.asked) == ["mkts:US500", "xyz:SP500"]      # US500 and SP500 are aliases; LONER is excluded
 
 
 def test_only_with_an_unknown_name_fetches_nothing(tmp_path):
     src = FakeSource({})
     args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--only", "NOPE", "--out-dir", str(tmp_path)])
-    run_screen(args, client=FakeClient(), source=src, now=datetime(2026, 9, 25, tzinfo=timezone.utc))
+    run_screen(args, client=FakeClient(), source=src, now=datetime(2026, 9, 25, tzinfo=UTC))
     assert src.asked == []

@@ -1,9 +1,9 @@
 import numpy as np
 import pandas as pd
 import pytest
+from arb_fakes import trade_rows
 
 from research.perp_arb.spread import daily_effective_spread
-from arb_fakes import trade_rows
 
 DAY = "2025-01-01"
 
