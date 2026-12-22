@@ -1,25 +1,48 @@
 import math
+from typing import NamedTuple
 
 import numpy as np
 import pytest
 
 from research.stats import (
     _bartlett_sums,
-    block_bootstrap_sharpe_ci,
     block_bootstrap_sharpe_ci_rows,
     bootstrap_ci_median,
     default_block_length,
     default_hac_lags,
-    hac_sharpe,
     hac_sharpe_rows,
     hit_rate,
-    long_run_variance,
     median,
     paired_differences,
     percentile,
     sign_persistence,
     unranked_reason,
 )
+
+
+class Sharpe(NamedTuple):
+    sharpe: float
+    se: float
+    long_run_variance: float
+
+
+def hac_sharpe(xs: np.ndarray, lags: int, periods_per_year: float = 1.0) -> Sharpe:
+    """hac_sharpe_rows of one series."""
+    return Sharpe(*(float(values[0]) for values in hac_sharpe_rows(np.asarray(xs, float)[np.newaxis], lags, periods_per_year)))
+
+
+def block_bootstrap_sharpe_ci(xs: np.ndarray, block_length: int, **options) -> tuple[float, float, int]:
+    """block_bootstrap_sharpe_ci_rows of one series."""
+    low, high, n_dropped = block_bootstrap_sharpe_ci_rows(np.asarray(xs, float)[np.newaxis], block_length, **options)
+    return float(low[0]), float(high[0]), int(n_dropped[0])
+
+
+def direct_long_run_variance(xs: np.ndarray, lags: int) -> float:
+    """The Bartlett long-run variance as written: the readable check of the einsum / FFT sums."""
+    centered = xs - xs.mean()
+    n = len(xs)
+    gammas = [centered[j:] @ centered[: n - j] / n for j in range(lags + 1)]
+    return gammas[0] + 2 * sum((1 - j / (lags + 1)) * gammas[j] for j in range(1, lags + 1))
 
 
 def test_median():
@@ -108,7 +131,6 @@ def test_hac_sharpe_iid_delta_method():
     est = hac_sharpe(np.array([0., 0, 0, 4]), lags=0)
     assert est.sharpe == pytest.approx(1 / math.sqrt(3), rel=1e-9)
     assert est.se == pytest.approx(1 / 3, rel=1e-9)
-    assert est.lags == 0
 
 
 def test_hac_sharpe_annualises():
@@ -123,42 +145,32 @@ def test_hac_sharpe_negative_autocorrelation_shrinks_se():
     one_lag = hac_sharpe(xs, lags=1)
     assert (no_lag.sharpe, no_lag.se) == (pytest.approx(0.0, abs=1e-12), pytest.approx(0.5, rel=1e-9))
     assert one_lag.se == pytest.approx(0.25, rel=1e-9)
-    assert one_lag.lags == 1
 
 
 def test_long_run_variance_bartlett_by_hand():
     # demeaned [1, -1, 1, -1]: gamma_0 = 1, gamma_1 = -3/4, gamma_2 = 2/4
     xs = np.array([2., 0, 2, 0])
-    assert long_run_variance(xs, 0) == pytest.approx(1.0, rel=1e-12)
-    assert long_run_variance(xs, 1) == pytest.approx(1 + 2 * 0.5 * -0.75, rel=1e-12)            # 0.25
-    assert long_run_variance(xs, 2) == pytest.approx(1 + 2 * (2 / 3) * -0.75 + 2 * (1 / 3) * 0.5, rel=1e-12)
-    assert math.isnan(long_run_variance(np.array([]), 1))
+    assert hac_sharpe(xs, 0).long_run_variance == pytest.approx(1.0, rel=1e-12)
+    assert hac_sharpe(xs, 1).long_run_variance == pytest.approx(1 + 2 * 0.5 * -0.75, rel=1e-12)            # 0.25
+    assert hac_sharpe(xs, 2).long_run_variance == pytest.approx(1 + 2 * (2 / 3) * -0.75 + 2 * (1 / 3) * 0.5, rel=1e-12)
 
 
 def test_hac_sharpe_reports_the_long_run_variance_of_the_series():
-    xs = np.array([2., 0, 2, 0])
-    assert hac_sharpe(xs, lags=1).long_run_variance == pytest.approx(0.25, rel=1e-12)
-    rng = np.random.default_rng(5)
-    ys = rng.normal(0.1, 1, 300)
-    assert hac_sharpe(ys, lags=7).long_run_variance == pytest.approx(long_run_variance(ys, 7), rel=1e-12)
-    assert hac_sharpe(np.full(10, 0.1)).long_run_variance == 0
-    assert math.isnan(hac_sharpe(np.array([])).long_run_variance)
-
-
-def test_hac_sharpe_default_lags_are_reported():
-    xs = np.random.default_rng(3).normal(0.1, 1, 100)
-    assert hac_sharpe(xs).lags == default_hac_lags(100)
+    ys = np.random.default_rng(5).normal(0.1, 1, 300)
+    assert hac_sharpe(ys, lags=7).long_run_variance == pytest.approx(direct_long_run_variance(ys, 7), rel=1e-12)
+    assert hac_sharpe(np.full(10, 0.1), 2).long_run_variance == 0
+    assert math.isnan(hac_sharpe(np.array([]), 1).long_run_variance)
 
 
 def test_hac_sharpe_flat_series_is_nan():
-    est = hac_sharpe(np.zeros(10))
+    est = hac_sharpe(np.zeros(10), 2)
     assert math.isnan(est.sharpe) and math.isnan(est.se)
-    est = hac_sharpe(np.full(10, 0.1))
+    est = hac_sharpe(np.full(10, 0.1), 2)
     assert math.isnan(est.sharpe) and math.isnan(est.se)
 
 
 def test_hac_sharpe_empty_series_is_nan():
-    est = hac_sharpe(np.array([]))
+    est = hac_sharpe(np.array([]), 0)
     assert math.isnan(est.sharpe) and math.isnan(est.se)
 
 
@@ -183,7 +195,7 @@ def test_block_bootstrap_deterministic_and_ordered():
     xs = np.random.default_rng(1).normal(0.1, 1, 200)
     first = block_bootstrap_sharpe_ci(xs, block_length=5)
     assert first == block_bootstrap_sharpe_ci(xs, block_length=5)
-    assert first[0] < hac_sharpe(xs).sharpe < first[1]
+    assert first[0] < hac_sharpe(xs, lags=0).sharpe < first[1]
 
 
 def test_block_bootstrap_annualises():
@@ -292,4 +304,4 @@ def test_bartlett_sums_rows_are_independent():
 @pytest.mark.perf
 def test_benchmark_hac_sharpe_one_series_of_31000_hours(benchmark):
     xs = np.random.default_rng(0).normal(1e-4, 1e-3, 31_000)
-    benchmark(hac_sharpe, xs, lags=300)
+    benchmark(hac_sharpe_rows, xs[np.newaxis], 300)

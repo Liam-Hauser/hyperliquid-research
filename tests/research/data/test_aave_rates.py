@@ -41,7 +41,7 @@ def test_rate_table_refuses_a_long_gap():
         aave_rates.rate_table({"USDC": chart(("2025-01-01T23:01:00Z", 1.0), ("2025-01-10T23:01:00Z", 1.0))})
 
 
-def test_fetch_borrow_rates_reads_every_coin_chart():
+def test_fetch_borrow_rates_reads_every_coin_chart(monkeypatch):
     urls = []
 
     def get(url, timeout):
@@ -50,6 +50,7 @@ def test_fetch_borrow_rates_reads_every_coin_chart():
                 else chart(("2025-01-01T23:01:00Z", 4.0)))
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"data": data})
 
-    table = aave_rates.fetch_borrow_rates(SimpleNamespace(get=get))
+    monkeypatch.setattr(aave_rates.requests, "Session", lambda: SimpleNamespace(get=get))
+    table = aave_rates.fetch_borrow_rates()
     assert urls == [aave_rates.POOLS_URL, *(aave_rates.CHART_URL.format(pool=c) for c in ("usdc", "usdt", "dai"))]
     assert list(table.columns) == ["USDC", "USDT", "DAI", "r_annual"] and len(table) == 1

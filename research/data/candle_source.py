@@ -10,16 +10,10 @@ it WRITES to that database, so it is only ever used when the owner runs
 
 from __future__ import annotations
 
-from typing import Protocol
-
 from research.data.backfill import backfill_candles
 from research.data.candle_fetch import fetch_candles_chunked
 from research.data.repository import candle_series, resolve_asset_id
 from research.data.universe import MarketInfo
-
-
-class CandleSource(Protocol):
-    def candles(self, market: MarketInfo, start_ms: int, end_ms: int) -> list[dict]: ...
 
 
 def _normalise(record: dict) -> dict:
@@ -45,21 +39,16 @@ class ApiCandleSource:
 
 
 class DbCandleSource:
-    """Backfill-then-read against the reference database. `backfill`, `resolve`
-    and `series` default to the real repository functions and are injectable so
-    the wiring can be tested without a database."""
+    """Backfill-then-read against the reference database."""
 
-    def __init__(self, session, client, interval: str = "1h", backfill=None, resolve=None, series=None):
+    def __init__(self, session, client, interval: str = "1h"):
         self._session, self._client, self._interval = session, client, interval
-        self._backfill = backfill or backfill_candles
-        self._resolve = resolve or resolve_asset_id
-        self._series = series or candle_series
 
     def candles(self, market: MarketInfo, start_ms: int, end_ms: int) -> list[dict]:
-        self._backfill(self._session, self._client, market.dex, market.ticker, start_ms, end_ms,
-                       self._interval)
+        backfill_candles(self._session, self._client, market.dex, market.ticker, start_ms, end_ms,
+                         self._interval)
         self._session.commit()
-        coin_id = self._resolve(self._session, market.dex, market.ticker)
+        coin_id = resolve_asset_id(self._session, market.dex, market.ticker)
         if coin_id is None:
             raise RuntimeError(f"no asset row for {market.name} after its backfill")
-        return self._series(self._session, coin_id, start_ms, end_ms, self._interval)
+        return candle_series(self._session, coin_id, start_ms, end_ms, self._interval)

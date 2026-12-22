@@ -4,7 +4,7 @@ bot); just the raw endpoints research needs for backfill.
 
 Pacing (by request weight; candleSnapshot is charged for the bars it returns), retry/backoff (429s,
 connection errors, timeouts) and an in-process response cache are OPT-IN constructor options (all off by
-default), so existing callers and tests keep their exact behaviour; the basis screener turns them on."""
+default), so a plain client makes one unpaced request per call; the basis screener turns them on."""
 
 from __future__ import annotations
 
@@ -27,16 +27,12 @@ CANDLE_BARS_PER_WEIGHT = 60
 
 
 class HyperliquidMarketClient:
-    def __init__(self, base_url: str = MAINNET_API_URL, session: requests.Session | None = None, *,
-                 min_interval_s: float = 0.0, max_retries: int = 0, cache: bool = False,
-                 max_weight_per_min: float | None = None, timeout_s: float = 30, sleep=time.sleep, clock=time.monotonic):
-        self.base_url = base_url
-        self.session = session or requests.Session()
+    def __init__(self, *, min_interval_s: float = 0.0, max_retries: int = 0, cache: bool = False,
+                 max_weight_per_min: float | None = None, timeout_s: float = 30):
+        self.session = requests.Session()
         self.min_interval_s = min_interval_s
         self.max_retries = max_retries
         self._cache: dict[str, dict | list] | None = {} if cache else None
-        self._sleep = sleep
-        self._clock = clock
         self._last_request_at: float | None = None
         self.max_weight_per_min = max_weight_per_min
         self.timeout_s = timeout_s
@@ -47,26 +43,26 @@ class HyperliquidMarketClient:
         if self.min_interval_s <= 0:
             return
         if self._last_request_at is not None:
-            wait = self.min_interval_s - (self._clock() - self._last_request_at)
+            wait = self.min_interval_s - (time.monotonic() - self._last_request_at)
             if wait > 0:
-                self._sleep(wait)
-        self._last_request_at = self._clock()
+                time.sleep(wait)
+        self._last_request_at = time.monotonic()
 
     def _wait_for_weight(self) -> None:
         """Sliding 60 s window: sleep until a request's base weight fits in the per-minute budget, then charge it."""
         if self.max_weight_per_min is None:
             return
         while True:
-            now = self._clock()
+            now = time.monotonic()
             while self._weights and now - self._weights[0][0] >= 60:
                 self._weight_used -= self._weights.popleft()[1]
             if not self._weights or self._weight_used + REQUEST_WEIGHT <= self.max_weight_per_min:
                 break
-            self._sleep(self._weights[0][0] + 60 - now + 0.01)
+            time.sleep(self._weights[0][0] + 60 - now + 0.01)
         self._charge(REQUEST_WEIGHT)
 
     def _charge(self, weight: float) -> None:
-        self._weights.append((self._clock(), weight))
+        self._weights.append((time.monotonic(), weight))
         self._weight_used += weight
 
     def _post(self, payload: dict) -> Any:
@@ -79,14 +75,14 @@ class HyperliquidMarketClient:
             self._wait_for_weight()
             self._pace()
             try:
-                response = self.session.post(self.base_url, json=payload, timeout=self.timeout_s)
+                response = self.session.post(MAINNET_API_URL, json=payload, timeout=self.timeout_s)
             except (requests.ConnectionError, requests.Timeout):
                 if attempt < self.max_retries:
-                    self._sleep(2 ** attempt)
+                    time.sleep(2 ** attempt)
                     continue
                 raise
             if response.status_code == 429 and attempt < self.max_retries:
-                self._sleep(2 ** attempt)   # 1s, 2s, 4s, ... -- the live API returns 429 when hit quickly
+                time.sleep(2 ** attempt)   # 1s, 2s, 4s, ... -- the live API returns 429 when hit quickly
                 continue
             response.raise_for_status()
             data = response.json()

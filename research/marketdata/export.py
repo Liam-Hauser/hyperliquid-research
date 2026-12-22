@@ -13,8 +13,8 @@ database.
 Prices and sizes are float64 in normal units (stored as exact 1e-8 fixed point; the float is the
 nearest double). Times are epoch milliseconds, UTC. Rows are read in chunks, so memory stays flat
 however large the run is. A run that is still collecting is exported as a snapshot: only rows with
-``server_time`` before a fixed cutoff (``SNAPSHOT_LAG_MS`` before its newest stored row, see
-`_snapshot_cutoff`), so the rows it keeps writing during the export do not make a moving target.
+``server_time`` before a fixed cutoff (``LIVE_RUN_LAG_MS`` before its newest stored row, see
+`_live_run_cutoff`), so the rows it keeps writing during the export do not make a moving target.
 Everything is read from one snapshot of the database, so the files agree whatever a collector writes meanwhile.
 A range ``[start, end)`` takes the rows whose ``server_time`` lies in it from every
 connection (also the trades in it that a later connection replayed);
@@ -27,6 +27,7 @@ stablecoin/USDC pair also brings its last bbo row before the start and its cover
 from __future__ import annotations
 
 import csv
+import logging
 import re
 import shutil
 import sys
@@ -49,13 +50,15 @@ from research.marketdata.coverage import ACTIVE_WINDOW_MS, RangeScope, gaps, mer
 from research.marketdata.data import ARROW_TYPES, CHUNK_ROWS, CLOCK_SLACK_MS, column_chunks, database_replay, first_row_ids
 from research.marketdata.parsers import CTX_VALUES
 from research.marketdata.schema import Asset, AssetCtx, Bbo, Connection, FundingRate, Trade
+from research.marketdata.selection import LOG_DIR, read_selection
 from research.marketdata.stablecoins import StableMap, load_stablecoins
 from research.marketdata.units import SCALES
 from research.timeutil import format_utc, now_ms, parse_time
 
-# shortcut: the 24 h volumes are scraped from the collect log lines by regex (coupled to that log format), upgrade by
-# always writing the picked coins and volumes to a selection file next to the run
-_SELECTION_LINE = re.compile(r"\]\s{3}(\S+)\s+(native|hip3)\s+\$([\d,]+)\s*$")
+logger = logging.getLogger(__name__)
+
+# the run-notes entry naming the run's own selection file (collect_cli._keep_volumes)
+_VOLUMES_NOTE = re.compile(r"\bvolumes=(selection_\S+\.csv)")
 
 
 @dataclass(frozen=True)
@@ -77,29 +80,6 @@ def _utc(ms: int | None) -> str:
     return "" if ms is None else format_utc(ms, "%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
-def selection_from_logs(run_id: int, log_dir: str | Path) -> dict[str, float]:
-    """coin -> 24 h notional volume (USD) when ``collect --by-volume`` picked it, read from the run's
-    log (the lines logged right before "run <id> started"). Empty if the log is gone or the run
-    used --coins."""
-    marker = f"run {run_id} started"
-    for path in sorted(Path(log_dir).glob("collect_*.log"), reverse=True):
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
-        for i, line in enumerate(lines):
-            if f"{marker}:" in line:
-                picked: dict[str, float] = {}
-                for prior in lines[:i]:
-                    m = _SELECTION_LINE.search(prior)
-                    if m:
-                        picked[m.group(1)] = float(m.group(3).replace(",", ""))
-                    elif "selected" in prior and "perps by 24 h volume" in prior:
-                        picked = {}        # a fresh selection block starts here
-                return picked
-    return {}
-
-
 @dataclass(frozen=True)
 class _Table:
     name: str                    # the file stem
@@ -108,7 +88,7 @@ class _Table:
     flag: str | None             # the computed bool column, written last
     order: tuple[str, ...]       # row order, coin first
     extra: tuple[str, ...] = ()  # read but not written
-    time: str = "server_time"    # the column the export range and snapshot cutoff cut by
+    time: str = "server_time"    # the column the export range and the cutoff of a live run cut by
 
 
 _TABLES = (
@@ -138,18 +118,18 @@ EXPORT_FILES = ("bbo.parquet", "trades.parquet", "asset_ctx.parquet", "funding.p
 # One thread receives and one writer commits in receive order, in batches at most ~2 s old, so once a row is stored
 # every row received well before it is stored too. The newest row's time is mostly our clock (local_recv_time) while
 # the cutoff filters on server_time: the margin also assumes our clock is within seconds of the exchange's (w32tm).
-SNAPSHOT_LAG_MS = 60_000
+LIVE_RUN_LAG_MS = 60_000
 
 
-def _snapshot_cutoff(scope: RangeScope, window: tuple[int, int] | None) -> int | None:
+def _live_run_cutoff(scope: RangeScope, window: tuple[int, int] | None) -> int | None:
     """The ``server_time`` the export must stop before because a run in scope is still collecting: its newest
-    stored row minus ``SNAPSHOT_LAG_MS`` (not the wall clock, so a writer backlog moves the cutoff back instead of
+    stored row minus ``LIVE_RUN_LAG_MS`` (not the wall clock, so a writer backlog moves the cutoff back instead of
     leaving holes). None when no run is collecting or the range ends before the cutoff anyway. ValueError when
     nothing of the run or range is complete yet."""
     run_id = next(iter(scope.live), None)        # at most one: the latest collector run
     if run_id is None:
         return None
-    cutoff_ms = scope.run_end[run_id] - SNAPSHOT_LAG_MS
+    cutoff_ms = scope.run_end[run_id] - LIVE_RUN_LAG_MS
     start_ms = scope.runs[run_id].init_time if window is None else window[0]
     if cutoff_ms <= start_ms:
         raise ValueError(f"run {run_id} is still collecting and its rows are complete up to {_utc(cutoff_ms)} UTC, "
@@ -157,39 +137,34 @@ def _snapshot_cutoff(scope: RangeScope, window: tuple[int, int] | None) -> int |
     return cutoff_ms if window is None or cutoff_ms < window[1] else None
 
 
-def _now(given_ms: int | None) -> int:
-    return now_ms() if given_ms is None else given_ms
-
-
 def _is_seed(seed_ids: np.ndarray, chunk: dict[str, pa.Array]) -> np.ndarray:
     return np.isin(chunk["id"].to_numpy(), seed_ids)
 
 
-def export_run(session_factory, run_id: int, out_dir: str | Path, *, now_ms: int | None = None,
-               **kwargs) -> ExportSummary:
+def export_run(session_factory, run_id: int, out_dir: str | Path, **kwargs) -> ExportSummary:
     """Write the run's data to ``out_dir`` (created; existing export files are overwritten). A run still
-    collecting gives a snapshot up to `_snapshot_cutoff` (``ExportSummary.cutoff_ms``).
+    collecting gives a snapshot up to `_live_run_cutoff` (``ExportSummary.cutoff_ms``).
 
     ``coins`` limits the export to those coins; ``stablecoins`` (``stablecoins.load_stablecoins``) fills
     coins.csv's stablecoin column (blank for perps without it); ``selection_file`` (a campaign's selection CSV)
-    supplies the 24 h volume at selection, else the run's log is read.
+    supplies the 24 h volume at selection, else the run's own copy in ``LOG_DIR``.
     If anything fails, the export's files are removed: never a half export that looks complete."""
-    now = _now(now_ms)
+    now = now_ms()
     return _guarded(session_factory, lambda session: scope_run(session, run_id, now), None, Path(out_dir),
                     now_ms=now, **kwargs)
 
 
-def export_range(session_factory, start_ms: int, end_ms: int, out_dir: str | Path, *,
-                 now_ms: int | None = None, **kwargs) -> ExportSummary:
+def export_range(session_factory, start_ms: int, end_ms: int, out_dir: str | Path,
+                 **kwargs) -> ExportSummary:
     """Write every row with ``start_ms <= server_time < end_ms`` of the coins collected in that range.
 
     Refused (ValueError) when ``end_ms <= start_ms``, when no connection overlaps the range, or when the range
-    starts after the snapshot cutoff of a run still collecting (the end is clipped to that cutoff, for every
+    starts after the cutoff of a run still collecting (the end is clipped to that cutoff, for every
     run in the range). A run that was never closed (a crash) ends at its last stored row.
-    Without ``selection_file`` the earliest run's log supplies the 24 h volumes. Other options as `export_run`."""
+    Without ``selection_file`` the earliest run's copy supplies the 24 h volumes. Other options as `export_run`."""
     if end_ms <= start_ms:
         raise ValueError(f"the end ({_utc(end_ms)}) must be after the start ({_utc(start_ms)})")
-    now = _now(now_ms)
+    now = now_ms()
 
     def scope(session) -> RangeScope:
         found = scope_range(session, start_ms, end_ms, now)
@@ -212,11 +187,21 @@ def _guarded(session_factory, scope_fn, window, out: Path, **kwargs) -> ExportSu
         raise
 
 
-def _selection_volumes(scope: RangeScope, selection_file, log_dir) -> dict[str, float]:
+def _selection_volumes(scope: RangeScope, selection_file) -> dict[str, float]:
+    """coin -> 24 h notional volume (USD) when it was picked, from ``selection_file``, else from the earliest
+    run's own copy in ``LOG_DIR``. Without a readable copy the column stays blank: it is only a note on the data."""
     if selection_file is not None:
-        from research.marketdata.selection import read_selection
-        return {r.coin: r.day_ntl_vlm for r in read_selection(selection_file) if r.day_ntl_vlm is not None}
-    return selection_from_logs(next(iter(scope.runs)), log_dir)    # the earliest run
+        rows = read_selection(selection_file)
+    else:
+        note = _VOLUMES_NOTE.search(next(iter(scope.runs.values())).notes or "")
+        if note is None:
+            return {}
+        try:
+            rows = read_selection(LOG_DIR / note.group(1))
+        except ValueError as exc:
+            logger.warning("no volumes at selection in coins.csv: %s", exc)
+            return {}
+    return {r.coin: r.day_ntl_vlm for r in rows if r.day_ntl_vlm is not None}
 
 
 def _quotes_in_force(session, pair_ids: list[int], lo_ms: int, now_ms: int) -> tuple[list[int], list[tuple]]:
@@ -248,8 +233,8 @@ def _quotes_in_force(session, pair_ids: list[int], lo_ms: int, now_ms: int) -> t
 
 def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path, *, now_ms: int,
             selection_file: str | Path | None = None,
-            coins: list[str] | None = None, log_dir: str | Path = "logs",
-            stablecoins: StableMap | None = None, chunk_rows: int = CHUNK_ROWS, make_zip: bool = False,
+            coins: list[str] | None = None,
+            stablecoins: StableMap | None = None, make_zip: bool = False,
             progress: Callable[[str], None] = lambda _msg: None) -> ExportSummary:
     with session_factory() as session:
         # One snapshot of the database for everything read below: whatever a collector writes meanwhile, also one
@@ -257,7 +242,7 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
         session.connection(execution_options={"isolation_level": "REPEATABLE READ", "postgresql_readonly": True})
         scope = scope_fn(session)
         runs, conns = scope.runs, scope.conns
-        cutoff_ms = _snapshot_cutoff(scope, window)
+        cutoff_ms = _live_run_cutoff(scope, window)
         if cutoff_ms is not None and window is not None:
             window = (window[0], cutoff_ms)
         clip = window if window is not None or cutoff_ms is None else (next(iter(runs.values())).init_time, cutoff_ms)
@@ -336,7 +321,7 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
             writer = pq.ParquetWriter(out / f"{table.name}.parquet", schema, compression="zstd")
             try:
                 n = 0
-                for chunk in column_chunks(session, query, read, chunk_rows):
+                for chunk in column_chunks(session, query, read, CHUNK_ROWS):
                     coin_id = chunk["coin_id"].to_numpy()
                     at = chunk[table.time].to_numpy()
                     # sorted by coin, then time: each coin is one run of rows, first and last time at its ends
@@ -358,7 +343,7 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
                 writer.close()
 
     # -- coins.csv -------------------------------------------------------------------------------
-    picked = _selection_volumes(scope, selection_file, log_dir)
+    picked = _selection_volumes(scope, selection_file)
     with open(out / "coins.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["coin", "type", "stablecoin", "sz_decimals", "bbo_rows", "trade_rows", "ctx_rows",
@@ -396,7 +381,7 @@ def add_export_parser(subparsers) -> None:
                    help="end of the range, excluded; rows come from every run overlapping [start, end)")
     p.add_argument("--selection-file", type=Path, default=None, metavar="PATH",
                    help="the campaign's selection file: its volumes fill day_volume_usd_at_selection "
-                        "(default: the earliest run's log)")
+                        "(default: the copy the earliest run left in logs/)")
     p.add_argument("--out", default=None, help="output folder (default: export/run_<id>, or "
                                                "export/<start>_<end> for a range)")
     p.add_argument("--coins", type=csv_list(what="coins"), default=None, help="only these coins (default: all in the run)")

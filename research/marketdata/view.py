@@ -14,9 +14,10 @@ from dataclasses import dataclass
 
 from research.marketdata.coins import is_spot
 from research.marketdata.diskguard import STOP_GB, warn_level_gb
-from research.marketdata.stablecoins import QuoteInfo
+from research.marketdata.stablecoins import StableMap
 from research.marketdata.status_file import STALE_AFTER_S, CoinSnapshot, CollectorSnapshot, Extras
 from research.marketdata.units import PX_SCALE, from_fixed
+from research.marketdata.writer import WriterStats
 
 RATE_WINDOW_S = 10.0        # bbo/s is averaged over this window
 STALE_S = 300               # a coin with no message for this long is shown as quiet (yellow)
@@ -42,14 +43,13 @@ def fmt_price(fixed: int | None) -> str:
 # -- bbo/s (the snapshot holds counters, not rates) -----------------------------------------------
 
 class RateTracker:
-    """bbo/s per coin over at least the last ``window_s`` seconds of the COLLECTOR's clock
+    """bbo/s per coin over at least the last ``RATE_WINDOW_S`` seconds of the COLLECTOR's clock
     (``snap.now_ms``), built from the snapshots seen so far. The baseline is the newest point at or
-    beyond the window, so a page that refreshes every ``window_s`` still has one; the first snapshot
+    beyond the window, so a page that refreshes every ``RATE_WINDOW_S`` still has one; the first snapshot
     has none and gets ``{}``. Bounded: a stale file that is read again and again replaces its own
     newest point instead of adding one."""
 
-    def __init__(self, window_s: float = RATE_WINDOW_S) -> None:
-        self.window_s = window_s
+    def __init__(self) -> None:
         self._history: collections.deque[tuple[float, dict[str, int]]] = collections.deque()
         self._run_id: int | None = None
         self._lock = threading.Lock()   # the page serves from several threads
@@ -67,8 +67,8 @@ class RateTracker:
                 h[-1] = (h[-1][0], counts)
             else:
                 h.append((now, counts))
-            # Keep the newest point that is at least window_s old (the baseline), drop older ones.
-            while len(h) > 1 and now - h[1][0] >= self.window_s:
+            # Keep the newest point that is at least RATE_WINDOW_S old (the baseline), drop older ones.
+            while len(h) > 1 and now - h[1][0] >= RATE_WINDOW_S:
                 h.popleft()
             then, old = h[0]
         span = now - then
@@ -94,14 +94,14 @@ def collector_state(snap: CollectorSnapshot, stale_age_s: float | None) -> tuple
     return "STARTING", "y"
 
 
-def db_state(writer: dict) -> tuple[str, str]:
+def db_state(writer: WriterStats) -> tuple[str, str]:
     """(text, level) of the batch writer from its stats."""
-    if not writer.get("alive", True):
+    if not writer.alive:
         return "WRITER DEAD", "r"
-    if quarantined := int(writer.get("quarantined", 0)):
-        return f"{quarantined:,} rows quarantined", "r"
-    if failed := int(writer.get("failed_attempts", 0)):
-        return f"{failed:,} failed writes (retried)", "y"
+    if writer.quarantined:
+        return f"{writer.quarantined:,} rows quarantined", "r"
+    if writer.failed_attempts:
+        return f"{writer.failed_attempts:,} failed writes (retried)", "y"
     return "ok", "g"
 
 
@@ -147,7 +147,7 @@ class CoinRow:
     last: str
 
 
-def _usdc_mid(coin: str, mid: float, quotes: QuoteInfo, books: dict[str, CoinSnapshot]) -> str:
+def _usdc_mid(coin: str, mid: float, quotes: StableMap, books: dict[str, CoinSnapshot]) -> str:
     """``mid`` in USDC: unchanged for USDC-priced coins, times the stablecoin/USDC pair's live mid
     otherwise ("-" until that pair has a book). Display only; stored prices stay raw."""
     pair = quotes.pair_for(coin)
@@ -159,7 +159,7 @@ def _usdc_mid(coin: str, mid: float, quotes: QuoteInfo, books: dict[str, CoinSna
     return f"{mid * (p.bid_px + p.ask_px) / 2 / PX_SCALE:.8g}"
 
 
-def coin_rows(snap: CollectorSnapshot, quotes: QuoteInfo, rates: dict[str, float],
+def coin_rows(snap: CollectorSnapshot, quotes: StableMap, rates: dict[str, float],
               start: int = 0, stop: int | None = None) -> list[CoinRow]:
     """Rows ``start:stop`` of the table, stablecoin pairs last; only those rows are built."""
     perps: list[CoinSnapshot] = []
@@ -181,9 +181,9 @@ def coin_rows(snap: CollectorSnapshot, quotes: QuoteInfo, rates: dict[str, float
         else:
             spread = mid = "-"
             usdc = "-" if convert else ""
-        stable = quotes.stable(c.coin)
+        stable = "?" if is_spot(c.coin) and c.coin not in pairs else quotes.stable_of(c.coin)
         rows.append(CoinRow(
-            quotes.label(c.coin), level, stable, "" if stable in ("USDC", "-") else "c",
+            quotes.label(c.coin), level, stable, "" if stable in ("USDC", "?") else "c",
             fmt_price(bid), fmt_price(ask), spread, mid, usdc,
             f"{rates[c.coin]:.1f}" if c.coin in rates else "-", f"{c.bbo_count:,}", f"{c.trade_count:,}",
             "-" if age is None else fmt_duration(age)))

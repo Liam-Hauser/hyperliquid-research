@@ -1,5 +1,6 @@
 import pytest
 
+from research.data import candle_source
 from research.data.candle_source import ApiCandleSource, DbCandleSource
 from research.data.universe import MarketInfo
 
@@ -25,19 +26,26 @@ def test_api_source_normalises_api_records_and_caches_per_market_and_range():
     assert src.candles(MARKET, 0, 2 * H) is rows and client.calls == 1
 
 
-def test_db_source_backfills_commits_then_reads_back_through_the_repository():
+def patch_repository(monkeypatch, backfill, resolve, series):
+    monkeypatch.setattr(candle_source, "backfill_candles", backfill)
+    monkeypatch.setattr(candle_source, "resolve_asset_id", resolve)
+    monkeypatch.setattr(candle_source, "candle_series", series)
+
+
+def test_db_source_backfills_commits_then_reads_back_through_the_repository(monkeypatch):
     log = []
 
     class Session:
         def commit(self):
             log.append("commit")
 
-    src = DbCandleSource(
-        Session(), client="CLIENT",
+    patch_repository(
+        monkeypatch,
         backfill=lambda s, c, dex, ticker, a, b, iv: log.append(("backfill", dex, ticker, a, b, iv)),
         resolve=lambda s, dex, ticker: 42,
         series=lambda s, coin_id, a, b, iv: log.append(("series", coin_id, a, b, iv)) or [{"server_time": 0}],
     )
+    src = DbCandleSource(Session(), client="CLIENT")
     assert src.candles(MARKET, 5, 9) == [{"server_time": 0}]
     assert log == [("backfill", "xyz", "SP500", 5, 9, "1h"), "commit", ("series", 42, 5, 9, "1h")]
 
@@ -52,12 +60,12 @@ def test_api_source_returns_the_half_open_range_start_inclusive_end_exclusive():
     assert [r["server_time"] for r in rows] == [H]       # the API's inclusive endTime bar (2H) is trimmed to match the DB query
 
 
-def test_db_source_without_an_asset_row_fails_as_one_bad_market():
+def test_db_source_without_an_asset_row_fails_as_one_bad_market(monkeypatch):
     class Session:
         def commit(self):
             pass
 
-    src = DbCandleSource(Session(), client=None, backfill=lambda *a: None, resolve=lambda *a: None,
-                         series=lambda *a: [])
+    patch_repository(monkeypatch, backfill=lambda *a: None, resolve=lambda *a: None, series=lambda *a: [])
+    src = DbCandleSource(Session(), client=None)
     with pytest.raises(RuntimeError, match="xyz:SP500"):       # the screen skips a market on RuntimeError
         src.candles(MARKET, 5, 9)

@@ -3,10 +3,9 @@ driven by a scripted fake websocket client (no network)."""
 
 import json
 import threading
-import time
 
 import pytest
-from _fakes import PX, FakeMarketClient, ScriptedWs, asset_ctx_msg, bbo_msg, trades_msg
+from _fakes import PX, FakeMarketClient, ScriptedWs, asset_ctx_msg, bbo_msg, patch_run, trades_msg
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
@@ -20,7 +19,6 @@ from research.marketdata.schema import (
     RunAssetActivity,
     Trade,
 )
-from research.marketdata.tracker import CollectionTracker
 from research.marketdata.units import Grid
 from research.marketdata.writer import BatchWriter
 
@@ -41,18 +39,17 @@ SCRIPT = [
 ]
 
 
+def run_scripted(script, coins_and_channels, session_factory, *, writer, duration_s, now_ms):
+    """A real collector (tracker and asset sync included) whose websocket client plays ``script``."""
+    coins, channels = coins_and_channels
+    collector = MarketDataCollector(coins, channels, session_factory, FakeMarketClient(), duration_s=duration_s, writer=writer)
+    patch_run(collector, HyperliquidWsClient=lambda **kw: ScriptedWs(script, **kw), now_ms=lambda: now_ms)
+    return collector, collector.run()
+
+
 def test_collector_end_to_end(md_session, md_session_factory):
-    collector = MarketDataCollector(
-        ["BTC"],
-        ["bbo", "trades"],
-        md_session_factory,
-        FakeMarketClient(),
-        duration_s=0.3,
-        ws_client_factory=lambda **kw: ScriptedWs(SCRIPT, **kw),
-        writer=BatchWriter(md_session_factory),
-        clock_ms=lambda: 5_000,
-    )
-    run_id = collector.run()
+    collector, run_id = run_scripted(SCRIPT, (["BTC"], ["bbo", "trades"]), md_session_factory,
+                                     writer=BatchWriter(md_session_factory), duration_s=0.3, now_ms=5_000)
 
     assert collector._grids == {"BTC": Grid(5, False)}   # the real asset sync and grid query ran
 
@@ -96,14 +93,8 @@ def test_asset_ctx_is_stored_change_only_with_exact_integers(md_session, md_sess
         lambda ws: ws.message(asset_ctx_msg(), 1_020),                       # unchanged: skipped
         lambda ws: ws.message(asset_ctx_msg(funding="-0.0000012345", impactPxs=None), 1_030),
     ]
-    collector = MarketDataCollector(
-        ["BTC"], ["activeAssetCtx"], md_session_factory, FakeMarketClient(),
-        duration_s=0.3,
-        ws_client_factory=lambda **kw: ScriptedWs(script, **kw),
-        writer=BatchWriter(md_session_factory),
-        clock_ms=lambda: 5_000,
-    )
-    collector.run()
+    run_scripted(script, (["BTC"], ["activeAssetCtx"]), md_session_factory,
+                 writer=BatchWriter(md_session_factory), duration_s=0.3, now_ms=5_000)
 
     with md_session_factory() as s:
         (conn_id,) = s.scalars(select(Connection.id)).all()
@@ -171,17 +162,10 @@ def test_storm_poison_and_outage_end_to_end(md_session, md_session_factory, tmp_
             script.append(lambda ws: ws.disconnect())
 
     quarantine = tmp_path / "quarantine.jsonl"
-    writer = BatchWriter(db, max_batch_age_s=0.02, retry_delays_s=(0.01,), sleep=lambda _d: time.sleep(0.01),
-                         quarantine_path=quarantine, spill_path=tmp_path / "unwritten.jsonl")
-    collector = MarketDataCollector(
-        ["BTC"], ["bbo", "trades"], db, FakeMarketClient(),
-        duration_s=0.5,
-        ws_client_factory=lambda **kw: ScriptedWs(script, **kw),
-        tracker=CollectionTracker(db),
-        writer=writer,
-        clock_ms=lambda: 90_000,
-    )
-    run_id = collector.run()
+    monkeypatch.setattr("research.marketdata.writer.MAX_BATCH_AGE_S", 0.02)
+    monkeypatch.setattr("research.marketdata.writer.RETRY_DELAYS_S", (0.01,))
+    writer = BatchWriter(db, quarantine_path=quarantine, spill_path=tmp_path / "unwritten.jsonl")
+    _, run_id = run_scripted(script, (["BTC"], ["bbo", "trades"]), db, writer=writer, duration_s=0.5, now_ms=90_000)
 
     assert db.failed == 4  # the outage really happened
     with md_session_factory() as s:

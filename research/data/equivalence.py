@@ -18,6 +18,9 @@ from research.data.candle_fetch import INTERVAL_MS as _INTERVAL_MS_BY_KEY
 from research.data.universe import MarketInfo
 
 INTERVAL_MS = _INTERVAL_MS_BY_KEY["1h"]  # this module (like the rest of Phase A) is 1h-only
+MIN_OVERLAP_BARS = 48
+SCALE_RATIO_TOLERANCE = 0.03
+MIN_RETURN_CORRELATION = 0.90
 
 ALIASES: dict[str, set[str]] = {
     "SP500": {"SP500", "US500", "USA500"},
@@ -54,15 +57,14 @@ def _pearson(xs: list[float], ys: list[float]) -> float | None:
     return sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True)) / math.sqrt(sxx * syy)
 
 
-def detect_scale(ref: dict[int, float], leg: dict[int, float], min_overlap: int = 48,
-                 ratio_tol: float = 0.03, min_corr: float = 0.90) -> ScaleResult:
+def detect_scale(ref: dict[int, float], leg: dict[int, float]) -> ScaleResult:
     """`ref`/`leg` map bar open time -> close. Returns the scale s such that
     leg_price * s is comparable to ref_price (s = 10^k)."""
     # a non-positive close is bad data (it would divide by zero); drop such bars rather than crash the run
     ref = {t: p for t, p in ref.items() if p > 0}
     leg = {t: p for t, p in leg.items() if p > 0}
     times = sorted(set(ref) & set(leg))
-    if len(times) < min_overlap:
+    if len(times) < MIN_OVERLAP_BARS:
         return ScaleResult(False, None, "no_overlap", len(times), None, None)
     ratios = sorted(ref[t] / leg[t] for t in times)
     med = ratios[len(ratios) // 2] if len(ratios) % 2 else (ratios[len(ratios) // 2 - 1] + ratios[len(ratios) // 2]) / 2
@@ -70,7 +72,7 @@ def detect_scale(ref: dict[int, float], leg: dict[int, float], min_overlap: int 
         return ScaleResult(False, None, "ratio_off", len(times), med, None)
     k = round(math.log10(med))
     scale = 10.0 ** k
-    if abs(med / scale - 1.0) > ratio_tol:
+    if abs(med / scale - 1.0) > SCALE_RATIO_TOLERANCE:
         return ScaleResult(False, None, "ratio_off", len(times), med, None)
     xs, ys = [], []
     for t0, t1 in pairwise(times):
@@ -78,7 +80,7 @@ def detect_scale(ref: dict[int, float], leg: dict[int, float], min_overlap: int 
             xs.append(math.log(ref[t1] / ref[t0]))
             ys.append(math.log(leg[t1] / leg[t0]))
     corr = _pearson(xs, ys)
-    if corr is None or corr < min_corr:
+    if corr is None or corr < MIN_RETURN_CORRELATION:
         return ScaleResult(False, None, "low_corr", len(times), med, corr)
     return ScaleResult(True, scale, None, len(times), med, corr)
 
@@ -102,8 +104,8 @@ class Rejection:
     reason: str
 
 
-def group_markets(markets: list[MarketInfo], closes_by_name: dict[str, dict[int, float]],
-                  min_overlap: int = 48) -> tuple[list[Group], list[Rejection]]:
+def group_markets(markets: list[MarketInfo],
+                  closes_by_name: dict[str, dict[int, float]]) -> tuple[list[Group], list[Rejection]]:
     """Candidate groups = the same underlying key on two or more dexes. The reference leg is the
     candidate that the MOST other legs agree with (so one odd leg cannot veto two consistent ones);
     ties go to the leg with the most bars, then the lexicographically smallest name."""
@@ -117,8 +119,7 @@ def group_markets(markets: list[MarketInfo], closes_by_name: dict[str, dict[int,
             continue
         candidates = []
         for cand in members:
-            results = {m.name: detect_scale(closes_by_name.get(cand.name, {}), closes_by_name.get(m.name, {}),
-                                            min_overlap=min_overlap)
+            results = {m.name: detect_scale(closes_by_name.get(cand.name, {}), closes_by_name.get(m.name, {}))
                        for m in members if m.name != cand.name}
             n_ok = sum(1 for r in results.values() if r.ok)
             rank = (-n_ok, -len(closes_by_name.get(cand.name, {})), cand.name)

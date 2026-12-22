@@ -1,0 +1,236 @@
+[
+ {
+  "file": "research/marketdata/writer.py",
+  "find": "if len(columns) > 1\n",
+  "replace": "if len(columns) > 0\n",
+  "description": "a single-column insert sends bare values"
+ },
+ {
+  "file": "research/marketdata/writer.py",
+  "find": "                sleep(delay)\n",
+  "replace": "                sleep(0)\n",
+  "description": "retries do not back off"
+ },
+ {
+  "file": "research/marketdata/writer.py",
+  "find": "self._queue.qsize() <= MAX_QUEUE_ROWS",
+  "replace": "self._queue.qsize() <= MAX_QUEUE_ROWS * 10**6",
+  "description": "the queue cap never applies"
+ },
+ {
+  "file": "research/marketdata/writer.py",
+  "find": "while len(pending) < MAX_BATCH_ROWS:",
+  "replace": "while True:",
+  "description": "batches are not bounded"
+ },
+ {
+  "file": "research/marketdata/writer.py",
+  "find": "quarantined=self._quarantined,",
+  "replace": "quarantined=self._failed_attempts,",
+  "description": "stats mix up quarantined and failed"
+ },
+ {
+  "file": "research/marketdata/ws_client.py",
+  "find": "    stop.wait(seconds)",
+  "replace": "    threading.Event().wait(seconds)",
+  "description": "a stop waits out the reconnect backoff"
+ },
+ {
+  "file": "research/marketdata/ws_client.py",
+  "find": "min(backoff_s * 2, BACKOFF_MAX_S)",
+  "replace": "backoff_s * 2",
+  "description": "reconnect backoff has no cap"
+ },
+ {
+  "file": "research/marketdata/ws_client.py",
+  "find": "if lived_ms > BACKOFF_RESET_AFTER_MS",
+  "replace": "if False",
+  "description": "backoff never resets"
+ },
+ {
+  "file": "research/marketdata/ws_client.py",
+  "find": "PONG_TIMEOUT_S = 30.0",
+  "replace": "PONG_TIMEOUT_S = 300.0",
+  "description": "a dead socket is noticed ten times later"
+ },
+ {
+  "file": "research/marketdata/ws_client.py",
+  "find": "PING_INTERVAL_S = 20.0",
+  "replace": "PING_INTERVAL_S = 70.0",
+  "description": "pings are rarer than the exchange allows"
+ },
+ {
+  "file": "research/marketdata/collector.py",
+  "find": "if age_ms > STALE_WARN_S * 1000 and",
+  "replace": "if age_ms > STALE_WARN_S and",
+  "description": "stale limit read as milliseconds"
+ },
+ {
+  "file": "research/marketdata/collector.py",
+  "find": "if book is not None and not is_replay:",
+  "replace": "if book is not None:",
+  "description": "replayed trades get a pre-trade mid"
+ },
+ {
+  "file": "research/marketdata/collector.py",
+  "find": "record, coin_id, connection_id, recv_ms, record.coin in replayed_coins",
+  "replace": "record, coin_id, connection_id, recv_ms, False",
+  "description": "replayed trades are not marked"
+ },
+ {
+  "file": "research/marketdata/collector.py",
+  "find": "FUNDING_SYNC_LOOKBACK_MS, end_ms)",
+  "replace": "FUNDING_SYNC_LOOKBACK_MS, end_ms - FUNDING_SYNC_LOOKBACK_MS)",
+  "description": "the funding sync asks for an empty range"
+ },
+ {
+  "file": "research/marketdata/coverage.py",
+  "find": "deadline = time.monotonic() + ACTIVITY_BUDGET_S",
+  "replace": "deadline = time.monotonic() + 1e9",
+  "description": "the activity lookup has no time budget"
+ },
+ {
+  "file": "research/marketdata/collect_cli.py",
+  "find": "for old in files[:-LOG_KEEP_DAYS] if len(files) > LOG_KEEP_DAYS else []",
+  "replace": "for old in []",
+  "description": "old logs are never deleted"
+ },
+ {
+  "file": "research/marketdata/collect_cli.py",
+  "find": "f\"selection_file={path.name}\" + _keep_volumes(rows, stamp), True",
+  "replace": "f\"selection_file={path.name}\", True",
+  "description": "a restart does not keep the volumes"
+ },
+ {
+  "file": "research/marketdata/collect_cli.py",
+  "find": "return f\" volumes={copy.name}\"",
+  "replace": "return \"\"",
+  "description": "the run does not name its copy"
+ },
+ {
+  "file": "research/marketdata/export.py",
+  "find": "note = _VOLUMES_NOTE.search(next(iter(scope.runs.values()))",
+  "replace": "note = _VOLUMES_NOTE.search(list(scope.runs.values())[-1]",
+  "description": "volumes come from the last run"
+ },
+ {
+  "file": "research/marketdata/export.py",
+  "find": "        except ValueError as exc:\n            logger.warning(\"no volumes",
+  "replace": "        except KeyError as exc:\n            logger.warning(\"no volumes",
+  "description": "a missing selection file crashes the export"
+ },
+ {
+  "file": "research/marketdata/stablecoins.py",
+  "find": "return self.pair_of.get(self.stable_of(coin))",
+  "replace": "return next(iter(self.pair_of.values()), None)",
+  "description": "USDC coins are converted too"
+ },
+ {
+  "file": "research/marketdata/stablecoins.py",
+  "find": "{s: stables.pair_of[s] for s in needed}",
+  "replace": "stables.pair_of",
+  "description": "pairs nobody needs are collected"
+ },
+ {
+  "file": "research/marketdata/stablecoins.py",
+  "find": "    if missing:\n",
+  "replace": "    if False:\n",
+  "description": "a coin without a USDC pair is accepted silently"
+ },
+ {
+  "file": "research/marketdata/status_file.py",
+  "find": "VERSION = 3",
+  "replace": "VERSION = 2",
+  "description": "an old status file is read as a new one"
+ },
+ {
+  "file": "research/marketdata/status_file.py",
+  "find": "max(self.every_s, min(MAX_STRETCH_S, self._cost_s / CPU_BUDGET))",
+  "replace": "self.every_s",
+  "description": "expensive writes are not spaced out"
+ },
+ {
+  "file": "research/marketdata/view.py",
+  "find": "    if not writer.alive:",
+  "replace": "    if False:",
+  "description": "a dead writer looks healthy"
+ },
+ {
+  "file": "research/marketdata/view.py",
+  "find": "in (\"USDC\", \"?\") else \"c\"",
+  "replace": "in (\"USDC\",) else \"c\"",
+  "description": "an unknown stablecoin is highlighted as a foreign one"
+ },
+ {
+  "file": "research/marketdata/viewer_cli.py",
+  "find": "now_ms() / 1000",
+  "replace": "now_ms()",
+  "description": "watch ages the file in milliseconds"
+ },
+ {
+  "file": "research/marketdata/viewer_cli.py",
+  "find": "                sleep(STATUS_PAGE_RETRY_S)",
+  "replace": "                pass",
+  "description": "the status page retries in a busy loop"
+ },
+ {
+  "file": "research/marketdata/inventory.py",
+  "find": "time.monotonic() - self._cache_at < CACHE_MAX_AGE_S",
+  "replace": "True",
+  "description": "the overview never reloads"
+ },
+ {
+  "file": "research/marketdata/dashboard.py",
+  "find": "now - self._last_draw < REDRAW_INTERVAL_S",
+  "replace": "False",
+  "description": "the dashboard redraws on every poll"
+ },
+ {
+  "file": "research/data/hl_market_client.py",
+  "find": "time.sleep(2 ** attempt)   # 1s",
+  "replace": "time.sleep(attempt)   # 1s",
+  "description": "retry backoff does not double"
+ },
+ {
+  "file": "research/data/equivalence.py",
+  "find": "if len(times) < MIN_OVERLAP_BARS:",
+  "replace": "if len(times) < 1:",
+  "description": "scale detected from too few bars"
+ },
+ {
+  "file": "research/data/candle_fetch.py",
+  "find": "span = MAX_BARS_PER_REQUEST * interval_ms",
+  "replace": "span = 10 * MAX_BARS_PER_REQUEST * interval_ms",
+  "description": "candle chunks exceed the API limit"
+ },
+ {
+  "file": "research/perp_arb/funding_function.py",
+  "find": "return (1 + x_low) * oracle_px, (1 + x_high) * oracle_px",
+  "replace": "return (1 + x_high) * oracle_px, (1 + x_high) * oracle_px",
+  "description": "fair value ignores the band"
+ },
+ {
+  "file": "research/stats.py",
+  "find": "2 * (1 - np.arange(1, max_lag + 1) / (lags + 1))",
+  "replace": "2 * np.ones(max_lag)",
+  "description": "no Bartlett weights"
+ },
+ {
+  "file": "research/marketdata/export.py",
+  "find": "\\bvolumes=(selection_\\S+\\.csv)",
+  "replace": "\\bselection_file=(\\S+)",
+  "description": "another campaign's volumes are reported"
+ },
+ {
+  "file": "research/marketdata/collect_cli.py",
+  "find": "    except OSError as exc:\n        logger.warning(\"could not write %s (%s): exports",
+  "replace": "    except KeyError as exc:\n        logger.warning(\"could not write %s (%s): exports",
+  "description": "an unwritable copy stops the collection"
+ },
+ {
+  "file": "research/marketdata/collector.py",
+  "find": "run_id=self._run_id, now_ms=now_ms(),",
+  "replace": "run_id=self._run_id, now_ms=0,",
+  "description": "the live state has no clock"
+ }
+]

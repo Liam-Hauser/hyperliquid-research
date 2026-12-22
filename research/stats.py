@@ -1,6 +1,6 @@
 """Pure statistics helpers: medians, bootstrap intervals, hit rate, sign
-persistence, paired excess over a placebo, the ranking eligibility rule, the Bartlett long-run variance,
-HAC Sharpe and a moving-block bootstrap Sharpe interval."""
+persistence, paired excess over a placebo, the ranking eligibility rule, the HAC Sharpe ratio with the
+Bartlett long-run variance and a moving-block bootstrap Sharpe interval, both over rows of series."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import math
 import random
 import statistics
 from collections import Counter
-from dataclasses import dataclass
 
 import numpy as np
 
@@ -72,14 +71,6 @@ def unranked_reason(n_windows: int, min_leg_notional_usd: float, min_windows: in
     return None
 
 
-@dataclass(frozen=True)
-class SharpeEstimate:
-    sharpe: float
-    se: float
-    lags: int  # Bartlett truncation lag used; sharpe and se are scaled by sqrt(periods_per_year)
-    long_run_variance: float  # of the series itself at these lags (long_run_variance), per period, not annualised
-
-
 def default_hac_lags(n: int) -> int:
     """Newey-West (1994) plug-in truncation lag, floor(4 (n/100)^(2/9))."""
     return int(4 * (n / 100) ** (2 / 9))
@@ -131,19 +122,10 @@ def _bartlett_sums(centered: np.ndarray, lags: int) -> np.ndarray:
     return autocovariance_sums @ weights
 
 
-def long_run_variance(xs: np.ndarray, lags: int) -> float:
-    """Newey-West (Bartlett-weighted) long-run variance of xs around its mean,
-    gamma_0 + 2 sum_{j=1..lags} (1 - j/(lags+1)) gamma_j with gamma_j = (1/n) sum_{t>=j} (x_t - mu)(x_{t-j} - mu):
-    n Var(mean) under serial dependence (sigma^2 (1 + phi)/(1 - phi) for an AR(1) as lags grow). Never negative
-    (Bartlett weights keep it positive semi-definite); nan for an empty series."""
-    xs = np.asarray(xs, dtype=float)
-    if len(xs) == 0:
-        return math.nan
-    return float(_bartlett_sums((xs - xs.mean())[np.newaxis], lags)[0]) / len(xs)
-
-
-def hac_sharpe(xs: np.ndarray, lags: int | None = None, periods_per_year: float = 1.0) -> SharpeEstimate:
-    """Sharpe ratio SR = mu / sigma (population moments) with a HAC standard error.
+def hac_sharpe_rows(xs: np.ndarray, lags: int, periods_per_year: float = 1.0) -> tuple[np.ndarray, ...]:
+    """Sharpe ratio SR = mu / sigma (population moments) with a HAC standard error, of every row of a 2-D array of
+    series of one length, as arrays (sharpe, se, long_run_variance); sharpe and se are scaled by
+    sqrt(periods_per_year).
 
     Delta method on the moment vector u_t = (x_t - mu, (x_t - mu)^2 - sigma^2): SR = f(mu, sigma^2)
     has gradient g = (1/sigma, -mu / (2 sigma^3)) and Var(SR_hat) = g' Omega g / n, where Omega is the
@@ -151,21 +133,16 @@ def hac_sharpe(xs: np.ndarray, lags: int | None = None, periods_per_year: float 
         Omega = G_0 + sum_{j=1..lags} w_j (G_j + G_j'),   G_j = (1/n) sum_{t>=j} u_t u_{t-j}'.
     With lags = 0 this is the i.i.d. non-normal Sharpe variance of Lo (2002); the HAC version also
     absorbs autocorrelation (e.g. overlapping or serially dependent trade returns).
-    Default lags: `default_hac_lags(n)`. A flat (zero-variance) or empty series gives nan.
-    long_run_variance is the series' own long_run_variance at the same lags, from the same pass over the lags
-    (0 for a flat series, nan for an empty one).
+
+    long_run_variance is that of the series itself at the same lags, per period, not annualised:
+    gamma_0 + 2 sum_{j=1..lags} w_j gamma_j with gamma_j = (1/n) sum_{t>=j} (x_t - mu)(x_{t-j} - mu), i.e.
+    n Var(mean) under serial dependence (sigma^2 (1 + phi)/(1 - phi) for an AR(1) as lags grow); never negative
+    (Bartlett weights keep it positive semi-definite).
+
+    A flat (zero-variance) or empty series gives nan Sharpe and se; its long-run variance is 0 (flat) or nan (empty).
+    All rows share one _bartlett_sums call: a row's se and long-run variance equal those of the row alone only to
+    rounding (the Bartlett sums of more rows may round differently); its Sharpe ratio exactly.
     """
-    xs = np.asarray(xs, dtype=float)
-    if lags is None:
-        lags = default_hac_lags(len(xs))
-    sharpe, se, long_run = hac_sharpe_rows(xs[np.newaxis], lags, periods_per_year)
-    return SharpeEstimate(float(sharpe[0]), float(se[0]), lags, float(long_run[0]))
-
-
-def hac_sharpe_rows(xs: np.ndarray, lags: int, periods_per_year: float = 1.0) -> tuple[np.ndarray, ...]:
-    """hac_sharpe of every row of a 2-D array of series of one length, as arrays (sharpe, se, long_run_variance);
-    all rows share one _bartlett_sums call. A row's se and long-run variance equal those of the row alone only to
-    rounding (the Bartlett sums of more rows may round differently); its Sharpe ratio exactly."""
     rows, n = xs.shape
     sharpe, se = np.full(rows, math.nan), np.full(rows, math.nan)
     long_run = np.full(rows, math.nan if n == 0 else 0.0)
@@ -205,26 +182,16 @@ def _block_starts(n: int, block_length: int, b: int, seed: int) -> np.ndarray:
     return starts
 
 
-def block_bootstrap_sharpe_ci(xs: np.ndarray, block_length: int, b: int = 500, seed: int = 12345,
-                              alpha: float = 0.05, periods_per_year: float = 1.0) -> tuple[float, float, int]:
-    """Percentile confidence interval for the Sharpe ratio from a moving-block bootstrap
-    (Kuensch 1989): each of b resamples concatenates n // block_length blocks of consecutive
-    observations, starting anywhere in 0..n-block_length (non-circular), so serial dependence
-    inside a block is preserved. Per-start block sums of x and x^2 make a resample O(n / block_length).
-    Deterministic for a fixed seed. Returns (low, high, n_dropped): n_dropped of the b resamples had no Sharpe
-    ratio (zero variance) and are left out, so a large n_dropped makes the interval conditional on the rest.
-    A flat series gives (nan, nan, b).
-    """
-    low, high, n_dropped = block_bootstrap_sharpe_ci_rows(np.asarray(xs, dtype=float)[np.newaxis], block_length, b,
-                                                          seed, alpha, periods_per_year)
-    return float(low[0]), float(high[0]), int(n_dropped[0])
-
-
 def block_bootstrap_sharpe_ci_rows(xs: np.ndarray, block_length: int, b: int = 500, seed: int = 12345,
                                    alpha: float = 0.05, periods_per_year: float = 1.0) -> tuple[np.ndarray, ...]:
-    """block_bootstrap_sharpe_ci of every row of a 2-D array of series of one length, as arrays (low, high,
-    n_dropped): every row is resampled with the same block starts, so a row equals block_bootstrap_sharpe_ci of
-    it alone."""
+    """Percentile confidence interval for the Sharpe ratio of every row of a 2-D array of series of one length, from
+    a moving-block bootstrap (Kuensch 1989): each of b resamples concatenates n // block_length blocks of consecutive
+    observations, starting anywhere in 0..n-block_length (non-circular), so serial dependence inside a block is
+    preserved. Per-start block sums of x and x^2 make a resample O(n / block_length). Deterministic for a fixed seed;
+    every row is resampled with the same block starts, so a row's result is that of the row alone.
+    Returns arrays (low, high, n_dropped): n_dropped of the b resamples had no Sharpe ratio (zero variance) and are
+    left out, so a large n_dropped makes the interval conditional on the rest. A flat row gives (nan, nan, b).
+    """
     rows, n = xs.shape
     if not 1 <= block_length <= n:
         raise ValueError(f"block_length must be in 1..{n}, got {block_length}")

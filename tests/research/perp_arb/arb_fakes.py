@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 from research.marketdata.coins import wire_coin
-from research.perp_arb import frames
+from research.perp_arb import frames, ladder
 from research.perp_arb.frames import UNKNOWN_COIN_PREFIX
 from research.perp_arb.funding_function import funding_rate_hourly
 
@@ -110,10 +110,16 @@ def fake_client(hourly_perp=None, hourly_spot=None) -> FakeClient:
                       perp_ctxs=[{"oraclePx": "100.0"}], candles=candles)
 
 
+def use_client(monkeypatch, client):
+    """Make `run_ladder` build `client` as its API client."""
+    monkeypatch.setattr(ladder, "HyperliquidMarketClient", lambda **options: client)
+    return client
+
+
 def synthetic_btc_client(monkeypatch, n_hours: int, start: pd.Timestamp, *, mismatch_hours=(), missing_hour=None):
     """Patch the data loaders of `frames` with `n_hours` of seeded BTC funding (an AR(1) premium and Phi-exact
     rates; optionally rates off by 1e-6 at `mismatch_hours`, each a Phi regime change in and out, and one hour
-    dropped at `missing_hour`) and return a fake client with matching hourly perp/spot bars and daily bars. No
+    dropped at `missing_hour`) and make `run_ladder` use (and return) a fake client with matching hourly perp/spot bars and daily bars. No
     network, no database."""
     rng = np.random.default_rng(7)
     premium = np.empty(n_hours)
@@ -136,7 +142,7 @@ def synthetic_btc_client(monkeypatch, n_hours: int, start: pd.Timestamp, *, mism
     client = fake_client(hourly_candles(start_ms - HOUR_MS, perp), hourly_candles(start_ms - HOUR_MS, spot))
     client._candles[("BTC", "1d")] = [candle(start_ms + k * DAY_MS - DAY_MS, 100, 100 + k % 5, 95 - k % 3, 100)
                                       for k in range(n_hours // 24 + 2)]
-    return client
+    return use_client(monkeypatch, client)
 
 
 def exit_worker_process(unit):

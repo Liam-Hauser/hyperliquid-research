@@ -8,7 +8,7 @@ import pytest
 
 from research.cli import main
 from research.db import DB_CONNECT_ARGS
-from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo
+from research.marketdata.stablecoins import NO_QUOTES, StableMap
 from research.marketdata.universe import CoinVolume
 
 pytestmark = pytest.mark.usefixtures("isolated", "db_url")
@@ -314,7 +314,7 @@ def test_dashboard_without_a_console_handler_gets_none(patched, monkeypatch):
 
 
 def test_non_usdc_coins_add_their_stablecoin_pair_and_dashboard_gets_quotes(patched, monkeypatch):
-    quotes = QuoteInfo({"BTC": "USDC", "flx:GOLD": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
+    quotes = StableMap({"": "USDC", "flx": "USDH"}, {"USDH": "@230"})
     monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes", lambda client, coins: quotes)
     with patch("research.marketdata.collect_cli.dashboard_supported", return_value=True), \
             patch("research.marketdata.collect_cli.TerminalDashboard") as dash_cls:
@@ -345,14 +345,14 @@ def test_a_failing_stablecoin_lookup_never_aborts_the_collection(patched, monkey
 
 
 def test_stablecoin_pairs_are_collected_bbo_only(patched, monkeypatch):
-    quotes = QuoteInfo({"flx:GOLD": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
+    quotes = StableMap({"": "USDC", "flx": "USDH"}, {"USDH": "@230"})
     monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes", lambda client, coins: quotes)
     main(["collect", "--coins", "flx:GOLD", "--hours", "1"])
     assert patched.call_args[1]["bbo_only"] == ["@230"]
 
 
 def test_the_status_file_writer_gets_the_resolved_quotes_or_no_quotes(patched, monkeypatch):
-    quotes = QuoteInfo({"flx:GOLD": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
+    quotes = StableMap({"": "USDC", "flx": "USDH"}, {"USDH": "@230"})
     monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes", lambda client, coins: quotes)
     with patch("research.marketdata.collect_cli.StatusFileWriter") as writer_cls:
         main(["collect", "--coins", "flx:GOLD", "--hours", "1"])

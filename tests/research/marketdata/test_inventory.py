@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 from _fakes import Keys, make_snap
 
-from research.marketdata import data
+from research.marketdata import dashboard, data, inventory
 from research.marketdata.dashboard import ASCII_GLYPHS, UNICODE_GLYPHS, TerminalDashboard
 from research.marketdata.inventory import (
     HOUR_MS,
@@ -186,7 +186,9 @@ def test_view_shows_load_errors_instead_of_raising():
     assert "could not load: database is down" in text
 
 
-def test_dashboard_i_opens_and_closes_the_overview():
+def test_dashboard_i_opens_and_closes_the_overview(monkeypatch):
+    monkeypatch.setattr(dashboard, "terminal_size", lambda: (130, 40))
+    monkeypatch.setattr(dashboard, "REDRAW_INTERVAL_S", 0)
     loads = []
 
     def loader(on_partial, stablecoins, **_):
@@ -195,8 +197,7 @@ def test_dashboard_i_opens_and_closes_the_overview():
 
     view = InventoryView(loader)
     out, keys = io.StringIO(), Keys()
-    dash = TerminalDashboard(None, stream=out, key_source=keys, size=lambda: (130, 40),
-                             redraw_interval_s=0, inventory=view)
+    dash = TerminalDashboard(None, stream=out, key_source=keys, inventory=view)
     dash.tick(make_snap)
     assert loads == []                                   # closed: nothing loaded
     keys.keys.append("i")
@@ -216,7 +217,7 @@ def test_dashboard_i_opens_and_closes_the_overview():
 
 
 @pytest.mark.integration
-def test_queries_against_the_test_database(md_session, md_session_factory):
+def test_queries_against_the_test_database(md_session, md_session_factory, monkeypatch):
     btc = Asset(name="BTC", asset_type="perpetual", asset_index=0, sz_decimals=5, first_seen_at=0)
     gold = Asset(name="flx:GOLD", asset_type="hip3", asset_index=110_000, sz_decimals=2, first_seen_at=0)
     md_session.add_all([btc, gold])
@@ -245,8 +246,9 @@ def test_queries_against_the_test_database(md_session, md_session_factory):
     assert counts["trades"] == {"BTC": (1, T0 + 20, T0 + 20)}
 
     partials = []
-    inv, stable = load_inventory(md_session_factory, None, now_ms=lambda: T0 + 5 * H,
-                                 on_partial=partials.append)
+    with monkeypatch.context() as patch_now:
+        patch_now.setattr(inventory.timeutil, "now_ms", lambda: T0 + 5 * H)
+        inv, stable = load_inventory(md_session_factory, None, on_partial=partials.append)
     assert partials and not partials[0].counted and inv.counted
     assert [c.coin for c in inv.coins] == ["BTC"] and inv.coins[0].bbo_rows == 2 and stable is None
     # one coverage rule: the connection that never closed crashed (its last row is hours old), so it ends at
@@ -291,7 +293,7 @@ def test_close_during_a_load_cancels_it_and_never_shows_the_result():
     assert cancelled == [1] and view.inventory is None              # cancelled, not shown
 
 
-def test_reopen_within_max_age_reuses_the_result_and_r_reloads():
+def test_reopen_within_max_age_reuses_the_result_and_r_reloads(monkeypatch):
     loads = []
 
     def loader(on_partial, stablecoins, register_cancel):
@@ -307,7 +309,7 @@ def test_reopen_within_max_age_reuses_the_result_and_r_reloads():
     assert view.key("r", 10)
     view._thread.join(5)
     assert len(loads) == 2 and loads[1] is None                     # stablecoins retried, not cached {}
-    view.max_age_s = 0
+    monkeypatch.setattr(inventory, "CACHE_MAX_AGE_S", 0)
     view.close()
     view.open()
     view._thread.join(5)

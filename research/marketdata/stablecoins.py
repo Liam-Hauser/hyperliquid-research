@@ -10,7 +10,7 @@ so prices can be converted to USDC. The database keeps raw prices only.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from research.marketdata.coins import dex_of, is_spot
 
@@ -30,6 +30,13 @@ class StableMap:
         """"USDH/USDC" for a stablecoin pair; any other name unchanged."""
         return next((f"{stable}/{USDC}" for stable, p in self.pair_of.items() if p == pair), pair)
 
+    def pair_for(self, coin: str) -> str | None:
+        """The spot pair needed to convert ``coin``'s prices to USDC (None if already USDC, or unknown)."""
+        return self.pair_of.get(self.stable_of(coin))
+
+
+NO_QUOTES = StableMap({}, {})      # nothing looked up: every perp's stablecoin is "?"
+
 
 def load_stablecoins(client) -> StableMap:
     """API calls: ``spotMeta``, ``perpDexs`` and one ``meta`` per dex (native included)."""
@@ -46,41 +53,13 @@ def load_stablecoins(client) -> StableMap:
     return StableMap({dex: tokens.get(t, "?") for dex, t in collateral.items()}, pair_of)
 
 
-@dataclass(frozen=True)
-class QuoteInfo:
-    stable_of: dict[str, str]                 # coin -> stablecoin it is priced in
-    pair_of: dict[str, str]                   # non-USDC stablecoin -> spot pair wire name vs USDC
-    labels: dict[str, str] = field(default_factory=dict)   # spot wire name -> "USDH/USDC"
-
-    @property
-    def pair_coins(self) -> list[str]:
-        return list(dict.fromkeys(self.pair_of.values()))
-
-    def pair_for(self, coin: str) -> str | None:
-        """The spot pair needed to convert ``coin``'s prices to USDC (None if already USDC)."""
-        stable = self.stable_of.get(coin)
-        return None if stable in (None, USDC) else self.pair_of.get(stable)
-
-    def stable(self, coin: str) -> str:
-        """The stablecoin ``coin`` is priced in: "USDC" for a labelled spot pair, "-" if unknown."""
-        return self.stable_of.get(coin) or (USDC if coin in self.labels else "-")
-
-    def label(self, coin: str) -> str:
-        """"USDH/USDC" for a stablecoin pair's wire name; any other name unchanged."""
-        return self.labels.get(coin, coin)
-
-
-NO_QUOTES = QuoteInfo({}, {})
-
-
-def resolve_quotes(client, coins: list[str]) -> QuoteInfo:
-    """``load_stablecoins`` narrowed to ``coins`` (spot pairs skipped). Raises ValueError if a requested
-    coin's stablecoin has no spot pair against USDC."""
+def resolve_quotes(client, coins: list[str]) -> StableMap:
+    """``load_stablecoins`` narrowed to what ``coins`` need. Raises ValueError if a requested coin's
+    stablecoin has no spot pair against USDC."""
     stables = load_stablecoins(client)
-    stable_of = {c: stables.stable_of(c) for c in coins if not is_spot(c)}
-    needed = sorted(set(stable_of.values()) - {USDC})
+    dex_stable = {dex_of(c): stables.stable_of(c) for c in coins if not is_spot(c)}
+    needed = sorted(set(dex_stable.values()) - {USDC})
     missing = [s for s in needed if s not in stables.pair_of]
     if missing:
         raise ValueError(f"no {USDC} spot pair to convert from: {', '.join(missing)}")
-    pair_of = {s: stables.pair_of[s] for s in needed}
-    return QuoteInfo(stable_of, pair_of, {p: stables.label(p) for p in pair_of.values()})
+    return StableMap(dex_stable, {s: stables.pair_of[s] for s in needed})

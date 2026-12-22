@@ -31,6 +31,7 @@ import requests
 ROOT = Path(__file__).resolve().parent.parent
 URL = "https://api.hyperliquid.xyz/info"
 SESSION = requests.Session()
+POST_ATTEMPTS = 6
 
 
 def env_address():
@@ -45,9 +46,9 @@ def env_address():
     return None
 
 
-def post(payload, tries=6):
+def post(payload):
     """POST with polite retry/backoff on rate limits (429) and transient 5xx."""
-    for i in range(tries):
+    for i in range(POST_ATTEMPTS):
         r = SESSION.post(URL, json=payload, timeout=30)
         if r.status_code == 429 or r.status_code >= 500:
             time.sleep(min(30, 2 ** i))

@@ -42,12 +42,6 @@ def test_resolve_asset_id_returns_none_when_absent(db_session):
     assert resolve_asset_id(db_session, "para", "NOPE") is None
 
 
-def test_ensure_asset_rejects_unsupported_asset_type(db_session):
-    client = _fake_client()
-    with pytest.raises(NotImplementedError):
-        ensure_asset(db_session, client, "main", "BTC", asset_type="perpetual")
-
-
 def test_candle_series_returns_rows_for_interval(db_session):
     client = _fake_client()
     coin_id = ensure_asset(db_session, client, "para", "BIRD")

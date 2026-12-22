@@ -53,31 +53,3 @@ def test_ensure_asset_returns_the_existing_row_without_writing():
     s = FakeSession(existing_id=5)
     assert repository.ensure_asset(s, client_returning(None), "xyz", "SP500") == 5
     assert s.added == []
-
-
-def test_aligned_pair_series_returns_only_bars_both_coins_have_in_the_half_open_range():
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import Session
-
-    from research.data.schema import Candle
-
-    engine = create_engine("sqlite://")        # a throwaway in-memory, in-process engine: not a database server
-    Candle.__table__.create(engine)
-
-    def c(i, coin, t, close, vol, interval="1h"):
-        return Candle(id=i, coin_id=coin, server_time=t, interval=interval, open=close, high=close,
-                      low=close, close=close, volume=vol)
-
-    H = 3_600_000
-    with Session(engine) as s:
-        s.add_all([c(1, 3, 0, 10.0, 1.0), c(2, 3, H, 11.0, 2.0), c(3, 3, 2 * H, 12.0, 3.0),
-                   c(4, 4, H, 21.0, 4.0), c(5, 4, 2 * H, 22.0, 5.0), c(6, 4, 3 * H, 23.0, 6.0),
-                   c(7, 3, H, 99.0, 9.0, interval="4h"), c(8, 4, H, 98.0, 8.0, interval="4h")])
-        s.commit()
-        both = [(H, 11.0, 21.0, 2.0, 4.0), (2 * H, 12.0, 22.0, 3.0, 5.0)]
-        assert repository.aligned_pair_series(s, 3, 4, 0, 3 * H) == both
-        assert repository.aligned_pair_series(s, 3, 4, 0, 2 * H) == both[:1]          # end is exclusive
-        assert repository.aligned_pair_series(s, 4, 3, 0, 3 * H) == [(H, 21.0, 11.0, 4.0, 2.0),
-                                                                     (2 * H, 22.0, 12.0, 5.0, 3.0)]
-        assert repository.aligned_pair_series(s, 3, 4, 0, 3 * H, interval="4h") == [(H, 99.0, 98.0, 9.0, 8.0)]
-    engine.dispose()  # close the pooled sqlite connection now, not at GC time (ResourceWarning under -W error)

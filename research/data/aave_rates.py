@@ -51,9 +51,9 @@ def rate_table(charts: dict[str, list[dict]]) -> pd.DataFrame:
     return table
 
 
-def fetch_borrow_rates(session: requests.Session | None = None) -> pd.DataFrame:
+def fetch_borrow_rates() -> pd.DataFrame:
     """rate_table of the whole history DefiLlama has (4 requests). HTTP errors are raised."""
-    session = session or requests.Session()
+    session = requests.Session()
 
     def get(url: str) -> list[dict]:
         response = session.get(url, timeout=60)

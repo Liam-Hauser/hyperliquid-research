@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, TextIO
 
 from research.marketdata.procstats import CpuMeter, rss_mb
-from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo
+from research.marketdata.stablecoins import NO_QUOTES, StableMap
 from research.marketdata.status_file import CollectorSnapshot, Extras
 from research.marketdata.terminal import enable_ansi, key_input, read_key, terminal_size
 from research.marketdata.view import (
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 GREEN, YELLOW, RED, CYAN, BOLD, DIM = "32", "33", "31", "36", "1", "2"
 STYLE = {"g": GREEN, "y": YELLOW, "r": RED, "c": CYAN, "": ""}   # view.py level -> ANSI codes
 CPU_WINDOW_S = 5.0      # Windows' process clock ticks in 15.6 ms steps: average over seconds
+REDRAW_INTERVAL_S = 1.0 # without a key press or new overview data
 
 Segment = tuple[str, str]   # (text, ANSI style codes; "" = plain)
 
@@ -108,23 +109,22 @@ class RemoteFrame:
     collector's status file, with the COLLECTOR's cpu/memory/events (not this process's) and the
     file's age (None: its write time is unknown)."""
     snap: CollectorSnapshot
-    quotes: QuoteInfo
+    quotes: StableMap
     extras: Extras
     age_s: float | None
 
 
-def render_message(message: str, *, width: int, height: int, color: bool,
-                   glyphs: dict[str, str]) -> list[str]:
+def render_message(message: str, *, width: int, height: int, glyphs: dict[str, str]) -> list[str]:
     """A frame that is only a message (e.g. ``watch`` before the status file exists)."""
-    lines = [fit_line(rule(f"hl collector {glyphs['sep']} watch", width, YELLOW), width, color), "",
-             fit_line([(f" {message}", YELLOW)], width, color), ""]
-    lines.append(fit_line([(" [q] quit", DIM)], width, color))
+    lines = [fit_line(rule(f"hl collector {glyphs['sep']} watch", width, YELLOW), width, True), "",
+             fit_line([(f" {message}", YELLOW)], width, True), ""]
+    lines.append(fit_line([(" [q] quit", DIM)], width, True))
     return lines[:max(1, height)]
 
 
 def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height: int = 40,
            color: bool = True, glyphs: dict[str, str] = UNICODE_GLYPHS, offset: int = 0,
-           quotes: QuoteInfo = NO_QUOTES, rates: dict[str, float] | None = None,
+           quotes: StableMap = NO_QUOTES, rates: dict[str, float] | None = None,
            remote: bool = False, age_s: float | None = None) -> list[str]:
     """Screen lines for one frame. ``rates``: bbo/s per coin. ``remote``: drawn by ``watch`` from a
     status file (key hints differ), whose age is ``age_s`` (None: unknown); when that is over
@@ -161,10 +161,8 @@ def render(snap: CollectorSnapshot, extras: Extras, *, width: int = 100, height:
     lines.append(ws)
 
     # database
-    w = snap.writer
-    written = w.get("written", {})
-    db_text, db_level = db_state(w)
-    queued = w.get("queued", 0)
+    written, queued = snap.writer.written, snap.writer.queued
+    db_text, db_level = db_state(snap.writer)
     lines.append([(" database   ", ""), (f"{dot} {db_text}", STYLE[db_level]),
                   (f"   written {written.get('bbo', 0):,} bbo {sep} {written.get('trades', 0):,} trades"
                    f"   queue ", ""), (f"{queued:,}", STYLE[queue_level(queued)])])
@@ -239,12 +237,12 @@ class EventBuffer(logging.Handler):
 
     SKIP_PREFIXES = ("stale:", "resumed:")
 
-    def __init__(self, maxlen: int = EVENT_LINES) -> None:
+    def __init__(self) -> None:
         super().__init__(level=logging.WARNING)
-        self.events: collections.deque[tuple[str, int, str]] = collections.deque(maxlen=maxlen)
+        self.events: collections.deque[tuple[str, int, str]] = collections.deque(maxlen=EVENT_LINES)
         self.errors = 0
 
-    def snapshot(self) -> tuple[tuple[tuple[str, int, str], ...], int]:
+    def recent(self) -> tuple[tuple[tuple[str, int, str], ...], int]:
         assert self.lock is not None   # Handler.__init__ made it
         with self.lock:   # other threads append under the handler lock
             return tuple(self.events), self.errors
@@ -273,21 +271,17 @@ class TerminalDashboard:
     restored when hidden or closed. ``key_source`` returns a pending key or None."""
 
     def __init__(self, console: logging.Handler | None = None, *, stream: TextIO | None = None,
-                 key_source: Callable[[], str | None] = read_key, color: bool = True,
-                 visible: bool = True, size: Callable[[], tuple[int, int]] | None = None,
-                 redraw_interval_s: float = 1.0,
-                 inventory: InventoryView | None = None, quotes: QuoteInfo = NO_QUOTES) -> None:
+                 key_source: Callable[[], str | None] = read_key, visible: bool = True,
+                 inventory: InventoryView | None = None, quotes: StableMap = NO_QUOTES) -> None:
         self._console = console
         self._console_level = console.level if console is not None else logging.NOTSET
         self._stream = stream or sys.stdout
         self._keys = key_source
-        self._color = color
         self._want_visible = visible
         self._shown = False
         self._started = False
         self._closed = False
         self._glyphs = glyphs_for(self._stream)
-        self._redraw_interval_s = redraw_interval_s
         self._last_draw = float("-inf")
         self._offset = 0
         self._inventory = inventory      # opened with "i"; loads only while open
@@ -295,14 +289,13 @@ class TerminalDashboard:
         self._overview: InventoryView | None = None      # the inventory while it is open
         self._seen_version = -1
         self._key_input = key_input(self._stream)
-        self._size = size or terminal_size
         self._events = EventBuffer()
         self._rates = RateTracker()
         self._cpu = CpuMeter(CPU_WINDOW_S)
 
     # ui protocol
     def tick(self, source: Callable[[], CollectorSnapshot | RemoteFrame | str]) -> None:
-        """Poll keys; redraw at once after a key, else at most every ``redraw_interval_s``.
+        """Poll keys; redraw at once after a key, else at most every ``REDRAW_INTERVAL_S``.
         ``source`` is only called when drawing. It gives a snapshot, a ``RemoteFrame`` (``watch``:
         the collector's own numbers) or a plain message string."""
         if self._closed:
@@ -313,7 +306,7 @@ class TerminalDashboard:
             self._key_input.__enter__()
             if self._want_visible:
                 self._show()
-        width, height = self._size()
+        width, height = terminal_size()
         page = table_rows(height)
         changed = False
         while (key := self._keys()) is not None:
@@ -341,32 +334,30 @@ class TerminalDashboard:
         now = time.monotonic()
         if self._overview is not None and self._overview.version != self._seen_version:
             changed = True                      # new data arrived from the loader
-        if not self._shown or (not changed and now - self._last_draw < self._redraw_interval_s):
+        if not self._shown or (not changed and now - self._last_draw < REDRAW_INTERVAL_S):
             return
         self._last_draw = now
         frame = source()
         if isinstance(frame, str):
-            lines = render_message(frame, width=max(40, width - 1), height=height, color=self._color,
-                                   glyphs=self._glyphs)
+            lines = render_message(frame, width=max(40, width - 1), height=height, glyphs=self._glyphs)
         else:
             lines = self._frame_lines(frame, width, height, page)
         if self._overview is not None:
             self._seen_version = self._overview.version
             lines = self._overview.render(width=max(40, width - 1), height=height,
-                                          glyphs=self._glyphs, color=self._color, status=lines[:4])
+                                          glyphs=self._glyphs, color=True, status=lines[:4])
         self._write(paint(lines))
 
     def _frame_lines(self, frame: CollectorSnapshot | RemoteFrame, width: int, height: int,
                      page: int) -> list[str]:
         remote = isinstance(frame, RemoteFrame)
         if isinstance(frame, CollectorSnapshot):
-            extras = Extras(self._cpu.percent(), rss_mb(), *self._events.snapshot())
+            extras = Extras(self._cpu.percent(), rss_mb(), *self._events.recent())
             frame = RemoteFrame(frame, self._quotes, extras, None)
         snap, quotes, extras, age_s = frame.snap, frame.quotes, frame.extras, frame.age_s
         self._offset = clamp_offset(self._offset, len(snap.coins), page)
-        return render(snap, extras, width=max(40, width - 1), height=height, color=self._color,
-                      glyphs=self._glyphs, offset=self._offset, quotes=quotes, rates=self._rates.update(snap),
-                      remote=remote, age_s=age_s)
+        return render(snap, extras, width=max(40, width - 1), height=height, glyphs=self._glyphs,
+                      offset=self._offset, quotes=quotes, rates=self._rates.update(snap), remote=remote, age_s=age_s)
 
     def close(self) -> None:
         if self._closed:

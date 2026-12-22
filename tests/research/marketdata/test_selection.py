@@ -88,6 +88,32 @@ def test_first_start_writes_the_selection_and_restart_reuses_it(patched, tmp_pat
     assert "ignoring --coins/--by-volume" in caplog.text
 
 
+def test_every_run_picked_by_volume_keeps_its_own_copy_and_names_it_in_its_notes(patched, tmp_path):
+    logs = tmp_path / "logs"
+    argv = ["collect", "--by-volume", "2", "--hours", "1"]
+
+    def copy_of(run_argv):
+        for old in logs.glob("*"):
+            old.unlink()
+        with patch("research.marketdata.collect_cli.list_perp_volumes", return_value=_volumes(("AAA", 1e9), ("BBB", 1e3))):
+            _, kwargs = _run_collect(patched, run_argv)
+        (log,), (copy,) = logs.glob("collect_*.log"), logs.glob("selection_*.csv")
+        assert copy.stem.removeprefix("selection_") == log.stem.removeprefix("collect_")
+        assert kwargs["notes_prefix"].endswith(f" volumes={copy.name}")
+        return [(r.coin, r.day_ntl_vlm) for r in read_selection(copy)]
+
+    assert copy_of(argv) == [("AAA", 1e9), ("BBB", 1e3)]
+    campaign = [*argv, "--selection-file", str(tmp_path / "campaign.csv")]
+    assert copy_of(campaign) == copy_of(campaign) == [("AAA", 1e9), ("BBB", 1e3)]      # the first start, then a restart
+
+
+def test_a_copy_that_cannot_be_written_never_stops_the_collection(patched, tmp_path, caplog):
+    with patch("research.marketdata.collect_cli.list_perp_volumes", return_value=_volumes(("AAA", 1e9), ("BBB", 1e3))), \
+            patch("research.marketdata.collect_cli.write_selection", side_effect=OSError("disk full")):
+        args, kwargs = _run_collect(patched, ["collect", "--by-volume", "2", "--hours", "1"])
+    assert args[0] == ["AAA", "BBB"] and "volumes=" not in kwargs["notes_prefix"] and "disk full" in caplog.text
+
+
 def test_selection_file_with_coins_flag_records_none_volume(patched, tmp_path):
     sel = tmp_path / "selection.csv"
     args, _ = _run_collect(patched, ["collect", "--coins", "BTC,kPEPE", "--hours", "1",

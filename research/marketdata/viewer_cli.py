@@ -8,9 +8,8 @@ import functools
 import json
 import os
 import sys
-import time
-from collections.abc import Callable
 from pathlib import Path
+from time import sleep
 
 from research import db
 from research.cli_types import number
@@ -25,10 +24,11 @@ from research.marketdata.dashboard import (
     render,
 )
 from research.marketdata.inventory import InventoryView, make_loader, print_plain, run_viewer
-from research.marketdata.stablecoins import QuoteInfo
+from research.marketdata.stablecoins import StableMap
 from research.marketdata.status_file import DEFAULT_PATH as DEFAULT_STATUS_FILE
 from research.marketdata.status_file import CollectorSnapshot, Extras, parse_status, status_age_s
 from research.marketdata.terminal import key_input, read_key, terminal_size
+from research.timeutil import now_ms
 
 # The status page retries a failed bind this often (Tailscale's address appears only once it is up).
 STATUS_PAGE_RETRY_S = 30.0
@@ -78,12 +78,11 @@ class StatusWatcher:
     message string. The file is parsed again only when its bytes changed; a missing or half-written
     file keeps the previous good frame (or a message) and is simply read again later."""
 
-    def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
-        self._clock = clock
         self._raw: bytes | None = None
         self._doc: dict = {}                  # the last good file, and what it says
-        self._parsed: tuple[CollectorSnapshot, QuoteInfo, Extras] | None = None
+        self._parsed: tuple[CollectorSnapshot, StableMap, Extras] | None = None
         self._message = "no status file yet"
 
     def __call__(self) -> RemoteFrame | str:
@@ -106,40 +105,36 @@ class StatusWatcher:
         if self._parsed is None:
             return self._message
         snap, quotes, extras = self._parsed
-        return RemoteFrame(snap, quotes, extras, status_age_s(self._doc, self._clock()))
+        return RemoteFrame(snap, quotes, extras, status_age_s(self._doc, now_ms() / 1000))
 
 
-def run_watch(args, *, stream=None, key_source: Callable[[], str | None] = read_key,
-              size: Callable[[], tuple[int, int]] | None = None,
-              source: Callable[[], RemoteFrame | str] | None = None,
-              sleep: Callable[[float], None] = time.sleep) -> int:
+def run_watch(args) -> int:
     """Draw the collector's dashboard from its status file until q/Esc/Ctrl+C. Keys are polled every
     ``WATCH_POLL_S``; the file is read and the screen redrawn about once a second. Not a terminal:
     print one plain frame and return (exit code 1 if there is no readable status file)."""
-    stream = stream or sys.stdout
-    source = source or StatusWatcher(args.status_file or DEFAULT_STATUS_FILE)
-    if not dashboard_supported(stream):
+    source = StatusWatcher(args.status_file or DEFAULT_STATUS_FILE)
+    if not dashboard_supported(sys.stdout):
         frame = source()
         if isinstance(frame, str):
-            print(frame, file=stream)
+            print(frame)
             return 1
         lines = render(frame.snap, frame.extras, width=terminal_size((120, 40))[0],
                        height=len(frame.snap.coins) + HEADER_ROWS + FOOTER_ROWS, color=False,
-                       glyphs=glyphs_for(stream), quotes=frame.quotes, age_s=frame.age_s, remote=True)
-        print("\n".join(line.rstrip() for line in lines), file=stream)
+                       glyphs=glyphs_for(sys.stdout), quotes=frame.quotes, age_s=frame.age_s, remote=True)
+        print("\n".join(line.rstrip() for line in lines))
         return 0
     quit_requested = False
 
     def keys() -> str | None:
         nonlocal quit_requested
-        key = key_source()
+        key = read_key()
         if key in _QUIT_KEYS:
             quit_requested = True
             return None
         return key
 
     inventory = InventoryView(make_loader(os.environ.get(db.MARKET_DB_ENV), db.DB_CONNECT_ARGS))
-    dash = TerminalDashboard(None, stream=stream, key_source=keys, size=size, inventory=inventory)
+    dash = TerminalDashboard(None, key_source=keys, inventory=inventory)
     try:
         while not quit_requested:
             dash.tick(source)
@@ -167,11 +162,10 @@ def add_status_page_parser(subparsers) -> None:
     p.set_defaults(func=run_status_page)
 
 
-def run_status_page(args, *, sleep: Callable[[float], None] = time.sleep,
-                    retry_s: float = STATUS_PAGE_RETRY_S) -> int:
+def run_status_page(args) -> int:
     """Serve the page until Ctrl+C. A host that is not loopback/Tailscale is refused at once (exit
     code 2, message on stderr). A failed bind (at boot the Tailscale address does not exist until
-    Tailscale is up; or the port is taken) is retried every ``retry_s`` seconds forever, each
+    Tailscale is up; or the port is taken) is retried every ``STATUS_PAGE_RETRY_S`` seconds forever, each
     distinct error reported once on stderr -- a scheduled task that exits might not be restarted."""
     if not status_page.allowed_bind(args.host):
         print(f"refusing to listen on {args.host!r}: the status page is only for this machine or "
@@ -189,8 +183,8 @@ def run_status_page(args, *, sleep: Callable[[float], None] = time.sleep,
                 if key != reported:
                     reported = key
                     print(f"cannot listen on {args.host}:{args.port}: {exc}; retrying every "
-                          f"{retry_s:g} s (is Tailscale up? is the port free?)", file=sys.stderr, flush=True)
-                sleep(retry_s)
+                          f"{STATUS_PAGE_RETRY_S:g} s (is Tailscale up? is the port free?)", file=sys.stderr, flush=True)
+                sleep(STATUS_PAGE_RETRY_S)
     except KeyboardInterrupt:
         return 0
     if reported is not None:

@@ -337,7 +337,7 @@ def test_unusual_coin_names_pass_through_unchanged(coin):
 # -- through the collector and the real ws client -------------------------------------------
 
 
-def _run_script(raw_packets, coins=("BTC",)):
+def _run_script(monkeypatch, raw_packets, coins=("BTC",)):
     """Feed raw packets through the real HyperliquidWsClient into a collector with fakes."""
     holder = {}
 
@@ -346,13 +346,13 @@ def _run_script(raw_packets, coins=("BTC",)):
         return TIMEOUT
 
     sock = ScriptSocket([*raw_packets, stop_step])
-    collector, _, tracker, writer, _ = make_collector(ws_factory=real_ws_factory([sock]), coins=coins, duration_s=30)
+    collector, _, tracker, writer, _ = make_collector(ws_factory=real_ws_factory(monkeypatch, [sock]), coins=coins, duration_s=30)
     holder["collector"] = collector
     run_with_safety(collector)
     return tracker, writer
 
 
-def test_bad_packets_are_dropped_and_good_ones_around_them_stored(caplog):
+def test_bad_packets_are_dropped_and_good_ones_around_them_stored(caplog, monkeypatch):
     """Every malformed packet (non-JSON, array, string, bad fields) is logged and dropped; the
     ws thread survives and the good bbo/trade packets around them are stored."""
     bad_raw = ["not json", "[1, 2]", '"a string"', "null", "", b'{"channel": "bbo"}']
@@ -366,7 +366,7 @@ def test_bad_packets_are_dropped_and_good_ones_around_them_stored(caplog):
         packets += [raw]
     packets += [live_trade, good_bbo]
     with caplog.at_level(logging.ERROR):
-        tracker, writer = _run_script(packets)
+        tracker, writer = _run_script(monkeypatch, packets)
 
     assert len(writer.of(Bbo.__table__)) == 2
     trades = writer.of(Trade.__table__)
@@ -381,16 +381,16 @@ def test_bad_packets_are_dropped_and_good_ones_around_them_stored(caplog):
     assert tracker.named("end_run")[0][3] == "shutdown"
 
 
-def test_bytes_packet_is_processed():
+def test_bytes_packet_is_processed(monkeypatch):
     """A binary frame (bytes) carrying a valid message is decoded and stored like text."""
-    _tracker, writer = _run_script([json.dumps(bbo_msg("BTC", 1)).encode()])
+    _tracker, writer = _run_script(monkeypatch, [json.dumps(bbo_msg("BTC", 1)).encode()])
     assert len(writer.of(Bbo.__table__)) == 1
 
 
-def test_hip3_and_unicode_coins_stored_when_requested():
+def test_hip3_and_unicode_coins_stored_when_requested(monkeypatch):
     """Requested coins with ':' / lowercase prefix / unicode names are routed to their coin ids."""
     coins = ("xyz:BIRD", "kPEPE", "ÉTH")
-    _tracker, writer = _run_script([json.dumps(bbo_msg(c, 1)) for c in coins], coins=coins)
+    _tracker, writer = _run_script(monkeypatch, [json.dumps(bbo_msg(c, 1)) for c in coins], coins=coins)
     assert [r["coin_id"] for r in writer.of(Bbo.__table__)] == [44, 33, 55]
 
 

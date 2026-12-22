@@ -386,7 +386,7 @@ def test_usdc_rate_counts_a_starting_quote_older_than_its_subscription(md_sessio
     md_session.commit()
     for start, rates in ((DAY - H, [1.001] * 3 + [np.nan]), (DAY, [1.001] * 2 + [np.nan])):      # from DAY the quote is the row before
         folder = tmp_path / str(start)
-        export_range(md_session_factory, start, DAY + 10 * M, folder, log_dir=tmp_path, stablecoins=FOLDER_STABLES)
+        export_range(md_session_factory, start, DAY + 10 * M, folder, stablecoins=FOLDER_STABLES)
         for source in (md_session_factory, folder):
             df = data.load_bbo("xyz:AAA", start, DAY + 10 * M, source=source)
             np.testing.assert_allclose(df["usdc_rate"].to_numpy(), rates, err_msg=str(source))
@@ -412,7 +412,7 @@ def test_usdc_rate_does_not_depend_on_the_window_or_the_source(md_session, md_se
     _pair_and_coin(md_session, quote, coin_at, covered_until=covered_until)
     for start in (DAY, DAY + 90_000):
         folder = tmp_path / str(start)
-        export_range(md_session_factory, start, DAY + 10 * M, folder, log_dir=tmp_path, stablecoins=FOLDER_STABLES)
+        export_range(md_session_factory, start, DAY + 10 * M, folder, stablecoins=FOLDER_STABLES)
         for source in (md_session_factory, folder):
             df = data.load_bbo("xyz:AAA", start, DAY + 10 * M, source=source)
             np.testing.assert_allclose(df["usdc_rate"].to_numpy(), [1.001], err_msg=f"{start} {source}")
@@ -427,7 +427,7 @@ def test_a_range_export_has_the_starting_book_of_a_connection_that_opens_just_af
         _sub(md_session, c, btc, at)
     md_session.add_all([_bbo(btc, c1, DAY + 5), _bbo(btc, c1, DAY + 6), _bbo(btc, c2, DAY + 10 * M - 500, recv=DAY + 10 * M + 60)])
     md_session.commit()
-    export_range(md_session_factory, DAY, DAY + 10 * M, tmp_path / "o", log_dir=tmp_path, stablecoins=FOLDER_STABLES)
+    export_range(md_session_factory, DAY, DAY + 10 * M, tmp_path / "o", stablecoins=FOLDER_STABLES)
     frames = [data.load_bbo("BTC", DAY, DAY + 10 * M, source=s) for s in (md_session_factory, tmp_path / "o")]
     pd.testing.assert_frame_equal(*frames)
     assert frames[0]["seed"].tolist() == [True, False, True]
@@ -531,7 +531,7 @@ FOLDER_STABLES = StableMap({"": "USDC", "xyz": "USDH"}, {"USDH": "@230"})
 def _export_world(md_session, md_session_factory, out):
     from research.marketdata.export import export_range
     _usdc_world(md_session)
-    export_range(md_session_factory, LO, HI, out, log_dir=out.parent, stablecoins=FOLDER_STABLES)
+    export_range(md_session_factory, LO, HI, out, stablecoins=FOLDER_STABLES)
 
 
 def _assert_same_everywhere(md_session_factory, folder, windows=((LO, HI), (DAY + 6 * M, HI))):
@@ -571,7 +571,7 @@ def test_folder_and_database_give_identical_ctx_funding_and_ctx_coverage(md_sess
     md_session.commit()
     from research.marketdata.export import export_range
     folder = tmp_path / "out"
-    export_range(md_session_factory, LO, HI, folder, log_dir=tmp_path, stablecoins=FOLDER_STABLES)
+    export_range(md_session_factory, LO, HI, folder, stablecoins=FOLDER_STABLES)
 
     for lo, hi in ((LO, HI), (DAY + 6 * M, HI), (DAY + 3 * M, DAY + 21 * M)):
         for coins in (["xyz:AAA", "BTC"], "BTC", ["@230"]):
@@ -604,7 +604,7 @@ def test_a_range_export_keeps_the_pairs_quote_in_force_at_its_start(md_session, 
                             (covered_again_without_a_quote, [np.nan, 1.002]),
                             (after_pair_gap, [np.nan, np.nan, 1.002])):   # no quote in force across a gap
         folder = tmp_path / f"from_{start}"
-        export_range(md_session_factory, start, HI, folder, log_dir=tmp_path, stablecoins=FOLDER_STABLES)
+        export_range(md_session_factory, start, HI, folder, stablecoins=FOLDER_STABLES)
         for source in (folder, md_session_factory):
             rows = data.load_bbo("xyz:AAA", start, HI, source=source)
             np.testing.assert_allclose(rows["usdc_rate"].to_numpy(), expected, err_msg=str(source))
@@ -616,7 +616,7 @@ def test_a_range_export_keeps_the_pairs_quote_in_force_at_its_start(md_session, 
     _sub(md_session, conn, other, DAY, channels=("bbo",))
     md_session.add(_bbo(other, conn, DAY + 5 * M))
     md_session.commit()
-    export_range(md_session_factory, DAY + 8 * M, HI, tmp_path / f"from_{DAY + 8 * M}", log_dir=tmp_path,
+    export_range(md_session_factory, DAY + 8 * M, HI, tmp_path / f"from_{DAY + 8 * M}",
                  stablecoins=FOLDER_STABLES)
 
     def pair_row_times(start):

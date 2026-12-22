@@ -12,7 +12,6 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
@@ -32,7 +31,7 @@ from research.marketdata.funding_sync import funding_client
 from research.marketdata.inventory import InventoryView, make_loader
 from research.marketdata.keepawake import keep_awake
 from research.marketdata.parsers import ASSET_CTX_CHANNEL, DATA_CHANNELS
-from research.marketdata.selection import SelectionRow, read_selection, write_selection
+from research.marketdata.selection import LOG_DIR, SelectionRow, read_selection, write_selection
 from research.marketdata.stablecoins import NO_QUOTES, resolve_quotes
 from research.marketdata.status_file import DEFAULT_PATH as DEFAULT_STATUS_FILE
 from research.marketdata.status_file import StatusFileWriter
@@ -123,21 +122,22 @@ def default_lock_path() -> Path:
     return shared / "hl-collector" / LOCK_NAME
 
 
+def _utc_day() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%d")
+
+
 class DailyFileHandler(logging.FileHandler):
     """Log file per UTC day without renaming open files (a rename fails on Windows while another
     program, e.g. ``Get-Content -Wait``, has the file open). The first file is ``<base>.log``,
-    later days ``<base>.<YYYY-MM-DD>.log``; files of this run older than ``keep_days`` are deleted."""
+    later days ``<base>.<YYYY-MM-DD>.log``; of this run's dated files only the newest LOG_KEEP_DAYS are kept."""
 
-    def __init__(self, path: Path, keep_days: int = LOG_KEEP_DAYS,
-                 today: Callable[[], str] | None = None) -> None:
+    def __init__(self, path: Path) -> None:
         self._base = Path(path)
-        self._keep_days = keep_days
-        self._today = today or (lambda: datetime.now(UTC).strftime("%Y-%m-%d"))
-        self._day = self._today()
+        self._day = _utc_day()
         super().__init__(self._base, encoding="utf-8")
 
     def emit(self, record: logging.LogRecord) -> None:
-        day = self._today()
+        day = _utc_day()
         if day != self._day:
             self._day = day
             self.acquire()
@@ -155,7 +155,7 @@ class DailyFileHandler(logging.FileHandler):
         # The new day's file is not created yet (the stream opens lazily): count it among the kept ones.
         files = sorted({*self._base.parent.glob(f"{self._base.stem}.*{self._base.suffix}"),
                         Path(self.baseFilename)})
-        for old in files[:-self._keep_days] if len(files) > self._keep_days else []:
+        for old in files[:-LOG_KEEP_DAYS] if len(files) > LOG_KEEP_DAYS else []:
             try:
                 old.unlink()
             except OSError:
@@ -283,7 +283,21 @@ def _select_by_volume(args, client) -> tuple[list[CoinVolume], str]:
     return picked, prefix
 
 
-def _resolve_coins(args, client) -> tuple[list[str], str, bool]:
+def _keep_volumes(rows: list[SelectionRow], stamp: str) -> str:
+    """Write the run's own copy of its selection next to its log and return the run-notes entry by which `export`
+    finds the volumes; "" when there are none, or the copy cannot be written (never a reason not to collect)."""
+    if all(r.day_ntl_vlm is None for r in rows):
+        return ""
+    copy = LOG_DIR / f"selection_{stamp}.csv"
+    try:
+        write_selection(copy, rows)
+    except OSError as exc:
+        logger.warning("could not write %s (%s): exports of this run will not show the volumes at selection", copy, exc)
+        return ""
+    return f" volumes={copy.name}"
+
+
+def _resolve_coins(args, client, stamp: str) -> tuple[list[str], str, bool]:
     """(coins to collect before stablecoin pairs, run-notes prefix, whether they came from an existing
     selection file). With --selection-file: an existing file wins over --coins/--by-volume; otherwise
     the fresh selection is validated strictly and only then written to it."""
@@ -296,7 +310,7 @@ def _resolve_coins(args, client) -> tuple[list[str], str, bool]:
             raise _ConfigError(str(exc)) from None
         logger.info("using %d coins from selection file %s (ignoring --coins/--by-volume)",
                     len(rows), path)
-        return [r.coin for r in rows], f"selection_file={path.name}", True
+        return [r.coin for r in rows], f"selection_file={path.name}" + _keep_volumes(rows, stamp), True
     if args.by_volume is not None:
         picked, notes_prefix = _select_by_volume(args, client)
         selected = [(c.name, c.universe, c.day_ntl_vlm) for c in picked]
@@ -307,29 +321,29 @@ def _resolve_coins(args, client) -> tuple[list[str], str, bool]:
             unknown, delisted = find_unavailable(client, [n for n, _, _ in selected])
             if unknown or delisted:
                 raise _ConfigError(f"{describe_unavailable(unknown, delisted)} (selection file {path} not written)")
+    selected_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = [SelectionRow(n, u, v, selected_at) for n, u, v in selected]
     if path is not None:
-        stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        write_selection(path, [SelectionRow(n, u, v, stamp) for n, u, v in selected])
+        write_selection(path, rows)
         logger.info("wrote %d coins to selection file %s", len(selected), path)
-    return [n for n, _, _ in selected], notes_prefix, False
+    return [r.coin for r in rows], notes_prefix + _keep_volumes(rows, stamp), False
 
 
-def run_collect(args, log_dir: str | Path = "logs", lock_path: str | Path | None = None) -> None:
+def run_collect(args) -> None:
     _check_selection_flags(args)
     _check_ctx_channel(args)
     url = db.market_database_url("collect into")   # fail before creating any file, engine or connection
     now = datetime.now(UTC)
     duration_s = _duration_s(args, now)
     stamp = now.strftime("%Y%m%dT%H%M%S")
-    log_dir = Path(log_dir)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = Path(lock_path) if lock_path is not None else default_lock_path()
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = default_lock_path()
     lock = InstanceLock(lock_path)
     if not lock.acquire():
         raise SystemExit(f"another collector is already running on this machine ({lock_path} is locked "
                          "or cannot be opened); stop it first")
     try:
-        _run_locked(args, url, duration_s, stamp, log_dir)
+        _run_locked(args, url, duration_s, stamp)
     finally:
         lock.release()
 
@@ -354,8 +368,8 @@ def _postgres_data_dir(engine) -> Path | None:
     return None
 
 
-def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) -> None:
-    console, handlers = _setup_logging(log_dir / f"collect_{stamp}.log")
+def _run_locked(args, url: str, duration_s: float, stamp: str) -> None:
+    console, handlers = _setup_logging(LOG_DIR / f"collect_{stamp}.log")
     ui = None
     low_disk = False
     events = None
@@ -364,7 +378,7 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
         if args.until is not None:
             logger.info("collecting until %s UTC (%.1f h)", f"{args.until:%Y-%m-%d %H:%M}", duration_s / 3600)
         client = default_client(max_retries=5)
-        coins, notes_prefix, from_file = _resolve_coins(args, client)
+        coins, notes_prefix, from_file = _resolve_coins(args, client, stamp)
         _check_ctx_coins(args, coins)
         quotes, extra = NO_QUOTES, []
         if "bbo" in args.channels:
@@ -375,15 +389,15 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             except Exception as exc:  # noqa: BLE001 - display-only: never abort a collection for it
                 logger.warning("stablecoin lookup failed (%s); collecting without USDC conversion pairs",
                                exc)
-            extra = [p for p in quotes.pair_coins if p not in coins]
+            extra = [p for p in quotes.pair_of.values() if p not in coins]
             for pair in extra:
-                logger.info("also collecting %s (%s) to convert prices to USDC", quotes.labels[pair], pair)
+                logger.info("also collecting %s (%s) to convert prices to USDC", quotes.label(pair), pair)
             if extra:
                 coins = [*coins, *extra]
                 notes_prefix = " ".join(filter(None, [notes_prefix, "stables=" + ",".join(
-                    f"{quotes.labels[p].split('/')[0]}:{p}" for p in extra)]))
+                    f"{stable}:{p}" for stable, p in quotes.pair_of.items() if p in extra)]))
         session_factory = db.session_factory(url, connect_args=db.DB_CONNECT_ARGS)
-        guarded = [log_dir]
+        guarded = [LOG_DIR]
         if make_url(url).host in LOCAL_DB_HOSTS:   # a remote server's disk is not ours to guard
             data_dir = _postgres_data_dir(session_factory.kw["bind"])
             if data_dir is not None:
@@ -403,8 +417,8 @@ def _run_locked(args, url: str, duration_s: float, stamp: str, log_dir: Path) ->
             coins, args.channels, session_factory, client,
             duration_s=duration_s,
             notes_prefix=notes_prefix,
-            writer=BatchWriter(session_factory, quarantine_path=log_dir / f"quarantine_{stamp}.jsonl",
-                               spill_path=log_dir / f"unwritten_{stamp}.jsonl"),
+            writer=BatchWriter(session_factory, quarantine_path=LOG_DIR / f"quarantine_{stamp}.jsonl",
+                               spill_path=LOG_DIR / f"unwritten_{stamp}.jsonl"),
             ui=ui,
             ui_interval_s=0.2,   # key polling; the dashboard still redraws once a second
             bbo_only=extra,      # stablecoin pairs: the conversion needs their book only

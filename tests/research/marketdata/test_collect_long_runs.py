@@ -102,28 +102,31 @@ def test_second_collector_on_the_same_machine_refuses(tmp_path, patched):
     patched.assert_called_once()
 
 
-def test_run_collect_takes_an_explicit_lock_path(tmp_path, patched, capsys):
+def test_run_collect_takes_the_lock_the_env_variable_names(tmp_path, patched, capsys, monkeypatch):
     args = build_arg_parser().parse_args(["collect", "--coins", "BTC", "--hours", "1"])
     lock = InstanceLock(tmp_path / "explicit.lock")
     assert lock.acquire()
     try:
+        monkeypatch.setenv(LOCK_ENV, str(tmp_path / "explicit.lock"))
         with pytest.raises(SystemExit) as exc:
-            run_collect(args, lock_path=tmp_path / "explicit.lock")
+            run_collect(args)
         assert "already running" in str(exc.value.code)
-        run_collect(args, lock_path=tmp_path / "another.lock")   # default lock untouched
+        monkeypatch.setenv(LOCK_ENV, str(tmp_path / "another.lock"))
+        run_collect(args)
         assert "run_id=5" in capsys.readouterr().out
     finally:
         lock.release()
 
 
-def test_an_unopenable_lock_file_means_already_running_not_a_crash(tmp_path, patched):
+def test_an_unopenable_lock_file_means_already_running_not_a_crash(tmp_path, patched, monkeypatch):
     """Another user's collector created the lock file and this user may not open it: the OS refuses
     the open() itself (PermissionError), which must give the same clean refusal."""
     blocked = tmp_path / "blocked.lock"
     blocked.mkdir()   # opening a directory as a file fails with an OSError on every platform
+    monkeypatch.setenv(LOCK_ENV, str(blocked))
     args = build_arg_parser().parse_args(["collect", "--coins", "BTC", "--hours", "1"])
     with pytest.raises(SystemExit) as exc:
-        run_collect(args, lock_path=blocked)
+        run_collect(args)
     assert "already running" in str(exc.value.code)
     patched.assert_not_called()
 
@@ -180,9 +183,11 @@ def test_lock_is_released_when_the_holding_process_dies(tmp_path):
     again.release()
 
 
-def test_daily_log_files_switch_at_utc_midnight_and_keep_30(tmp_path):
+def test_daily_log_files_switch_at_utc_midnight_and_keep_30(tmp_path, monkeypatch):
     day = ["2026-11-12"]
-    handler = DailyFileHandler(tmp_path / "collect_X.log", keep_days=2, today=lambda: day[0])
+    monkeypatch.setattr("research.marketdata.collect_cli.LOG_KEEP_DAYS", 2)
+    monkeypatch.setattr("research.marketdata.collect_cli._utc_day", lambda: day[0])
+    handler = DailyFileHandler(tmp_path / "collect_X.log")
     logger = logging.getLogger("test_daily_log_files")
     logger.propagate = False
     logger.setLevel(logging.INFO)

@@ -743,7 +743,7 @@ def _write_units(out_dir: str, results: Iterable[_UnitResult],
 
 
 def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderConfig(), *, out_dir: str,
-               source=None, client=None, workers: int | None = None, generated_at: str | None = None) -> LadderResult:
+               source=None, workers: int | None = None, generated_at: str | None = None) -> LadderResult:
     """Run every cell for coins in [start, end), write the report folder out_dir (module docstring) and return its
     small tables. FileExistsError if out_dir already holds a ladder.parquet.
 
@@ -766,7 +766,7 @@ def run_ladder(coins: Sequence[str], start, end, config: LadderConfig = LadderCo
     generated_at = generated_at or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     if os.path.exists(os.path.join(out_dir, LADDER_FILE)):
         raise FileExistsError(f"{out_dir} already holds a report ({LADDER_FILE})")
-    client = client or HyperliquidMarketClient(max_retries=2, max_weight_per_min=600, cache=True)
+    client = HyperliquidMarketClient(max_retries=2, max_weight_per_min=600, cache=True)
     coins = list(coins)
     # first: validates the pairs (fail fast) and takes the snapshot before the long compute
     basis = spot_basis_snapshot(client, coins)

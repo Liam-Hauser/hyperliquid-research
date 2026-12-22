@@ -4,9 +4,8 @@ import logging
 import pytest
 from _fakes import PX, QUOTES, make_snap
 
-from research.marketdata.collector import CoinSnapshot
-from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo
-from research.marketdata.status_file import Extras
+from research.marketdata.stablecoins import NO_QUOTES, StableMap
+from research.marketdata.status_file import CoinSnapshot, Extras
 from research.marketdata.view import (
     RateTracker,
     coin_rows,
@@ -19,6 +18,7 @@ from research.marketdata.view import (
     queue_level,
     recent_events,
 )
+from research.marketdata.writer import WriterStats
 
 
 def snap_of(ms, n, *, run=12, coin="BTC"):
@@ -35,7 +35,7 @@ def test_formatting_helpers():
 # -- RateTracker -----------------------------------------------------------------------------------
 
 def test_rate_tracker_averages_over_its_window_and_is_bounded():
-    t = RateTracker(window_s=10.0)
+    t = RateTracker()
     assert t.update(snap_of(1_000, 0)) == {}                    # one point: no rate yet
     assert t.update(snap_of(3_000, 20))["BTC"] == pytest.approx(10.0)
     for _ in range(1_000):                                      # a stale file re-read forever
@@ -67,7 +67,7 @@ def test_a_stale_file_is_bounded_and_rates_recover_when_the_collector_comes_back
 
 
 def test_rate_tracker_at_the_pages_real_refresh_cadence():
-    t = RateTracker()                                            # default window = 10 s
+    t = RateTracker()                                            # window = 10 s
     assert t.update(snap_of(1_000_000, 0)) == {}                 # first request: no rate yet
     now_ms, n = 1_000_000, 0
     for gap_s in (10.2, 11.0, 12.0, 10.0, 10.5, 10.1):           # refresh + load time, +/- jitter
@@ -104,10 +104,10 @@ def test_collector_state_by_connection_and_file_age():
 
 
 def test_db_state_orders_dead_then_quarantined_then_failed_writes():
-    assert db_state({}) == ("ok", "g")
-    assert db_state({"alive": True, "failed_attempts": 2}) == ("2 failed writes (retried)", "y")
-    assert db_state({"quarantined": 1200, "failed_attempts": 2}) == ("1,200 rows quarantined", "r")
-    assert db_state({"alive": False, "quarantined": 3}) == ("WRITER DEAD", "r")
+    assert db_state(WriterStats()) == ("ok", "g")
+    assert db_state(WriterStats(failed_attempts=2)) == ("2 failed writes (retried)", "y")
+    assert db_state(WriterStats(quarantined=1200, failed_attempts=2)) == ("1,200 rows quarantined", "r")
+    assert db_state(WriterStats(alive=False, quarantined=3)) == ("WRITER DEAD", "r")
 
 
 def test_disk_level_uses_the_disk_guards_thresholds():
@@ -144,13 +144,16 @@ def test_coin_rows_list_stablecoin_pairs_last_and_fill_usdc_only_when_a_coin_is_
     assert (btc.stable_level, pair.stable) == ("", "USDC")
     assert (btc.rate, nvda.rate) == ("12.5", "-")                      # no rate yet: a dash, not 0.0
     assert (btc.bbo, btc.trades, btc.last, btc.level) == ("5,000", "400", "0s", "g")
-    assert coin_rows(snap, NO_QUOTES, {})[0].usdc == ""                # no non-USDC coin: no such column
+    unknown = coin_rows(snap, NO_QUOTES, {})[0]
+    foreign = make_snap(0, coins=[*coins, CoinSnapshot("@232", PX, PX, 1, 0, 0)])      # not one of the known USDC pairs
+    assert coin_rows(foreign, QUOTES, {})[-1].stable == "?"
+    assert (unknown.usdc, unknown.stable, unknown.stable_level) == ("", "?", "")   # no non-USDC coin: no such column
 
 
 def test_a_coin_without_a_book_or_a_message_shows_dashes_and_is_quiet():
     snap = make_snap(0, coins=[CoinSnapshot("A", None, 5 * PX, 0, 0, None),
                                CoinSnapshot("flx:G", 2 * PX, 3 * PX, 0, 0, 4_000_000)])
-    quotes = QuoteInfo({"flx:G": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
+    quotes = StableMap({"": "USDC", "flx": "USDH"}, {"USDH": "@230"})
     a, g = coin_rows(snap, quotes, {})
     assert (a.bid, a.ask, a.spread_bp, a.mid, a.usdc, a.last, a.level) == ("-", "5", "-", "-", "-", "-", "y")
     assert (g.usdc, g.last, g.level) == ("-", "10m00s", "y")           # its pair has no book: "-"

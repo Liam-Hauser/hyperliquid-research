@@ -7,9 +7,31 @@ import pandas as pd
 import pytest
 from arb_fakes import market_frame
 
-from research.perp_arb.accounting import HOURLY_COLUMNS, TRADE_COLUMNS, hourly_pnl, trades_from_hourly
+from research.perp_arb.accounting import (
+    COMPONENTS,
+    HOURLY_COLUMNS,
+    TRADE_COLUMNS,
+    hourly_arrays,
+    hourly_frame,
+    market_arrays,
+    trade_arrays,
+    trades_frame,
+)
 
 PNL_COLUMNS = ["convergence_pnl", "funding_pnl", "rate_pnl", "borrow_pnl", "fee_pnl", "spread_pnl", "total"]
+
+
+def hourly_pnl(frame, held, fee_per_fill, *, marks="premium", **options) -> pd.DataFrame:
+    """One coin's frame through the ladder's path: market_arrays -> hourly_arrays -> hourly_frame."""
+    market = market_arrays(frame, marks)
+    return hourly_frame(market, hourly_arrays(market, held, fee_per_fill, **options))
+
+
+def trades_from_hourly(hourly: pd.DataFrame) -> pd.DataFrame:
+    """The ladder's trade_arrays -> trades_frame on an hourly_pnl frame."""
+    times = pd.DatetimeIndex(hourly["time"])
+    arrays = {name: hourly[name].to_numpy() for name in ("held", "gap", *COMPONENTS)}
+    return trades_frame(times, str(hourly["coin"].iloc[0]), trade_arrays(arrays, times.as_unit("ms").asi8))
 
 
 def one_trade_case():
@@ -186,14 +208,11 @@ def test_one_half_spread_column_alone_raises():
         hourly_pnl(frame, np.array([0, -1, -1]), 0.0)
 
 
-def test_several_coins_raise_in_market_arrays_and_trades_from_hourly():
+def test_several_coins_raise_in_market_arrays():
     frame = market_frame([0.001] * 3, [0] * 3)
     both = pd.concat([frame, frame.assign(coin="ETH")], ignore_index=True)
     with pytest.raises(ValueError, match="market_arrays takes one coin"):
         hourly_pnl(both, np.zeros(6, dtype=np.int8), 0.0)
-    with pytest.raises(ValueError, match="trades_from_hourly takes one coin"):
-        trades_from_hourly(hourly_pnl(frame, np.zeros(3, dtype=np.int8), 0.0).pipe(
-            lambda hourly: pd.concat([hourly, hourly.assign(coin="ETH")], ignore_index=True)))
 
 
 def test_unordered_times_raise():

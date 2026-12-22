@@ -2,7 +2,7 @@
 
 The collector (a scheduled task with no console, reached over SSH) writes one small JSON file every
 couple of seconds. ``snapshot_to_json`` / ``parse_status`` are an exact round trip of a
-``CollectorSnapshot`` (ints stay ints: prices are 1e8 fixed point) with the ``QuoteInfo`` used for USDC
+``CollectorSnapshot`` (ints stay ints: prices are 1e8 fixed point) with the ``StableMap`` used for USDC
 conversion and the collector's own ``Extras``. No database access, no network.
 """
 
@@ -15,13 +15,13 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from research.marketdata.coins import is_spot
 from research.marketdata.diskguard import STOP_GB
-from research.marketdata.stablecoins import NO_QUOTES, USDC, QuoteInfo
+from research.marketdata.stablecoins import NO_QUOTES, StableMap
+from research.marketdata.writer import WriterStats
 from research.timeutil import now_ms
 
 if TYPE_CHECKING:
@@ -29,9 +29,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-VERSION = 2
+VERSION = 3
 DEFAULT_PATH = "logs/status.json"
 STALE_AFTER_S = 10.0       # the collector is stale when the file is older than this
+WRITE_EVERY_S = 2.0
+FLUSH_TIMEOUT_S = 10.0     # how long flush() and close() wait for the writer thread
 REPLACE_ATTEMPTS = 5       # os.replace fails with PermissionError while a Windows reader has the file open
 REPLACE_WAIT_S = 0.01
 CPU_BUDGET = 0.001         # at most 0.1 % of one core: writes are spaced >= cost / budget apart
@@ -65,7 +67,7 @@ class CollectorSnapshot:
     reconnects: int
     outages: int                 # completed disconnect -> reconnect gaps
     outage_ms: int               # their total length
-    writer: dict[str, Any]
+    writer: WriterStats
     dropped_unattributed: int
     coins: list[CoinSnapshot]
     malformed: int = 0           # unparseable messages dropped
@@ -89,40 +91,36 @@ class Extras:
 
 # -- document <-> snapshot ---------------------------------------------------------------------
 
-def quotes_to_json(quotes: QuoteInfo) -> dict[str, Any]:
-    # USDC-priced coins are the vast majority and are implied (see parse_status): leave them out.
-    return {"stable_of": {c: s for c, s in quotes.stable_of.items() if s != USDC},
-            "pair_of": quotes.pair_of, "labels": quotes.labels}
+def quotes_to_json(quotes: StableMap) -> dict[str, Any]:
+    return asdict(quotes)
 
 
 def snapshot_to_json(snap: CollectorSnapshot, quotes: dict[str, Any]) -> dict[str, Any]:
     """The snapshot as a JSON-serialisable document; ``quotes`` is ``quotes_to_json(...)``. A coin is a
     row ``[coin, bid_px, ask_px, bbo_count, trade_count, last_msg_ms]``."""
     return {
-        "version": VERSION, **{k: getattr(snap, k) for k in _SNAPSHOT_KEYS},
+        "version": VERSION, **{k: getattr(snap, k) for k in _SNAPSHOT_KEYS}, "writer": asdict(snap.writer),
         "coins": [[c.coin, c.bid_px, c.ask_px, c.bbo_count, c.trade_count, c.last_msg_ms] for c in snap.coins],
         "quotes": quotes,
     }
 
 
-def parse_status(doc: dict[str, Any]) -> tuple[CollectorSnapshot, QuoteInfo, Extras]:
+def parse_status(doc: dict[str, Any]) -> tuple[CollectorSnapshot, StableMap, Extras]:
     """Inverse of ``snapshot_to_json`` plus the collector's process numbers and events. Raises only
-    ValueError, for any document that is not a version-2 status document."""
+    ValueError, for any document that is not a version-3 status document."""
     try:
         if doc["version"] != VERSION:
             raise ValueError(f"status file version {doc['version']!r} is from a different collector version")
         coins = [CoinSnapshot(*row) for row in doc["coins"]]
         # an older collector's file lacks the newer optional keys: their defaults apply
-        snap = CollectorSnapshot(**{k: doc[k] for k in _SNAPSHOT_KEYS if k in doc}, coins=coins)
-        q = doc["quotes"]
-        stable_of, pair_of = dict(q["stable_of"]), dict(q["pair_of"])
-        if pair_of:   # the stable column exists only then: a perp that is not listed is USDC-priced
-            stable_of = {**{c.coin: USDC for c in coins if not is_spot(c.coin)}, **stable_of}
+        known = {k: doc[k] for k in _SNAPSHOT_KEYS if k in doc}
+        snap = CollectorSnapshot(**{**known, "writer": WriterStats(**doc["writer"])}, coins=coins)
+        quotes = StableMap(dict(doc["quotes"]["dex_stable"]), dict(doc["quotes"]["pair_of"]))
         proc = doc.get("process") or {}
         extras = Extras(proc.get("cpu_pct"), proc.get("rss_mb"),
                         tuple((str(t), int(level), str(msg)) for t, level, msg in doc.get("events") or ()),
                         int(doc.get("errors") or 0))
-        return snap, QuoteInfo(stable_of, pair_of, dict(q["labels"])), extras
+        return snap, quotes, extras
     except (KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
         raise ValueError("not a collector status file") from exc
 
@@ -140,22 +138,22 @@ def status_age_s(doc: dict[str, Any], now_s: float) -> float | None:
 # -- writer -------------------------------------------------------------------------------------
 
 class StatusFileWriter:
-    """Writes the status file at most every ``every_s`` seconds of the caller's clock.
+    """Writes the status file at most every ``WRITE_EVERY_S`` seconds of the caller's clock.
 
     ``maybe_write(snapshot_fn, now)`` is cheap to call every loop tick: the snapshot is only built when
     a write is due. Serialising, the temp file and ``os.replace`` run on a daemon thread, so the
     collector's loop never waits on the disk; if a write is still pending the newest document wins.
     The measured cost of a write keeps it within ``CPU_BUDGET`` of one core: when it exceeds
-    ``every_s * CPU_BUDGET`` the period stretches to cost / budget, at most ``MAX_STRETCH_S`` (not
-    with ``every_s=0``). A failure is logged once per failure streak and never raised: a status file
-    must not stop a collection. ``flush()`` waits for pending writes, ``close()`` flushes and stops the
-    thread. ``events`` supplies the WARNING+ lines and error count; ``quotes`` never change in a run."""
+    ``WRITE_EVERY_S * CPU_BUDGET`` the period stretches to cost / budget, at most ``MAX_STRETCH_S``.
+    A failure is logged once per failure streak and never raised: a status file must not stop a
+    collection. ``flush()`` waits for pending writes, ``close()`` flushes and stops the thread.
+    ``events`` supplies the WARNING+ lines and error count; ``quotes`` never change in a run."""
 
-    def __init__(self, path: str | os.PathLike, every_s: float = 2.0, *,
-                 events: EventBuffer | None = None, quotes: QuoteInfo = NO_QUOTES) -> None:
+    def __init__(self, path: str | os.PathLike, *,
+                 events: EventBuffer | None = None, quotes: StableMap = NO_QUOTES) -> None:
         self.path = Path(path)
         self._tmp = self.path.with_name(self.path.name + ".tmp")
-        self.every_s = every_s
+        self.every_s = WRITE_EVERY_S      # the collector's loop reads it
         self._events = events
         self._quotes = quotes_to_json(quotes)
         self._next = float("-inf")
@@ -180,13 +178,11 @@ class StatusFileWriter:
         True if a document was handed over."""
         if now < self._next or self._closed:
             return False
-        period = self.every_s
-        if period > 0:
-            period = max(period, min(MAX_STRETCH_S, self._cost_s / CPU_BUDGET))
+        period = max(self.every_s, min(MAX_STRETCH_S, self._cost_s / CPU_BUDGET))
         self._next = now + period           # also after a failure: no retry storm
         t0 = time.perf_counter()
         try:
-            events, errors = self._events.snapshot() if self._events is not None else ((), 0)
+            events, errors = self._events.recent() if self._events is not None else ((), 0)
             job = (snapshot_fn(), now_ms(), self._cpu_pct, self._rss_mb, events, errors)
         except Exception as exc:  # noqa: BLE001 - never raise into the collector loop
             self._failed(exc)
@@ -200,9 +196,9 @@ class StatusFileWriter:
             self._cv.notify_all()
         return True
 
-    def flush(self, timeout: float = 10.0) -> bool:
+    def flush(self) -> bool:
         """Wait until every handed-over document has been written (or failed). False on timeout."""
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + FLUSH_TIMEOUT_S
         with self._cv:
             while self._pending is not None or self._busy:
                 left = deadline - time.monotonic()
@@ -211,15 +207,15 @@ class StatusFileWriter:
                 self._cv.wait(left)
         return True
 
-    def close(self, timeout: float = 10.0) -> None:
+    def close(self) -> None:
         """Write what is pending, then stop the thread (later ``maybe_write`` calls do nothing)."""
-        self.flush(timeout)
+        self.flush()
         with self._cv:
             self._closed = True
             self._cv.notify_all()
         thread = self._thread
         if thread is not None:
-            thread.join(timeout)
+            thread.join(FLUSH_TIMEOUT_S)
 
     # -- file writer thread ---------------------------------------------------------------------
 

@@ -25,9 +25,9 @@ MEMORY_GRID = LadderConfig(levels=("L1",), rates_annual=(("5%", 0.05),), legs=("
 
 
 def run_synthetic_coin(monkeypatch, out_dir, n_hours: int, config: LadderConfig):
-    client = synthetic_btc_client(monkeypatch, n_hours, START)
+    synthetic_btc_client(monkeypatch, n_hours, START)
     return lambda: run_ladder(["BTC"], START, START + pd.Timedelta(hours=n_hours), config, out_dir=str(out_dir),
-                              client=client, workers=1)
+                              workers=1)
 
 
 @pytest.mark.perf
@@ -85,12 +85,12 @@ def test_parent_peak_memory_does_not_grow_with_the_rows_per_unit(monkeypatch, tm
     workers are not traced) stay below 1.5x when every unit's ladder gets 4x more rows: base 32 tiers is ~77k rows
     per unit (over one row group, ROW_GROUP_ROWS), 128 tiers ~308k. The parent appends a unit's part file one row
     group at a time, so the rows per unit must not show; a parent that holds a whole unit's rows fails this."""
-    client = synthetic_btc_client(monkeypatch, REGIME_HOURS, START, mismatch_hours=range(1, REGIME_HOURS, 2))
+    synthetic_btc_client(monkeypatch, REGIME_HOURS, START, mismatch_hours=range(1, REGIME_HOURS, 2))
 
     def run(out_dir, tiers: int):
         config = dataclasses.replace(REGIME_GRID, tiers=same_fee_tiers(tiers))
         return lambda: run_ladder(["BTC"], START, START + pd.Timedelta(hours=REGIME_HOURS), config,
-                                  out_dir=str(out_dir), client=client, workers=2)
+                                  out_dir=str(out_dir), workers=2)
 
     run(tmp_path / "warm_up", 32)()
     base_result, base_peak = peak_memory_bytes(run(tmp_path / "base", 32))

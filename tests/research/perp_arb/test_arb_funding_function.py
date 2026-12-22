@@ -3,11 +3,8 @@ import pandas as pd
 import pytest
 
 from research.perp_arb.funding_function import (
-    annualise_8h,
     check_funding_records,
-    cost_band,
     deviation,
-    entry_threshold,
     fair_value,
     funding_rate_hourly,
     funding_regimes,
@@ -56,21 +53,10 @@ def test_fair_value():
     assert (low, high) == (pytest.approx(99.96, abs=ABS), pytest.approx(100.06, abs=ABS))
 
 
-def test_cost_band():
-    low, high = cost_band(100.0, 0.0, 0.001)
-    assert (low, high) == (pytest.approx(99.85, abs=ABS), pytest.approx(100.05, abs=ABS))
-
-
-def test_cost_band_at_interest_uses_the_whole_premium_band():
-    low, high = cost_band(100.0, rate_8h_from_annual(0.1095), 0.001)
-    assert (low, high) == (pytest.approx(99.86, abs=ABS), pytest.approx(100.16, abs=ABS))
-
-
 def test_deviation_point_and_band():
     assert deviation(0.0003778, 0.0) == pytest.approx(0.0008778, abs=ABS)
     out = deviation(np.array([0.0007, -0.0005, 0.0002]), 1e-4)
     assert out == pytest.approx([1e-4, -1e-4, 0.0], abs=ABS)
-    assert annualise_8h(0.0008778) == pytest.approx(0.961191, abs=1e-6)
 
 
 def test_deviation_band_branch_for_float_interest_and_series_r():
@@ -78,11 +64,6 @@ def test_deviation_band_branch_for_float_interest_and_series_r():
     assert deviation(0.0007, r) == pytest.approx(1e-4, abs=ABS)
     mixed = deviation(pd.Series([0.0007, 0.0007]), np.array([r, 0.0]))
     assert mixed == pytest.approx([1e-4, 0.0007 + 5e-4], abs=ABS)
-
-
-def test_entry_threshold():
-    assert entry_threshold(0.002, 1.5) == pytest.approx(0.003, abs=ABS)
-    assert entry_threshold(0.002) == pytest.approx(0.002, abs=ABS)
 
 
 def _records(coin, fits_pattern):

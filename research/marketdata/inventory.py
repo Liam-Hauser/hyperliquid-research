@@ -18,8 +18,6 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
-from typing import Any
 
 from sqlalchemy import func, select, text
 
@@ -48,6 +46,9 @@ logger = logging.getLogger(__name__)
 
 HOUR_MS = 3_600_000
 FULL_COVER = 0.9       # an hour at least this covered is drawn as collected
+CACHE_MAX_AGE_S = 300.0   # reopening the overview within this reuses the last result ("r" reloads)
+VIEWER_POLL_S = 0.1
+PLAIN_WIDTH = 160
 
 
 @dataclass(frozen=True)
@@ -140,19 +141,17 @@ def build_inventory(coverage, counts, stables: StableMap | None, now_ms: int) ->
     return Inventory(tuple(coins), now_ms, counted=bool(counts))
 
 
-def load_inventory(session_factory, client, *, now_ms: Callable[[], int] | None = None,
-                   on_partial: Callable[[Inventory], None] | None = None,
+def load_inventory(session_factory, client, *, on_partial: Callable[[Inventory], None] | None = None,
                    stablecoins: StableMap | None = None,
                    register_cancel: Callable[[Callable[[], None]], None] | None = None,
                    ) -> tuple[Inventory, StableMap | None]:
     """Coverage first (reported through ``on_partial``), then stablecoins and exact counts.
     The returned stablecoins are None if there is no client or the API lookup failed (so the caller
     retries later)."""
-    clock = now_ms or timeutil.now_ms
     with session_factory() as session:
-        coverage = _coverage_by_coin(session, clock())
+        coverage = _coverage_by_coin(session, timeutil.now_ms())
     if on_partial is not None:
-        on_partial(build_inventory(coverage, {}, stablecoins, clock()))
+        on_partial(build_inventory(coverage, {}, stablecoins, timeutil.now_ms()))
     fetched = stablecoins
     if fetched is None and client is not None:
         try:
@@ -161,7 +160,7 @@ def load_inventory(session_factory, client, *, now_ms: Callable[[], int] | None 
             logger.warning("could not load stablecoins from the API", exc_info=True)
     with session_factory() as session:
         counts = load_counts(session, register_cancel)
-    return build_inventory(coverage, counts, fetched, clock()), fetched
+    return build_inventory(coverage, counts, fetched, timeutil.now_ms()), fetched
 
 
 def make_loader(url: str | None, connect_args: dict | None = None
@@ -248,9 +247,8 @@ def _timeline_header(first: int, x: int, shown: int, bucket_ms: int) -> str:
     while k < shown:
         t = (first + x + k) * bucket_ms
         if t % every == 0 or k == 0:
-            stamp = datetime.fromtimestamp(t / 1000, UTC)
-            daily = every >= 24 * HOUR_MS or (stamp.hour == 0 and stamp.minute == 0) or k == 0
-            label = "|" + stamp.strftime("%m-%d" if daily else "%H:%M")
+            daily = every >= 24 * HOUR_MS or t % (24 * HOUR_MS) == 0 or k == 0
+            label = "|" + timeutil.format_utc(t, "%m-%d" if daily else "%H:%M")
             for j, ch in enumerate(label):
                 if k + j < shown:
                     header[k + j] = ch
@@ -339,7 +337,6 @@ class InventoryView:
     x_offset: int | None = None       # None: follow the latest hours
     y_offset: int = 0
     version: int = 0                  # bumped whenever new data arrives (triggers a redraw)
-    max_age_s: float = 300.0          # reopening within this reuses the last result ("r" reloads)
     zoom: int | None = None           # index into ZOOMS; None = fit all data on screen
     _shown_zoom: int = 3              # the level last drawn (what +/- step from)
     _stablecoins: StableMap | None = field(default=None, repr=False)
@@ -352,7 +349,7 @@ class InventoryView:
 
     def open(self) -> None:
         """Show the last result if it is recent, otherwise load (in the background)."""
-        if self._cache is not None and time.monotonic() - self._cache_at < self.max_age_s:
+        if self._cache is not None and time.monotonic() - self._cache_at < CACHE_MAX_AGE_S:
             self.inventory = self._cache
             self.version += 1
         else:
@@ -456,8 +453,7 @@ class InventoryView:
 
 
 def run_viewer(view: InventoryView, *, stream, key_source: Callable[[], str | None],
-               size: Callable[[], tuple[int, int]], glyphs: dict[str, str], color: bool,
-               poll_s: float = 0.1, sleep: Callable[[float], Any] = time.sleep) -> None:
+               size: Callable[[], tuple[int, int]], glyphs: dict[str, str], color: bool) -> None:
     """Full-screen overview on its own (no collector): q, Esc or i quits."""
     view.open()
     stream.write(ENTER_SCREEN)
@@ -477,17 +473,17 @@ def run_viewer(view: InventoryView, *, stream, key_source: Callable[[], str | No
                 lines = view.render(width=max(40, width - 1), height=height, glyphs=glyphs, color=color)
                 stream.write(paint(lines))
                 stream.flush()
-            sleep(poll_s)
+            time.sleep(VIEWER_POLL_S)
     finally:
         view.close()
         stream.write(LEAVE_SCREEN)
         stream.flush()
 
 
-def print_plain(loader: Callable[..., tuple[Inventory, StableMap | None]], stream, width: int = 160) -> None:
+def print_plain(loader: Callable[..., tuple[Inventory, StableMap | None]], stream) -> None:
     """Non-interactive output (e.g. redirected to a file): load once, print the table, no colour."""
     inv, _ = loader()
-    lines, *_ = render_inventory(inv, width=width, height=10_000, x_offset=None, y_offset=0,
+    lines, *_ = render_inventory(inv, width=PLAIN_WIDTH, height=10_000, x_offset=None, y_offset=0,
                                  glyphs=ASCII_GLYPHS, color=False,
-                                 bucket_ms=ZOOMS[auto_zoom(inv, width)][0])
+                                 bucket_ms=ZOOMS[auto_zoom(inv, PLAIN_WIDTH)][0])
     stream.write("\n".join(lines) + "\n")

@@ -2,10 +2,12 @@ import argparse
 import csv
 from datetime import UTC, datetime
 
+import pytest
 import requests
 
+from research.basis import screen_cli
 from research.basis.calendar import HOUR_MS, weekends
-from research.basis.screen_cli import add_screen_parser, leg_coverage, run_screen
+from research.basis.screen_cli import add_screen_parser, leg_coverage
 
 H = HOUR_MS
 
@@ -39,7 +41,24 @@ class FakeSource:
         return self.rows[market.name]
 
 
-def test_screen_end_to_end_with_fakes_writes_the_report_and_ranks_the_pair(tmp_path, build_rows):
+@pytest.fixture
+def run_screen(monkeypatch):
+    """screen_cli.run_screen with the API client, the candle source and the wall clock replaced."""
+    def run(args, client, source, at=datetime(2026, 9, 25, tzinfo=UTC)):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return at
+
+        monkeypatch.setattr(screen_cli, "HyperliquidMarketClient", lambda **options: client)
+        monkeypatch.setattr(screen_cli, "_default_source", lambda args, client: source)
+        monkeypatch.setattr(screen_cli, "datetime", Clock)
+        return screen_cli.run_screen(args)
+
+    return run
+
+
+def test_screen_end_to_end_with_fakes_writes_the_report_and_ranks_the_pair(tmp_path, build_rows, run_screen):
     start = int(datetime(2026, 1, 1, tzinfo=UTC).timestamp() * 1000)
     end = int(datetime(2026, 4, 1, tzinfo=UTC).timestamp() * 1000)
     wks = weekends(start, end)
@@ -54,7 +73,7 @@ def test_screen_end_to_end_with_fakes_writes_the_report_and_ranks_the_pair(tmp_p
     args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--source", "api", "--min-windows", "5",
                   "--min-window-notional-usd", "1", "--out-dir", str(tmp_path)])
     now = datetime(2026, 9, 25, 12, 0, tzinfo=UTC)
-    summary = run_screen(args, client=FakeClient(), source=src, now=now)
+    summary = run_screen(args, client=FakeClient(), source=src, at=now)
 
     assert sorted(src.asked) == ["mkts:US500", "xyz:SP500"]            # LONER (one dex) was never fetched
     out = tmp_path / "20260925T120000Z"
@@ -81,7 +100,6 @@ def test_defaults_match_the_spec():
 
 
 def test_interval_other_than_1h_is_a_hard_error():
-    import pytest
     with pytest.raises(SystemExit):
         parse(["--start", "2026-01-01", "--end", "2026-02-01", "--interval", "15m"])
 
@@ -99,10 +117,10 @@ class OneDexClient:
         return [{"universe": [{"name": "xyz:SP500", "szDecimals": 3}]}, [{"dayNtlVlm": "1e8", "openInterest": "1", "markPx": "7700"}]]
 
 
-def test_an_empty_candidate_universe_still_writes_a_valid_empty_report(tmp_path):
+def test_an_empty_candidate_universe_still_writes_a_valid_empty_report(tmp_path, run_screen):
     args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--source", "api", "--out-dir", str(tmp_path)])
     src = FakeSource({})
-    summary = run_screen(args, client=OneDexClient(), source=src, now=datetime(2026, 9, 25, tzinfo=UTC))
+    summary = run_screen(args, client=OneDexClient(), source=src)
     out = tmp_path / "20260925T000000Z"
     assert summary["pairs_screened"] == 0 and summary["pairs_ranked"] == 0 and src.asked == []
     assert list(csv.DictReader((out / "pairs.csv").read_text().splitlines())) == []
@@ -110,8 +128,7 @@ def test_an_empty_candidate_universe_still_writes_a_valid_empty_report(tmp_path)
     assert (out / "DISCLAIMER.txt").exists()
 
 
-def test_a_missing_fills_csv_fails_before_any_network_call(tmp_path):
-    import pytest
+def test_a_missing_fills_csv_fails_before_any_network_call(tmp_path, run_screen):
     client = OneDexClient()
     args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--source", "api",
                   "--fills-csv", str(tmp_path / "nope.csv"), "--out-dir", str(tmp_path)])
@@ -120,8 +137,7 @@ def test_a_missing_fills_csv_fails_before_any_network_call(tmp_path):
     assert client.calls == 0
 
 
-def test_source_db_requires_explicit_confirmation_and_makes_no_network_call(tmp_path):
-    import pytest
+def test_source_db_requires_explicit_confirmation_and_makes_no_network_call(tmp_path, run_screen):
     client = OneDexClient()
     args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--source", "db", "--out-dir", str(tmp_path)])
     with pytest.raises(SystemExit, match="confirm-db-write"):
@@ -139,7 +155,7 @@ def test_leg_coverage_flags_history_cut_off_by_the_api_retention_window():
                                    "retention_limited": False, "error": None}
 
 
-def test_stale_thin_prints_do_not_break_scale_detection(tmp_path, build_rows):
+def test_stale_thin_prints_do_not_break_scale_detection(tmp_path, build_rows, run_screen):
     import random
     start = int(datetime(2026, 1, 1, tzinfo=UTC).timestamp() * 1000)
     end = int(datetime(2026, 4, 1, tzinfo=UTC).timestamp() * 1000)
@@ -151,8 +167,7 @@ def test_stale_thin_prints_do_not_break_scale_detection(tmp_path, build_rows):
                 row[k] *= 1 + rng.uniform(-0.05, 0.05)
             row["volume"] = 0.001
     args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--out-dir", str(tmp_path)])
-    summary = run_screen(args, client=FakeClient(), source=FakeSource({"xyz:SP500": a, "mkts:US500": b}),
-                         now=datetime(2026, 9, 25, tzinfo=UTC))
+    summary = run_screen(args, client=FakeClient(), source=FakeSource({"xyz:SP500": a, "mkts:US500": b}))
     assert summary["pairs_screened"] == 1 and summary["rejected_count"] == 0
 
 
@@ -173,13 +188,12 @@ class FlakySource(FakeSource):
         return super().candles(market, start_ms, end_ms)
 
 
-def test_one_failing_market_is_recorded_and_the_run_still_writes_its_report(tmp_path, build_rows):
+def test_one_failing_market_is_recorded_and_the_run_still_writes_its_report(tmp_path, build_rows, run_screen):
     start = int(datetime(2026, 1, 1, tzinfo=UTC).timestamp() * 1000)
     end = int(datetime(2026, 4, 1, tzinfo=UTC).timestamp() * 1000)
     a, b = build_rows(start, end, lambda t: 0.5, base=7700.0, b_div=10.0)
     args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--out-dir", str(tmp_path)])
-    summary = run_screen(args, client=FakeClient(), source=FlakySource({"xyz:SP500": a, "mkts:US500": b}),
-                         now=datetime(2026, 9, 25, tzinfo=UTC))
+    summary = run_screen(args, client=FakeClient(), source=FlakySource({"xyz:SP500": a, "mkts:US500": b}))
     out = tmp_path / "20260925T000000Z"
     assert summary["pairs_screened"] == 0
     assert "ConnectionError" in summary["fetch_errors"]["mkts:US500"]
@@ -188,15 +202,15 @@ def test_one_failing_market_is_recorded_and_the_run_still_writes_its_report(tmp_
     assert (out / "pairs.csv").exists() and (out / "summary.json").exists()
 
 
-def test_only_restricts_the_run_to_the_named_underlyings_using_aliases(tmp_path):
+def test_only_restricts_the_run_to_the_named_underlyings_using_aliases(tmp_path, run_screen):
     src = FakeSource({"xyz:SP500": [], "mkts:US500": []})
     args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--only", "us500", "--out-dir", str(tmp_path)])
-    run_screen(args, client=FakeClient(), source=src, now=datetime(2026, 9, 25, tzinfo=UTC))
+    run_screen(args, client=FakeClient(), source=src)
     assert sorted(src.asked) == ["mkts:US500", "xyz:SP500"]      # US500 and SP500 are aliases; LONER is excluded
 
 
-def test_only_with_an_unknown_name_fetches_nothing(tmp_path):
+def test_only_with_an_unknown_name_fetches_nothing(tmp_path, run_screen):
     src = FakeSource({})
     args = parse(["--start", "2026-01-01", "--end", "2026-04-01", "--only", "NOPE", "--out-dir", str(tmp_path)])
-    run_screen(args, client=FakeClient(), source=src, now=datetime(2026, 9, 25, tzinfo=UTC))
+    run_screen(args, client=FakeClient(), source=src)
     assert src.asked == []

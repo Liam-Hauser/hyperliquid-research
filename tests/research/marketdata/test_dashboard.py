@@ -3,10 +3,13 @@ import io
 import logging
 import re
 
+import pytest
 from _fakes import Keys, make_snap
 
+from research.marketdata import dashboard
 from research.marketdata.dashboard import EventBuffer, Extras, TerminalDashboard, render
 from research.marketdata.status_file import CoinSnapshot
+from research.marketdata.writer import WriterStats
 
 PX = 10**8
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -20,11 +23,19 @@ def snap(**kw):
     ]
     base = dict(
         elapsed_s=3_600.0, reconnects=0, outages=0, outage_ms=0,
-        writer={"written": {"bbo": 1_204_331, "trades": 98_412}, "queued": 12, "quarantined": 0,
-                "failed_attempts": 0, "alive": True},
+        writer=WriterStats(queued=12, written={"bbo": 1_204_331, "trades": 98_412}),
         dropped_unattributed=0, coins=coins, malformed=0, disk_free_gb=None)
     base.update(kw)
     return make_snap(0, **base)
+
+
+@pytest.fixture(autouse=True)
+def _screen_size(monkeypatch):
+    _resize(monkeypatch, 110, 40)
+
+
+def _resize(monkeypatch, width, height):
+    monkeypatch.setattr(dashboard, "terminal_size", lambda: (width, height))
 
 
 def plain(lines):
@@ -58,7 +69,7 @@ def test_colors_follow_health():
     assert down[-2].startswith("\x1b[33m")                               # outages -> yellow bar
     err = render(snap(), Extras(errors=2), width=110)
     assert err[-2].startswith("\x1b[31m") and "2 errors" in ANSI.sub("", err[-2])
-    dead = render(snap(writer={"written": {}, "queued": 9, "quarantined": 0, "alive": False}),
+    dead = render(snap(writer=WriterStats(queued=9, alive=False)),
                   Extras(), width=110)
     assert any("WRITER DEAD" in ANSI.sub("", line) for line in dead)
     assert dead[-2].startswith("\x1b[31m")
@@ -86,7 +97,7 @@ def test_events_box_and_frame_before_first_bbo():
 
 
 def test_event_buffer_skips_staleness_but_counts_errors():
-    buf = EventBuffer(maxlen=3)
+    buf = EventBuffer()
     log = logging.getLogger("research.test.events")
     log.addHandler(buf)
     log.propagate = False
@@ -109,13 +120,13 @@ def _reset(out):
     out.seek(0)
 
 
-def test_driver_draws_mutes_console_toggles_and_restores():
+def test_driver_draws_mutes_console_toggles_and_restores(monkeypatch):
+    monkeypatch.setattr(dashboard, "REDRAW_INTERVAL_S", 0)
     out = io.StringIO()
     console = logging.StreamHandler(io.StringIO())
     console.setLevel(logging.INFO)
     keys = Keys()
-    dash = TerminalDashboard(console, stream=out, key_source=keys, size=lambda: (110, 40),
-                             redraw_interval_s=0)
+    dash = TerminalDashboard(console, stream=out, key_source=keys)
     dash.tick(lambda: snap())
     assert "\x1b[?1049h" in out.getvalue() and "RUNNING" in out.getvalue()
     assert console.level > logging.CRITICAL                       # console muted while shown
@@ -146,7 +157,7 @@ def test_driver_draws_mutes_console_toggles_and_restores():
     assert out.getvalue() == ""
 
 
-def test_driver_hidden_from_start_draws_nothing_and_survives_broken_stream():
+def test_driver_hidden_from_start_draws_nothing_and_survives_broken_stream(monkeypatch):
     class Broken(io.StringIO):
         def write(self, _):
             raise OSError("console gone")
@@ -155,14 +166,16 @@ def test_driver_hidden_from_start_draws_nothing_and_survives_broken_stream():
     hidden.tick(lambda: snap())
     assert hidden._stream.getvalue() == ""
     hidden.close()
-    broken = TerminalDashboard(None, stream=Broken(), key_source=Keys(), size=lambda: (80, 30))
+    _resize(monkeypatch, 80, 30)
+    broken = TerminalDashboard(None, stream=Broken(), key_source=Keys())
     broken.tick(lambda: snap())                                          # write fails silently
     broken.close()
 
 
-def test_driver_shows_bbo_rate_from_consecutive_snapshots():
+def test_driver_shows_bbo_rate_from_consecutive_snapshots(monkeypatch):
+    monkeypatch.setattr(dashboard, "REDRAW_INTERVAL_S", 0)
     out = io.StringIO()
-    dash = TerminalDashboard(None, stream=out, key_source=Keys(), size=lambda: (110, 40), redraw_interval_s=0)
+    dash = TerminalDashboard(None, stream=out, key_source=Keys())
     first = snap()
     later = snap(now_ms=first.now_ms + 2_000, coins=[CoinSnapshot("BTC", 73748 * PX, 73749 * PX, 5_040, 0, None)])
     def btc_line():
@@ -190,7 +203,7 @@ def test_ascii_fallback_when_the_terminal_encoding_lacks_the_glyphs():
     lines = render(snap(), Extras(), width=110, glyphs=ASCII_GLYPHS)
     "\n".join(lines).encode("cp1252")                          # every character is encodable
     out = Cp1252()
-    dash = TerminalDashboard(None, stream=out, key_source=Keys(), size=lambda: (110, 40))
+    dash = TerminalDashboard(None, stream=out, key_source=Keys())
     dash.tick(lambda: snap())
     dash.close()
     assert "hl collector | run 12 | RUNNING" in ANSI.sub("", out.getvalue())
@@ -208,7 +221,7 @@ def test_close_restores_console_even_if_interrupted_mid_write():
     out = Interrupting()
     console = logging.StreamHandler(io.StringIO())
     console.setLevel(logging.INFO)
-    dash = TerminalDashboard(console, stream=out, key_source=Keys(), size=lambda: (110, 40))
+    dash = TerminalDashboard(console, stream=out, key_source=Keys())
     dash.tick(lambda: snap())
     out.armed = True
     try:
@@ -252,13 +265,13 @@ def test_offset_is_clamped_and_no_indicator_when_everything_fits():
 
 
 def test_driver_scrolls_on_keys_and_redraws_at_once(monkeypatch):
-    import research.marketdata.dashboard as d
     from research.marketdata.dashboard import table_rows
     clock = [100.0]
-    monkeypatch.setattr(d.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(dashboard.time, "monotonic", lambda: clock[0])
+    _resize(monkeypatch, 111, 30)
     out = io.StringIO()
     keys = Keys()
-    dash = TerminalDashboard(None, stream=out, key_source=keys, size=lambda: (111, 30))
+    dash = TerminalDashboard(None, stream=out, key_source=keys)
     s = snap(coins=_coins(100))
     page = table_rows(30)
 
@@ -290,16 +303,15 @@ def test_driver_scrolls_on_keys_and_redraws_at_once(monkeypatch):
 
 
 def test_driver_builds_the_snapshot_only_when_it_draws(monkeypatch):
-    import research.marketdata.dashboard as d
     clock = [100.0]
-    monkeypatch.setattr(d.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(dashboard.time, "monotonic", lambda: clock[0])
     built = []
 
     def source():
         built.append(1)
         return snap()
 
-    dash = TerminalDashboard(None, stream=io.StringIO(), key_source=Keys(), size=lambda: (110, 40))
+    dash = TerminalDashboard(None, stream=io.StringIO(), key_source=Keys())
     dash.tick(source)
     dash.tick(source)
     dash.tick(source)
@@ -311,8 +323,8 @@ def test_driver_builds_the_snapshot_only_when_it_draws(monkeypatch):
 
 
 def test_non_usdc_coins_show_their_stablecoin_and_a_usdc_converted_mid():
-    from research.marketdata.stablecoins import QuoteInfo
-    quotes = QuoteInfo({"BTC": "USDC", "flx:GOLD": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
+    from research.marketdata.stablecoins import StableMap
+    quotes = StableMap({"": "USDC", "flx": "USDH"}, {"USDH": "@230"})
     coins = [
         CoinSnapshot("BTC", 100 * PX, 102 * PX, 1, 0, 4_600_000),
         CoinSnapshot("flx:GOLD", 2000 * PX, 2002 * PX, 1, 0, 4_600_000),
@@ -334,15 +346,15 @@ def test_non_usdc_coins_show_their_stablecoin_and_a_usdc_converted_mid():
 
 
 def test_all_usdc_runs_keep_the_narrow_table():
-    from research.marketdata.stablecoins import QuoteInfo
+    from research.marketdata.stablecoins import StableMap
     lines = plain(render(snap(), Extras(), width=110, color=False,
-                         quotes=QuoteInfo({"BTC": "USDC", "para:CRWD": "USDC"}, {})))
+                         quotes=StableMap({"": "USDC", "para": "USDC"}, {})))
     assert not any("mid USDC" in line for line in lines)
 
 
 def test_stablecoin_pairs_are_always_listed_last():
-    from research.marketdata.stablecoins import QuoteInfo
-    quotes = QuoteInfo({"A": "USDC", "flx:B": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
+    from research.marketdata.stablecoins import StableMap
+    quotes = StableMap({"": "USDC", "flx": "USDH"}, {"USDH": "@230"})
     coins = [CoinSnapshot(n, None, None, 0, 0, None) for n in ("@230", "A", "flx:B")]
     lines = plain(render(snap(coins=coins), Extras(), width=160, color=False, quotes=quotes))
     order = [name for line in lines for name in ("USDH/USDC", "flx:B", " A ") if name in line]
@@ -368,7 +380,7 @@ def test_screen_helpers_are_the_one_definition_of_entering_leaving_and_painting(
     from research.marketdata.dashboard import ENTER_SCREEN, LEAVE_SCREEN, paint
     assert paint(["a", "b"]) == "\x1b[H" + "a\x1b[K\nb\x1b[K\x1b[J"
     out = io.StringIO()
-    dash = TerminalDashboard(None, stream=out, key_source=Keys(), size=lambda: (110, 40))
+    dash = TerminalDashboard(None, stream=out, key_source=Keys())
     dash.tick(lambda: snap())
     dash.close()
     assert out.getvalue().startswith(ENTER_SCREEN) and out.getvalue().endswith(LEAVE_SCREEN)

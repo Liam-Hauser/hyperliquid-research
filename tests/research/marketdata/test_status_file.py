@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 from dataclasses import replace
 from unittest.mock import patch
@@ -12,7 +13,7 @@ import pytest
 from _fakes import PX, QUOTES, big_snap, make_collector, make_snap
 
 from research.cli import main
-from research.marketdata import status_file, viewer_cli
+from research.marketdata import dashboard, status_file, viewer_cli
 from research.marketdata.dashboard import EventBuffer, RemoteFrame, TerminalDashboard, render
 from research.marketdata.parsers import BboRecord
 from research.marketdata.stablecoins import NO_QUOTES
@@ -46,10 +47,11 @@ def test_round_trip_is_exact_through_real_json():
     snap = make_snap(3, disk_stop_gb=25.0, ctx_rows=42)
     doc = json.loads(json.dumps(snapshot_to_json(snap, quotes_to_json(QUOTES))))
     assert through_json(snap, QUOTES) == (snap, QUOTES, Extras())
-    assert doc["version"] == 2
+    assert doc["version"] == 3
     assert doc["coins"][0] == ["BTC", 73748 * PX, 73749 * PX, 5_000, 400, 4_599_500]   # the whole row
     assert "channels" not in doc and "coins_requested" not in doc
-    assert doc["quotes"]["stable_of"] == {"xyz:NVDA": "USDH"}          # USDC coins are not written
+    assert doc["quotes"] == {"dex_stable": {"": "USDC", "xyz": "USDH"}, "pair_of": {"USDH": "@230"}}
+    assert doc["writer"]["queued"] == 12 and doc["writer"]["written"]["bbo"] == 1_204_331
     back = through_json(snap, QUOTES)[0]
     assert back.coins[1].bid_px is None and back.coins[2].ask_px is None and back.coins[1].last_msg_ms is None
     assert (back.malformed, back.disk_free_gb, back.disk_stop_gb, back.ctx_rows) == (7, 123.456, 25.0, 42)
@@ -63,8 +65,9 @@ def test_round_trip_without_quotes_and_with_defaults():
 
 
 @pytest.mark.parametrize("doc", [
-    {}, {"version": 1}, {"version": 2}, None, [], "x",
-    good_doc(version=1), good_doc(coins="x"), good_doc(coins=[[1]]), good_doc(quotes=None),
+    {}, {"version": 2}, {"version": 3}, None, [], "x",
+    good_doc(version=2), good_doc(writer=None), good_doc(writer={"x": 1}),
+    good_doc(coins="x"), good_doc(coins=[[1]]), good_doc(quotes=None),
     good_doc(events=[[1]]), good_doc(errors=float("inf")), good_doc(events=[["t", float("inf"), "m"]]),
 ])
 def test_parse_status_raises_only_value_error(doc):
@@ -89,10 +92,17 @@ def test_an_older_collectors_file_is_called_a_version_mismatch_not_garbage():
 
 # -- writer ----------------------------------------------------------------------------------------
 
+@pytest.fixture
+def every_tick(monkeypatch):
+    """Every ``maybe_write`` is due: no write period, and no stretching for its cost."""
+    monkeypatch.setattr(status_file, "WRITE_EVERY_S", 0.0)
+    monkeypatch.setattr(status_file, "MAX_STRETCH_S", 0.0)
+
+
 def test_writer_writes_at_most_every_every_s_and_builds_the_snapshot_only_when_due(tmp_path, monkeypatch):
     path = tmp_path / "status.json"
     monkeypatch.setattr(status_file, "now_ms", lambda: 42)
-    w = StatusFileWriter(path, every_s=2.0, quotes=QUOTES)
+    w = StatusFileWriter(path, quotes=QUOTES)
     built = []
 
     def fn():
@@ -124,9 +134,9 @@ def test_writer_adds_process_numbers_and_events(tmp_path):
         (logging.WARNING, "disk is slow"), (logging.ERROR, "write failed")]
 
 
-def test_a_reader_looping_during_40_writes_always_sees_valid_json(tmp_path):
+def test_a_reader_looping_during_40_writes_always_sees_valid_json(tmp_path, every_tick):
     path = tmp_path / "status.json"
-    w = StatusFileWriter(path, every_s=0.0)
+    w = StatusFileWriter(path)
     snap = big_snap(50)
     w.maybe_write(lambda: snap, 0.0)          # the file exists from the start
     w.flush()
@@ -160,10 +170,10 @@ def test_a_reader_looping_during_40_writes_always_sees_valid_json(tmp_path):
     assert parse_status(read_status_file(path))[0] == snap
 
 
-def test_write_error_is_logged_once_and_never_raised(tmp_path, caplog):
+def test_write_error_is_logged_once_and_never_raised(tmp_path, caplog, every_tick):
     blocker = tmp_path / "blocker"
     blocker.write_text("a file, so the parent directory cannot be created")
-    w = StatusFileWriter(blocker / "sub" / "status.json", every_s=0.0)
+    w = StatusFileWriter(blocker / "sub" / "status.json")
     with caplog.at_level(logging.WARNING):
         results = [w.maybe_write(make_snap, float(i)) for i in range(5)]   # never raises
         assert w.flush()
@@ -172,8 +182,8 @@ def test_write_error_is_logged_once_and_never_raised(tmp_path, caplog):
     assert len(warnings) == 1
 
 
-def test_a_failing_snapshot_function_is_logged_once_and_never_raised(tmp_path, caplog):
-    w = StatusFileWriter(tmp_path / "s.json", every_s=0.0)
+def test_a_failing_snapshot_function_is_logged_once_and_never_raised(tmp_path, caplog, every_tick):
+    w = StatusFileWriter(tmp_path / "s.json")
 
     def boom():
         raise RuntimeError("snapshot bug")
@@ -182,7 +192,7 @@ def test_a_failing_snapshot_function_is_logged_once_and_never_raised(tmp_path, c
     assert len([r for r in caplog.records if "status file" in r.getMessage()]) == 1
 
 
-def test_replace_retries_when_a_reader_holds_the_file_then_gives_up(tmp_path, caplog, monkeypatch):
+def test_replace_retries_when_a_reader_holds_the_file_then_gives_up(tmp_path, caplog, monkeypatch, every_tick):
     real_replace, calls = os.replace, []
 
     def flaky(src, dst):
@@ -192,7 +202,7 @@ def test_replace_retries_when_a_reader_holds_the_file_then_gives_up(tmp_path, ca
         real_replace(src, dst)
     sleeps = []
     monkeypatch.setattr(status_file.time, "sleep", sleeps.append)
-    w = StatusFileWriter(tmp_path / "s.json", every_s=0.0)
+    w = StatusFileWriter(tmp_path / "s.json")
     with patch("research.marketdata.status_file.os.replace", flaky):
         assert w.maybe_write(make_snap, 0.0) is True
         assert w.flush()
@@ -226,14 +236,14 @@ def real_collector(n):
 
 def test_writing_300_coins_round_trips(tmp_path):
     collector = real_collector(300)
-    w = StatusFileWriter(tmp_path / "status.json", every_s=0.0, quotes=QUOTES)
+    w = StatusFileWriter(tmp_path / "status.json", quotes=QUOTES)
     assert w.maybe_write(collector.snapshot, 0.0)
     w.close()
     assert parse_status(read_status_file(tmp_path / "status.json"))[0].coins == collector.snapshot().coins
 
 
 def test_the_write_period_stretches_so_a_costly_write_stays_within_the_cpu_budget(tmp_path):
-    w = StatusFileWriter(tmp_path / "s.json", every_s=2.0)
+    w = StatusFileWriter(tmp_path / "s.json")
     assert w.maybe_write(make_snap, 0.0)
     w.flush()
     w._cost_s = 0.004                       # a 300-coin write on a slow disk: 4 ms = 0.2 % of 2 s
@@ -245,10 +255,6 @@ def test_the_write_period_stretches_so_a_costly_write_stays_within_the_cpu_budge
     w.maybe_write(make_snap, 100.0)
     assert not w.maybe_write(make_snap, 104.9) and w.maybe_write(make_snap, 105.0)
     w.close()
-    plain_writer = StatusFileWriter(tmp_path / "t.json", every_s=0.0)   # every_s=0: no budget logic
-    plain_writer._cost_s = 10.0
-    assert plain_writer.maybe_write(make_snap, 0.0) and plain_writer.maybe_write(make_snap, 0.0)
-    plain_writer.close()
 
 
 def test_close_writes_the_pending_document_and_stops_the_thread(tmp_path):
@@ -310,10 +316,10 @@ def test_a_failing_status_writer_never_stops_collection_and_is_dropped(caplog):
     assert len([r for r in caplog.records if "status file" in r.getMessage()]) == 1
 
 
-def test_collector_writes_a_real_status_file_without_any_dashboard(tmp_path):
+def test_collector_writes_a_real_status_file_without_any_dashboard(tmp_path, every_tick):
     path = tmp_path / "status.json"
     collector, *_ = make_collector([lambda ws: ws.connect(1_000)], duration_s=0.2,
-                                   status_writer=StatusFileWriter(path, every_s=0.0))
+                                   status_writer=StatusFileWriter(path))
     collector.run()
     collector._status_writer.close()
     snap, quotes, _ = parse_status(read_status_file(path))
@@ -360,8 +366,34 @@ class Tty(io.StringIO):
         return True
 
 
-def run_tty(source, keys, *, ticks_before_keys=2):
-    """Drive run_watch on a fake terminal: ``keys`` are fed one per key poll after some ticks."""
+@pytest.fixture(autouse=True)
+def _screen_size(monkeypatch):
+    monkeypatch.setattr(dashboard, "terminal_size", lambda: (120, 40))
+
+
+def set_clock(monkeypatch, now_s):
+    """The time by which ``watch`` ages the status file."""
+    monkeypatch.setattr(viewer_cli, "now_ms", lambda: int(now_s * 1000))
+
+
+def watch_args(status_file):
+    return type("A", (), {"status_file": str(status_file)})()
+
+
+def watch_tty(monkeypatch, path, key_source, sleep=lambda s: None):
+    """``run_watch`` on a fake terminal; returns (exit code, what was drawn)."""
+    out = Tty()
+    with monkeypatch.context() as m:
+        m.setattr(sys, "stdout", out)
+        m.setattr(viewer_cli, "dashboard_supported", lambda stream: True)
+        m.setattr(viewer_cli, "read_key", key_source)
+        m.setattr(viewer_cli, "sleep", sleep)
+        code = run_watch(watch_args(path))
+    return code, out.getvalue()
+
+
+def run_tty(monkeypatch, path, keys, *, ticks_before_keys=2):
+    """``watch_tty`` with ``keys`` fed one per key poll after some ticks."""
     pending = list(keys)
     polls = {"n": 0}
 
@@ -370,19 +402,15 @@ def run_tty(source, keys, *, ticks_before_keys=2):
         if polls["n"] > ticks_before_keys and pending:
             return pending.pop(0)
         return None
-    out = Tty()
-    with patch.object(viewer_cli, "dashboard_supported", return_value=True):
-        code = run_watch(type("A", (), {"status_file": "unused"})(), stream=out, key_source=key_source,
-                         size=lambda: (120, 40), source=source, sleep=lambda s: None)
-    return code, out.getvalue()
+    return watch_tty(monkeypatch, path, key_source)
 
 
-def test_watch_renders_the_coin_table_and_the_collectors_own_numbers(tmp_path):
+def test_watch_renders_the_coin_table_and_the_collectors_own_numbers(tmp_path, monkeypatch):
     path = tmp_path / "status.json"
     now_ms = 4_600_000 + 3_000
     write_fixture(path, written_at_ms=now_ms, events=[("12:00:01", logging.WARNING, "db retry")], errors=2)
-    source = StatusWatcher(path, clock=lambda: now_ms / 1000 + 1)
-    code, out = run_tty(source, ["q"])
+    set_clock(monkeypatch, now_ms / 1000 + 1)
+    code, out = run_tty(monkeypatch, path, ["q"])
     text = plain(out)
     assert code == 0
     assert " BTC " in text and "73748" in text and "USDH/USDC" in text and "xyz:NVDA" in text
@@ -392,20 +420,20 @@ def test_watch_renders_the_coin_table_and_the_collectors_own_numbers(tmp_path):
     assert "\x1b[?1049h" in out and out.rstrip().endswith("\x1b[?1049l")   # alt screen entered and restored
 
 
-def test_watch_shows_stale_in_red_with_the_age_when_the_file_is_over_10_seconds_old(tmp_path):
+def test_watch_shows_stale_in_red_with_the_age_when_the_file_is_over_10_seconds_old(tmp_path, monkeypatch):
     path = tmp_path / "status.json"
     write_fixture(path, written_at_ms=1_000_000)
-    source = StatusWatcher(path, clock=lambda: 1_000.0 + 30)
-    code, out = run_tty(source, ["q"])
+    set_clock(monkeypatch, 1_000.0 + 30)
+    code, out = run_tty(monkeypatch, path, ["q"])
     assert code == 0 and "STALE 30s" in plain(out) and " BTC " in plain(out)
     assert "[31;1m hl collector | run 12 | STALE 30s " in out      # red title
-    fresh = StatusWatcher(path, clock=lambda: 1_000.0 + 9)
-    assert "STALE" not in plain(run_tty(fresh, ["q"])[1])
+    set_clock(monkeypatch, 1_000.0 + 9)
+    assert "STALE" not in plain(run_tty(monkeypatch, path, ["q"])[1])
 
 
-def test_watch_without_a_status_file_says_so_and_keeps_polling(tmp_path):
+def test_watch_without_a_status_file_says_so_and_keeps_polling(tmp_path, monkeypatch):
     path = tmp_path / "later.json"
-    source = StatusWatcher(path, clock=lambda: 1_000.0)
+    set_clock(monkeypatch, 1_000.0)
     pending = ["q"]
     polls = {"n": 0}
 
@@ -416,46 +444,44 @@ def test_watch_without_a_status_file_says_so_and_keeps_polling(tmp_path):
         if polls["n"] > 8:
             return pending.pop(0) if pending else None
         return "j" if polls["n"] % 2 else None               # a scroll key per tick redraws at once
-    out = Tty()
-    with patch.object(viewer_cli, "dashboard_supported", return_value=True):
-        run_watch(type("A", (), {"status_file": str(path)})(), stream=out, key_source=key_source,
-                  size=lambda: (120, 40), source=source, sleep=lambda s: None)
-    text = plain(out.getvalue())
+    text = plain(watch_tty(monkeypatch, path, key_source)[1])
     assert "no status file yet" in text                      # shown first, without crashing
     assert " BTC " in text                                   # then picked up the file
     assert text.index("no status file yet") < text.index(" BTC ")
 
 
-def test_watch_keeps_the_last_frame_when_a_read_hits_a_partial_file(tmp_path):
+def test_watch_keeps_the_last_frame_when_a_read_hits_a_partial_file(tmp_path, monkeypatch):
     path = tmp_path / "status.json"
     write_fixture(path, written_at_ms=1_000_000)
-    clock = {"t": 1_001.0}
-    source = StatusWatcher(path, clock=lambda: clock["t"])
+    set_clock(monkeypatch, 1_001.0)
+    source = StatusWatcher(path)
     assert isinstance(source(), RemoteFrame)
     path.write_text('{"version": 1, "coins": [[')            # mid-write garbage (e.g. a non-atomic copy)
     frame = source()
     assert isinstance(frame, RemoteFrame) and frame.age_s == pytest.approx(1.0)   # last good frame, still fresh
-    clock["t"] += 20
+    set_clock(monkeypatch, 1_021.0)
     assert source().age_s == pytest.approx(21.0)             # age keeps growing: visibly STALE
     path.write_text("not json at all")
     assert isinstance(StatusWatcher(path)(), str)            # never a good read: a message, no crash
 
 
-def test_watch_names_a_status_file_from_another_collector_version(tmp_path):
+def test_watch_names_a_status_file_from_another_collector_version(tmp_path, monkeypatch):
     path = tmp_path / "status.json"
     doc = snapshot_to_json(make_snap(3), quotes_to_json(QUOTES))
     path.write_text(json.dumps({**doc, "version": 1, "written_at": 1_000_000}))
-    message = StatusWatcher(path, clock=lambda: 1_000.0)()
+    set_clock(monkeypatch, 1_000.0)
+    message = StatusWatcher(path)()
     assert isinstance(message, str)
     assert "status file version 1 is from a different collector version; waiting" in message
     path.write_text('{"hello": 1}')
     assert "not a collector status file; waiting" in StatusWatcher(path)()
 
 
-def test_watch_parses_again_only_after_the_file_changed(tmp_path):
+def test_watch_parses_again_only_after_the_file_changed(tmp_path, monkeypatch):
     path = tmp_path / "status.json"
     write_fixture(path, written_at_ms=1_000_000)
-    source = StatusWatcher(path, clock=lambda: 1_000.0)
+    set_clock(monkeypatch, 1_000.0)
+    source = StatusWatcher(path)
     parses, real = [], viewer_cli.parse_status
     with patch.object(viewer_cli, "parse_status", lambda doc: parses.append(1) or real(doc)):
         first = source()
@@ -466,30 +492,27 @@ def test_watch_parses_again_only_after_the_file_changed(tmp_path):
         assert source().snap is not first.snap and len(parses) == 2
 
 
-def test_watch_shows_a_file_without_a_valid_write_time_as_stale(tmp_path):
+def test_watch_shows_a_file_without_a_valid_write_time_as_stale(tmp_path, monkeypatch):
     path = tmp_path / "status.json"
     write_fixture(path, written_at_ms=float("nan"))
-    code, out = run_tty(StatusWatcher(path, clock=lambda: 1_000.0), ["q"])
+    set_clock(monkeypatch, 1_000.0)
+    code, out = run_tty(monkeypatch, path, ["q"])
     text = plain(out)
     assert code == 0 and "STALE" in text and "RUNNING" not in text and " BTC " in text
 
 
-def test_q_escape_and_ctrl_c_quit_and_restore_the_terminal(tmp_path):
+def test_q_escape_and_ctrl_c_quit_and_restore_the_terminal(tmp_path, monkeypatch):
     path = tmp_path / "status.json"
     write_fixture(path, written_at_ms=1_000_000)
+    set_clock(monkeypatch, 1_000.0)
     for key in ("q", "\x1b", "\x03"):
-        source = StatusWatcher(path, clock=lambda: 1_000.0)
-        code, out = run_tty(source, [key])
+        code, out = run_tty(monkeypatch, path, [key])
         assert code == 0 and out.rstrip().endswith("\x1b[?1049l"), key
 
     def interrupt():
         raise KeyboardInterrupt
-    out = Tty()
-    with patch.object(viewer_cli, "dashboard_supported", return_value=True):
-        code = run_watch(type("A", (), {"status_file": "x"})(), stream=out, key_source=lambda: None,
-                         size=lambda: (120, 40), source=StatusWatcher(path, clock=lambda: 1_000.0),
-                         sleep=lambda s: interrupt())
-    assert code == 0 and out.getvalue().rstrip().endswith("\x1b[?1049l")
+    code, out = watch_tty(monkeypatch, path, lambda: None, sleep=lambda s: interrupt())
+    assert code == 0 and out.rstrip().endswith("\x1b[?1049l")
 
 
 def test_the_i_key_opens_the_overview_in_watch_and_q_still_quits(tmp_path, monkeypatch):
@@ -504,8 +527,9 @@ def test_the_i_key_opens_the_overview_in_watch_and_q_still_quits(tmp_path, monke
         def load(**_kw):
             raise RuntimeError("stop here")
         return load
+    set_clock(monkeypatch, 1_000.0)
     with patch.object(viewer_cli, "make_loader", fake_make_loader):
-        code, out = run_tty(StatusWatcher(path, clock=lambda: 1_000.0), ["i", None, "q"], ticks_before_keys=1)
+        code, out = run_tty(monkeypatch, path, ["i", None, "q"], ticks_before_keys=1)
     assert code == 0 and out.rstrip().endswith("[?1049l")
     assert urls == ["postgresql://u:p@localhost/hl_general"]
 
@@ -513,32 +537,30 @@ def test_the_i_key_opens_the_overview_in_watch_and_q_still_quits(tmp_path, monke
 def test_watch_not_on_a_terminal_prints_one_plain_frame_and_exits(tmp_path, capsys):
     path = tmp_path / "status.json"
     write_fixture(path, written_at_ms=1_000_000, snap=make_snap(3))
-    out = io.StringIO()
-    code = run_watch(type("A", (), {"status_file": str(path)})(), stream=out)
-    text = out.getvalue()
+    code = run_watch(watch_args(path))
+    text = capsys.readouterr().out
     assert code == 0 and "\x1b" not in text
     assert " BTC " in text and "USDH/USDC" in text and "cpu 37.5%" in text
     assert text.count("hl collector") == 1 and "STALE" in text    # the fixture is long dead
-    out = io.StringIO()
-    assert run_watch(type("A", (), {"status_file": str(tmp_path / "none.json")})(), stream=out) == 1
-    assert "no status file yet" in out.getvalue()
+    assert run_watch(watch_args(tmp_path / "none.json")) == 1
+    assert "no status file yet" in capsys.readouterr().out
 
 
-def test_watch_plain_output_converts_to_usdc_with_the_quotes_the_collector_wrote(tmp_path):
+def test_watch_plain_output_converts_to_usdc_with_the_quotes_the_collector_wrote(tmp_path, capsys):
     path = tmp_path / "status.json"
     coins = [CoinSnapshot("BTC", 100 * PX, 102 * PX, 11, 1, 4_599_500),
              CoinSnapshot("xyz:NVDA", 230 * PX, 232 * PX, 12, 2, 4_599_500),
              CoinSnapshot("@230", 99 * PX // 100, 101 * PX // 100, 13, 3, 4_599_500)]   # USDH/USDC mid 1.0
-    writer = StatusFileWriter(path, every_s=0.0, quotes=QUOTES)
+    writer = StatusFileWriter(path, quotes=QUOTES)
     writer.maybe_write(lambda: make_snap(0, coins=coins), 0.0)
     writer.close()
-    out = io.StringIO()
-    assert run_watch(type("A", (), {"status_file": str(path)})(), stream=out) == 0
-    lines = out.getvalue().splitlines()
+    assert run_watch(watch_args(path)) == 0
+    text = capsys.readouterr().out
+    lines = text.splitlines()
     assert "stable" in next(line for line in lines if "mid USDC" in line)
     nvda = next(line for line in lines if "xyz:NVDA" in line).split()
     assert "USDH" in nvda and nvda.count("231") == 2                  # mid, and mid in USDC (pair at 1.0)
-    assert "USDH/USDC" in out.getvalue() and "@230" not in out.getvalue()
+    assert "USDH/USDC" in text and "@230" not in text
 
 
 def test_watch_main_exits_1_without_a_file(tmp_path, capsys):
@@ -567,7 +589,7 @@ def test_render_stale_title_and_remote_hints():
 
 def test_remote_frame_uses_the_collectors_numbers_not_the_local_process():
     out = Tty()
-    dash = TerminalDashboard(None, stream=out, key_source=lambda: None, size=lambda: (120, 40))
+    dash = TerminalDashboard(None, stream=out, key_source=lambda: None)
     frame = RemoteFrame(make_snap(3), QUOTES, Extras(55.5, 999.0, (("01:02:03", logging.ERROR, "boom"),), 3), 1.0)
     with patch("research.marketdata.dashboard.rss_mb", return_value=1.0):
         dash.tick(lambda: frame)
@@ -577,10 +599,10 @@ def test_remote_frame_uses_the_collectors_numbers_not_the_local_process():
     assert "mem 1 MB" not in text and "USDH/USDC" in text         # quotes come from the frame
 
 
-def test_remote_rates_use_the_collectors_clock():
+def test_remote_rates_use_the_collectors_clock(monkeypatch):
+    monkeypatch.setattr(dashboard, "REDRAW_INTERVAL_S", 0)
     out = Tty()
-    dash = TerminalDashboard(None, stream=out, key_source=lambda: None, size=lambda: (120, 40),
-                             redraw_interval_s=0)
+    dash = TerminalDashboard(None, stream=out, key_source=lambda: None)
     first = make_snap(1)
     later = make_snap(1, now_ms=first.now_ms + 2_000, coins=[replace(first.coins[0], bbo_count=5_040)])
     dash.tick(lambda: RemoteFrame(first, NO_QUOTES, Extras(), 1.0))
@@ -591,9 +613,10 @@ def test_remote_rates_use_the_collectors_clock():
     dash.close()
 
 
-def test_dashboard_draws_a_message_source():
+def test_dashboard_draws_a_message_source(monkeypatch):
+    monkeypatch.setattr(dashboard, "terminal_size", lambda: (80, 24))
     out = Tty()
-    dash = TerminalDashboard(None, stream=out, key_source=lambda: None, size=lambda: (80, 24))
+    dash = TerminalDashboard(None, stream=out, key_source=lambda: None)
     dash.tick(lambda: "no status file yet (logs/status.json)")
     dash.close()
     assert "no status file yet" in plain(out.getvalue())

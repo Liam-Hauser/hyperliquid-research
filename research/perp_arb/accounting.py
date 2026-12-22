@@ -179,14 +179,6 @@ def hourly_frame(market: MarketArrays, hourly: dict[str, np.ndarray]) -> pd.Data
     return pd.DataFrame({"time": market.times, "coin": market.coin, **hourly}, columns=HOURLY_COLUMNS)
 
 
-def hourly_pnl(frame: pd.DataFrame, held: np.ndarray, fee_per_fill: float, *, marks: str = "premium",
-               borrow_8h: float = 0.0, short_spot_earns_r: bool = False) -> pd.DataFrame:
-    """hourly_arrays of one coin's frame as a HOURLY_COLUMNS frame (ValueError as market_arrays and hourly_arrays)."""
-    market = market_arrays(frame, marks)
-    return hourly_frame(market, hourly_arrays(market, held, fee_per_fill, borrow_8h=borrow_8h,
-                                              short_spot_earns_r=short_spot_earns_r))
-
-
 def trade_arrays(hourly: dict[str, np.ndarray], time_ms: np.ndarray) -> dict[str, np.ndarray]:
     """Trades of one coin as arrays, one entry per trade in time order (hourly: hourly_arrays, time_ms: its rows).
     Row h's funding, rate, borrow and opening fill go to the trade held at h; its convergence and closing fill go to
@@ -249,12 +241,3 @@ def trades_frame(times: pd.DatetimeIndex, coin: str, trades: dict[str, np.ndarra
         "exit_time": times[trades["last_row"]].where(~trades["open_at_end"]),      # NaT for an open trade
         **{name: trades[name] for name in ("hours", *COMPONENTS, "total", "open_at_end", "closed_at_gap")},
     }, columns=TRADE_COLUMNS)
-
-
-def trades_from_hourly(hourly: pd.DataFrame) -> pd.DataFrame:
-    """trade_arrays of a one-coin HOURLY_COLUMNS frame, as a TRADE_COLUMNS frame (ValueError for several coins)."""
-    if hourly["coin"].nunique() != 1:
-        raise ValueError("trades_from_hourly takes one coin's frame")
-    times = pd.DatetimeIndex(hourly["time"])
-    arrays = {name: hourly[name].to_numpy() for name in ("held", "gap", *COMPONENTS)}
-    return trades_frame(times, str(hourly["coin"].iloc[0]), trade_arrays(arrays, times.as_unit("ms").asi8))

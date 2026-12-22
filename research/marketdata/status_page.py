@@ -21,9 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from research.marketdata.stablecoins import QuoteInfo
+from research.marketdata.stablecoins import StableMap
 from research.marketdata.status_file import (
-    DEFAULT_PATH,
     CollectorSnapshot,
     Extras,
     parse_status,
@@ -134,7 +133,7 @@ def _state_detail(snap: CollectorSnapshot, label: str, age_s: float | None) -> s
     return "waiting for the websocket" if label == "STARTING" else ""
 
 
-def render_status_html(snap: CollectorSnapshot, quotes: QuoteInfo, extras: Extras, age_s: float | None,
+def render_status_html(snap: CollectorSnapshot, quotes: StableMap, extras: Extras, age_s: float | None,
                        rates: dict[str, float]) -> str:
     """The whole page for one parsed status document whose age is ``age_s`` (None: the write time is
     unknown, shown as STALE). ``rates``: bbo/s per coin ("-" for a coin without one yet). Pure: no
@@ -159,10 +158,8 @@ def render_status_html(snap: CollectorSnapshot, quotes: QuoteInfo, extras: Extra
         conn = _card("websocket", f"DOWN for {_e(fmt_duration(now_s - snap.down_since_ms / 1000))}", "r")
     else:
         conn = _card("websocket", "connecting", "y")
-    w = snap.writer
-    written = w.get("written", {})
-    db_text, db_level = db_state(w)
-    queued = int(w.get("queued", 0))
+    written, queued = snap.writer.written, snap.writer.queued
+    db_text, db_level = db_state(snap.writer)
     n_err = extras.errors
     cards = [
         conn,
@@ -170,7 +167,7 @@ def render_status_html(snap: CollectorSnapshot, quotes: QuoteInfo, extras: Extra
               f"{snap.reconnects} / {snap.outages} (total {_e(fmt_duration(snap.outage_ms / 1000))})",
               "y" if snap.outages else ""),
         _card("database", _e(db_text), db_level),
-        _card("rows written", f"{int(written.get('bbo', 0)):,} bbo<br>{int(written.get('trades', 0)):,} trades"),
+        _card("rows written", f"{written.get('bbo', 0):,} bbo<br>{written.get('trades', 0):,} trades"),
         _card("queue", f"{queued:,}", queue_level(queued)),
         _card("errors", f"{n_err} errors &middot; {outage_count(snap)} outages", "r" if n_err else ""),
         _card("collector cpu / mem",
@@ -202,7 +199,7 @@ def render_status_html(snap: CollectorSnapshot, quotes: QuoteInfo, extras: Extra
     return _page("".join(out), f"hl collector {label}")
 
 
-def _coin_table(snap: CollectorSnapshot, quotes: QuoteInfo, rates: dict[str, float]) -> str:
+def _coin_table(snap: CollectorSnapshot, quotes: StableMap, rates: dict[str, float]) -> str:
     convert = bool(quotes.pair_of)
     head = ["coin"] + (["stable"] if convert else []) + ["bid", "ask", "spread bp", "mid"]
     head += ["mid USDC"] if convert else []
@@ -286,7 +283,7 @@ class _StatusServerV6(_StatusServer):
     address_family = socket.AF_INET6
 
 
-def make_server(host: str, port: int, status_file: str | os.PathLike = DEFAULT_PATH) -> _StatusServer:
+def make_server(host: str, port: int, status_file: str | os.PathLike) -> _StatusServer:
     """A bound (not yet serving) server. Raises ValueError, before creating any socket, if ``host``
     is not allowed. ``localhost`` binds 127.0.0.1 explicitly (no name resolution)."""
     if not allowed_bind(host):

@@ -10,6 +10,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+LOG_DIR = Path("logs")     # where `collect` writes its logs and each run's own selection file
 HEADER = ["coin", "universe", "day_volume_usd", "selected_at_utc"]
 
 

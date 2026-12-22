@@ -11,6 +11,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
+from research.marketdata import writer as writer_module
+
 load_dotenv()
 
 DB_URL = "postgresql://u:p@localhost:5432/hl_general"   # CLI tests only: never connected to
@@ -104,12 +106,21 @@ def md_session(md_session_factory):
     session.close()
 
 
+@pytest.fixture
+def patch_writer(monkeypatch):
+    """``patch_writer(MAX_BATCH_ROWS=5, sleep=...)``: replace the writer module's tuning constants or sleep."""
+    def patch(**names):
+        for name, value in names.items():
+            monkeypatch.setattr(writer_module, name, value)
+    return patch
+
+
 @pytest.fixture(autouse=True)
 def _all_usdc(monkeypatch):
     """CLI tests: every coin is USDC-priced unless a test overrides it (no API calls)."""
-    from research.marketdata.stablecoins import QuoteInfo
+    from research.marketdata.stablecoins import StableMap
     monkeypatch.setattr("research.marketdata.collect_cli.resolve_quotes",
-                        lambda client, coins: QuoteInfo(dict.fromkeys(coins, "USDC"), {}))
+                        lambda client, coins: StableMap({"": "USDC"}, {}))
 
 
 @pytest.fixture

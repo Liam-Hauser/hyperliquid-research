@@ -265,6 +265,7 @@ Read these before estimating anything:
 ### Logs
 
 `logs/` (git-ignored) holds one `collect_<UTC start>.log` per run, a file per UTC day (30 days kept), `logs/status.json`,
+`selection_<stamp>.csv` for a run whose coins were picked by volume (the coins and their volumes; `export` reads it),
 and, only when something went wrong, `unwritten_<stamp>.jsonl` (rows the database could not take; empty is the normal state)
 and `quarantine_<stamp>.jsonl` (rows it rejected as malformed: fix the cause before reloading). Reload an unwritten file
 once the database is reachable (it inserts with `ON CONFLICT DO NOTHING` and returns the number inserted):

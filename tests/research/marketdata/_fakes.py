@@ -9,12 +9,16 @@ import json
 import threading
 import time
 from typing import Any
+from unittest.mock import patch
 
 import websocket
 
-from research.marketdata.collector import CoinSnapshot, CollectorSnapshot, MarketDataCollector
+from research.marketdata import collector as collector_module
+from research.marketdata import ws_client
 from research.marketdata.schema import Asset
-from research.marketdata.stablecoins import QuoteInfo
+from research.marketdata.stablecoins import StableMap
+from research.marketdata.status_file import CoinSnapshot, CollectorSnapshot
+from research.marketdata.writer import WriterStats
 from research.marketdata.ws_client import DisconnectInfo, HyperliquidWsClient
 
 COIN_IDS = {"BTC": 11, "ETH": 22, "kPEPE": 33, "xyz:BIRD": 44, "ÉTH": 55}
@@ -138,7 +142,7 @@ class FakeWriter:
         written: dict[str, int] = {}
         for table, _ in list(self.rows):
             written[table.name] = written.get(table.name, 0) + 1
-        return {"queued": 0, "written": written, "failed_attempts": 0, "quarantined": 0, "alive": self.alive}
+        return WriterStats(written=written, alive=self.alive)
 
     def of(self, table):
         return [row for t, row in self.rows if t is table]
@@ -210,8 +214,8 @@ class ScriptedWs:
     def subscribe(self, channel, coin):
         self.subscriptions.append((channel, coin))
 
-    def subscribe_snapshot(self, channel, coin):
-        self.__dict__.setdefault("snapshots", []).append((channel, coin))
+    def subscribe_seed(self, channel, coin):
+        self.__dict__.setdefault("seeds", []).append((channel, coin))
 
     def unsubscribe_current(self, channel, coin):
         self.__dict__.setdefault("unsubscribed", []).append((channel, coin))
@@ -323,18 +327,34 @@ def default_sync(session, client, coins, now_ms):
     return {c: COIN_IDS[c] for c in coins}
 
 
-def real_ws_factory(sockets, **client_kw):
-    """ws_client_factory building the REAL HyperliquidWsClient over scripted sockets."""
+def real_ws_factory(monkeypatch, sockets):
+    """A stand-in for HyperliquidWsClient building the REAL HyperliquidWsClient over scripted sockets."""
     factory = sockets if isinstance(sockets, SocketFactory) else SocketFactory(sockets)
-    client_kw.setdefault("recv_poll_s", 0.01)
-    return lambda **kw: HyperliquidWsClient(socket_factory=factory, **client_kw, **kw)
+    monkeypatch.setattr(ws_client, "create_socket", factory)
+    monkeypatch.setattr(ws_client, "RECV_POLL_S", 0.01)
+    return HyperliquidWsClient
+
+
+def patch_run(collector, **names):
+    """Make ``collector.run()`` see these values for names of the collector module (restored when it returns)."""
+    real_run = collector.run
+
+    def run():
+        with patch.multiple(collector_module, **names):
+            return real_run()
+
+    collector.run = run
+    return collector
 
 
 def make_collector(script=(), *, ws_factory=None, coins=("BTC",), channels=("bbo", "trades"), tracker=None,
                    writer=None, asset_sync=default_sync, clock=None, session_factory=FakeSession,
-                   raise_after=None, raise_after_stop=None, **kwargs):
+                   raise_after=None, raise_after_stop=None, status_every_s=None, **kwargs):
     """A collector wired to fakes. Its websocket client plays ``script`` (a list of ``ws -> None``
     steps, see ScriptedWs) unless ``ws_factory(**callbacks)`` builds another one.
+
+    The fake tracker is in place from construction; the websocket client, ``clock`` and ``status_every_s`` only
+    while ``collector.run()`` runs.
 
     Returns ``(collector, ws, tracker, writer, clock)``; ``ws`` is the list of websocket clients the
     collector built (empty if the run never got that far)."""
@@ -350,11 +370,11 @@ def make_collector(script=(), *, ws_factory=None, coins=("BTC",), channels=("bbo
         return ws
 
     kwargs.setdefault("duration_s", 0.05)
-    collector = MarketDataCollector(
-        list(coins), list(channels), session_factory, object(),
-        ws_client_factory=build, tracker=tracker, writer=writer,
-        asset_sync=asset_sync, clock_ms=clock, **kwargs,
-    )
+    with patch.object(collector_module, "CollectionTracker", lambda session_factory: tracker):
+        collector = collector_module.MarketDataCollector(
+            list(coins), list(channels), session_factory, object(), writer=writer, asset_sync=asset_sync, **kwargs)
+    constants = {} if status_every_s is None else {"STATUS_EVERY_S": status_every_s}
+    patch_run(collector, HyperliquidWsClient=build, now_ms=clock, **constants)
     return collector, built, tracker, writer, clock
 
 
@@ -370,7 +390,7 @@ def run_with_safety(collector, timeout_s=10):
 
 # -- display snapshots --------------------------------------------------------------------------
 
-QUOTES = QuoteInfo({"BTC": "USDC", "xyz:NVDA": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
+QUOTES = StableMap({"": "USDC", "xyz": "USDH"}, {"USDH": "@230"})
 
 
 def make_snap(n_coins=2, **kw):
@@ -383,8 +403,7 @@ def make_snap(n_coins=2, **kw):
         run_id=12, now_ms=4_600_000, started_ms=1_000_000, elapsed_s=3_600.5, duration_s=86_400.0,
         connected=True, connected_since_ms=1_000_000, down_since_ms=None, reconnects=2, outages=1,
         outage_ms=1_800,
-        writer={"written": {"bbo": 1_204_331, "trades": 98_412}, "queued": 12, "quarantined": 0,
-                "failed_attempts": 1, "alive": True, "spilled": 0},
+        writer=WriterStats(queued=12, written={"bbo": 1_204_331, "trades": 98_412}, failed_attempts=1),
         dropped_unattributed=4, coins=coins, malformed=7, disk_free_gb=123.456)
     base.update(kw)
     return CollectorSnapshot(**base)

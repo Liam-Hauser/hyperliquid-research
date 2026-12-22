@@ -19,7 +19,9 @@ LISTEN_S = 15
 
 def test_btc_bbo_and_trades_parse_from_the_public_websocket():
     messages: list[dict] = []
-    client = HyperliquidWsClient(on_message=lambda msg, _recv_ms: messages.append(msg))
+    client = HyperliquidWsClient(
+        on_message=lambda msg, _recv_ms: messages.append(msg), on_connect=lambda _ms: None,
+        on_subscribed=lambda *_: None, on_disconnect=lambda _info: None)
     client.subscribe("bbo", "BTC")
     client.subscribe("trades", "BTC")
 

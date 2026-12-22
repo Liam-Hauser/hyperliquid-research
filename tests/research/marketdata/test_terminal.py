@@ -167,9 +167,9 @@ def test_a_stream_that_is_not_the_terminal_changes_nothing(pty_stdin):
 
 
 @unix_only
-def test_the_dashboard_reads_single_keys_until_it_is_closed(pty_stdin, monkeypatch):
+def test_the_dashboard_reads_single_keys_until_it_is_closed(pty_stdin):
     _, slave = pty_stdin
-    dash = TerminalDashboard(size=lambda: (110, 40))      # on the real sys.stdout
+    dash = TerminalDashboard()                            # on the real sys.stdout
     assert _line_mode(slave)                              # nothing changes before the first tick
     dash.tick(lambda: "waiting")
     assert not _line_mode(slave)

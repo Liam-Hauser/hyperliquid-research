@@ -12,11 +12,11 @@ import pytest
 from _fakes import PX, QUOTES, big_snap, make_snap
 
 from research.cli import build_arg_parser, main
-from research.marketdata import status_page
-from research.marketdata.collector import CoinSnapshot
-from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo
-from research.marketdata.status_file import parse_status, quotes_to_json, snapshot_to_json
+from research.marketdata import status_page, viewer_cli
+from research.marketdata.stablecoins import NO_QUOTES, StableMap
+from research.marketdata.status_file import CoinSnapshot, parse_status, quotes_to_json, snapshot_to_json
 from research.marketdata.status_page import allowed_bind, make_server, render_status_html
+from research.marketdata.viewer_cli import run_status_page
 
 
 def make_doc(snap=None, quotes=QUOTES, *, written_at_ms=None, events=(), errors=0):
@@ -121,11 +121,11 @@ def test_html_escapes_exchange_supplied_text():
     evil = '<script>alert(1)</script>&"\''
     snap = make_snap(1)
     snap = dataclasses.replace(snap, coins=[CoinSnapshot(evil, None, None, 0, 0, None)])
-    doc = make_doc(snap, QuoteInfo({}, {}, {evil: '<b>x</b>'}),
+    doc = make_doc(snap, StableMap({}, {'<b>x</b>': evil}),
                    events=[("12:00:00", 40, "<img src=x onerror=alert(1)>")])
     html = page_html(doc, 1.0)
     assert "<script>" not in html and "<img" not in html and "<b>x</b>" not in html
-    assert "&lt;b&gt;x&lt;/b&gt;" in html and "&lt;img" in html
+    assert "&lt;b&gt;x&lt;/b&gt;/USDC" in html and "&lt;img" in html
     # and without a label the raw name is escaped too
     doc = make_doc(snap, NO_QUOTES)
     assert "<script>" not in page_html(doc, 1.0)
@@ -377,7 +377,8 @@ class _StopRetrying(BaseException):
     pass
 
 
-def _sleeps_then_stop(n):
+def _sleeps_then_stop(monkeypatch, n):
+    """The retry loop's sleep only records; the ``n``-th call ends the loop. Returns the recorded seconds."""
     calls = []
 
     def sleep(seconds):
@@ -385,22 +386,21 @@ def _sleeps_then_stop(n):
         if len(calls) >= n:
             raise _StopRetrying()
 
-    return sleep, calls
+    monkeypatch.setattr(viewer_cli, "sleep", sleep)
+    return calls
 
 
-def test_cli_reports_a_port_in_use_and_keeps_retrying(tmp_path, capsys):
-    from research.marketdata.viewer_cli import run_status_page
-
+def test_cli_reports_a_port_in_use_and_keeps_retrying(tmp_path, capsys, monkeypatch):
     blocker = socket.socket()
     blocker.bind(("127.0.0.1", 0))
     blocker.listen()
     port = blocker.getsockname()[1]
     args = build_arg_parser().parse_args(
         ["status-page", "--port", str(port), "--status-file", str(tmp_path / "x.json")])
-    sleep, calls = _sleeps_then_stop(3)
+    calls = _sleeps_then_stop(monkeypatch, 3)
     try:
         with pytest.raises(_StopRetrying):
-            run_status_page(args, sleep=sleep)
+            run_status_page(args)
     finally:
         blocker.close()
     assert calls == [30.0, 30.0, 30.0]                 # retried every 30 s, never gave up
@@ -411,8 +411,6 @@ def test_cli_reports_a_port_in_use_and_keeps_retrying(tmp_path, capsys):
 def test_status_page_waits_for_tailscale_at_boot(tmp_path, capsys, monkeypatch):
     """Binding a 100.x address before Tailscale is up fails; the page retries until it binds instead
     of exiting (Task Scheduler may not restart a task that exits non-zero)."""
-    from research.marketdata.viewer_cli import run_status_page
-
     real = status_page.make_server
     attempts = []
     errors = [OSError(10049, "The requested address is not valid in its context"),
@@ -427,10 +425,10 @@ def test_status_page_waits_for_tailscale_at_boot(tmp_path, capsys, monkeypatch):
         return srv
 
     monkeypatch.setattr(status_page, "make_server", fake_make)
-    sleep, calls = _sleeps_then_stop(99)
+    calls = _sleeps_then_stop(monkeypatch, 99)
     args = build_arg_parser().parse_args(
         ["status-page", "--host", "100.101.102.103", "--status-file", str(tmp_path / "x.json")])
-    assert run_status_page(args, sleep=sleep) == 0
+    assert run_status_page(args) == 0
     assert attempts == ["100.101.102.103"] * 3
     assert calls == [30.0, 30.0]
     err = capsys.readouterr().err
@@ -438,8 +436,6 @@ def test_status_page_waits_for_tailscale_at_boot(tmp_path, capsys, monkeypatch):
 
 
 def test_a_different_bind_error_is_reported_again(tmp_path, capsys, monkeypatch):
-    from research.marketdata.viewer_cli import run_status_page
-
     errors = [OSError(10049, "address not available"), OSError(10049, "address not available"),
               OSError(10048, "address in use"), OSError(10049, "address not available")]
 
@@ -447,18 +443,16 @@ def test_a_different_bind_error_is_reported_again(tmp_path, capsys, monkeypatch)
         raise errors.pop(0)
 
     monkeypatch.setattr(status_page, "make_server", fake_make)
-    sleep, calls = _sleeps_then_stop(4)
+    _sleeps_then_stop(monkeypatch, 4)
     args = build_arg_parser().parse_args(["status-page", "--status-file", str(tmp_path / "x.json")])
     with pytest.raises(_StopRetrying):
-        run_status_page(args, sleep=sleep)
+        run_status_page(args)
     err = capsys.readouterr().err
     assert err.count("address not available") == 2 and err.count("address in use") == 1
 
 
-def test_a_forbidden_host_is_refused_at_once_not_retried(capsys):
-    from research.marketdata.viewer_cli import run_status_page
-
-    sleep, calls = _sleeps_then_stop(1)
+def test_a_forbidden_host_is_refused_at_once_not_retried(capsys, monkeypatch):
+    calls = _sleeps_then_stop(monkeypatch, 1)
     args = build_arg_parser().parse_args(["status-page", "--host", "0.0.0.0"])
-    assert run_status_page(args, sleep=sleep) == 2
+    assert run_status_page(args) == 2
     assert calls == []

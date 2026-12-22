@@ -104,19 +104,19 @@ def _calibration_rows(results, fills, weekends_) -> list[dict]:
     return rows
 
 
-def run_screen(args, client=None, source=None, now: datetime | None = None) -> dict:
+def run_screen(args) -> dict:
     if args.source == "db" and not args.confirm_db_write:
         raise SystemExit("--source db writes candles and asset rows to the database; "
                          "pass --confirm-db-write to proceed (the default --source api never touches a database)")
     # max_weight_per_min alone already bounds the request rate (weight >= 20/call, so 1000/min
     # caps cheap calls at ~1.2s apart on average); a separate fixed min_interval_s would only
     # duplicate that throttle.
-    client = client or HyperliquidMarketClient(max_retries=8, cache=True, max_weight_per_min=1000, timeout_s=90)
+    client = HyperliquidMarketClient(max_retries=8, cache=True, max_weight_per_min=1000, timeout_s=90)
     start_ms, end_ms = _parse_date_ms(args.start), _parse_date_ms(args.end)
     cfg = _config(args, start_ms, end_ms)
     if args.no_lag:
         _say("NOTE: --no-lag is a look-ahead diagnostic; its results are never ranked and never called an edge")
-    now = now or datetime.now(UTC)
+    now = datetime.now(UTC)
     fills = load_fills_csv(args.fills_csv) if args.fills_csv else None   # fail fast, before any network call
 
     markets = discover_markets(client, include_delisted=(args.universe == "all"))
@@ -129,7 +129,7 @@ def run_screen(args, client=None, source=None, now: datetime | None = None) -> d
     candidates = [m for m in markets if len(dexes_by_key[underlying_key(m.ticker)]) >= 2]
     _say(f"discovered {len(markets)} markets; {len(candidates)} listed on 2+ dexes")
 
-    source = source or _default_source(args, client)
+    source = _default_source(args, client)
     rows_by_name = {}
     errors: dict[str, str] = {}
     for i, m in enumerate(candidates, start=1):

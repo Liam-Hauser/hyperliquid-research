@@ -1,5 +1,6 @@
 import pytest
 
+from research.data import candle_fetch
 from research.data.candle_fetch import API_BAR_CAP, chunk_ranges, fetch_candles_chunked
 
 H = 3_600_000
@@ -20,8 +21,9 @@ class CappedFakeClient:
         return [{"t": t, "T": t + H - 1, "o": "1", "h": "1", "l": "1", "c": "1", "v": "1"} for t in opens]
 
 
-def test_chunk_ranges_cover_the_range_without_gaps_or_overlap():
-    r = chunk_ranges(0, 10 * H, H, max_bars=4)
+def test_chunk_ranges_cover_the_range_without_gaps_or_overlap(monkeypatch):
+    monkeypatch.setattr(candle_fetch, "MAX_BARS_PER_REQUEST", 4)
+    r = chunk_ranges(0, 10 * H, H)
     assert r == [(0, 4 * H), (4 * H, 8 * H), (8 * H, 10 * H)]
 
 

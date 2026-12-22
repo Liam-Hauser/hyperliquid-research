@@ -7,7 +7,7 @@ rows in batches (INSERT ... ON CONFLICT DO NOTHING). Nothing is silently dropped
 - If ``stop()`` times out or the thread died, every uncommitted row is spilled to ``spill_path`` as JSON
   lines (or, without one, counted in an ERROR log) before the error is raised. The file may hold rows
   committed after all; ``reload_jsonl`` re-inserts them with ON CONFLICT DO NOTHING (bbo would duplicate).
-- With a ``spill_path``, past ``max_queue_rows`` the writer thread moves the oldest queued rows (down to
+- With a ``spill_path``, past ``MAX_QUEUE_ROWS`` the writer thread moves the oldest queued rows (down to
   half the cap) to the same file, so a weeks-long outage cannot exhaust memory. No ``spill_path``, no cap.
 - Known limitation: a commit whose acknowledgement is lost is retried; `trades` dedupe on their primary
   key, but `bbo` rows can end up duplicated.
@@ -26,9 +26,13 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from operator import itemgetter
+from time import sleep  # the writer's own name for it: tests replace it without touching time.sleep
 from typing import Any
 
+import psycopg2
+from psycopg2.extras import execute_values
 from sqlalchemy import Table
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
@@ -37,6 +41,11 @@ from research.marketdata.schema import MarketDataBase
 
 logger = logging.getLogger(__name__)
 
+MAX_BATCH_ROWS = 5000
+MAX_BATCH_AGE_S = 2.0
+RETRY_DELAYS_S = (1, 2, 5, 10, 30)  # the last delay repeats
+WARN_QUEUE_ROWS = 200_000
+MAX_QUEUE_ROWS = 1_000_000
 _STOP = object()
 _QUEUE_WARN_INTERVAL_S = 60.0
 RELOAD_CHUNK_ROWS = 1000
@@ -56,23 +65,17 @@ def _is_transient(exc: Exception) -> bool:
 def _insert_rows(session: Any, table: Table, rows: list[dict[str, Any]]) -> None:
     """INSERT ... ON CONFLICT DO NOTHING for rows sharing one key set.
 
-    On a real PostgreSQL session this uses psycopg2's ``execute_values`` on the session's own
-    connection and transaction: one statement per batch, ~5x less CPU than SQLAlchemy's
-    executemany (measured 19 vs 100 us CPU and 85 vs 430 us wall per row). Driver errors are
-    re-raised as the matching SQLAlchemy exception, so retry/bisect classification is unchanged.
-    Sessions without a DBAPI connection (test doubles) use the plain SQLAlchemy statement."""
-    dbapi = _dbapi_connection(session)
-    if dbapi is None:
-        session.execute(insert(table).on_conflict_do_nothing(), rows)
-        return
-    import psycopg2
-    from psycopg2.extras import execute_values
-
+    Uses psycopg2's ``execute_values`` on the session's own connection and transaction: one statement
+    per batch, ~5x less CPU than SQLAlchemy's executemany (measured 19 vs 100 us CPU and 85 vs 430 us
+    wall per row). Driver errors are re-raised as the matching SQLAlchemy exception, which is what
+    _is_transient classifies."""
+    dbapi = session.connection().connection.dbapi_connection
     columns = list(rows[0])
     sql = (f'INSERT INTO "{table.name}" ({", ".join(f'"{c}"' for c in columns)}) VALUES %s '
            "ON CONFLICT DO NOTHING")
-    # shortcut: itemgetter on a single column returns a scalar, not a tuple; every collector row has several columns
-    values = list(map(itemgetter(*columns), rows))
+    # itemgetter of one name returns the bare value; execute_values needs a tuple per row
+    values = (list(map(itemgetter(*columns), rows)) if len(columns) > 1
+              else [(row[columns[0]],) for row in rows])
     try:
         with dbapi.cursor() as cursor:
             execute_values(cursor, sql, values, page_size=max(len(values), 1))
@@ -87,16 +90,14 @@ def _insert_rows(session: Any, table: Table, rows: list[dict[str, Any]]) -> None
                                   connection_invalidated=bool(lost)) from exc
 
 
-def _dbapi_connection(session: Any) -> Any:
-    """The raw psycopg2 connection behind a SQLAlchemy Session, or None (test doubles, other drivers)."""
-    connection = getattr(session, "connection", None)
-    if connection is None:
-        return None
-    try:
-        raw = connection().connection.dbapi_connection
-    except (AttributeError, TypeError):   # not a real Session: fall back to session.execute
-        return None
-    return raw if type(raw).__module__.startswith("psycopg2") else None
+@dataclass(frozen=True)
+class WriterStats:
+    queued: int = 0                                          # rows not committed yet
+    written: dict[str, int] = field(default_factory=dict)    # table name -> rows committed
+    failed_attempts: int = 0
+    quarantined: int = 0
+    alive: bool = True
+    spilled: int = 0                                         # rows moved to the spill file by the queue cap
 
 
 class BatchWriter:
@@ -104,26 +105,12 @@ class BatchWriter:
         self,
         session_factory: Callable[[], Any],
         *,
-        max_batch_rows: int = 5000,
-        max_batch_age_s: float = 2.0,
-        retry_delays_s: tuple[float, ...] = (1, 2, 5, 10, 30),
-        warn_queue_rows: int = 200_000,
-        sleep: Callable[[float], None] = time.sleep,
         quarantine_path: str | os.PathLike | None = None,
         spill_path: str | os.PathLike | None = None,
-        max_queue_rows: int = 1_000_000,
     ) -> None:
-        if not retry_delays_s:
-            raise ValueError("retry_delays_s must not be empty")
         self._session_factory = session_factory
-        self._max_batch_rows = max_batch_rows
-        self._max_batch_age_s = max_batch_age_s
-        self._retry_delays_s = retry_delays_s
-        self._warn_queue_rows = warn_queue_rows
-        self._sleep = sleep
         self._quarantine_path = quarantine_path
         self._spill_path = spill_path
-        self._max_queue_rows = max_queue_rows
 
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
@@ -182,7 +169,7 @@ class BatchWriter:
                 f"BatchWriter did not drain within {timeout_s}s "
                 f"({spilled} rows unwritten, spilled to {self._spill_path})"
             )
-        queued = self.stats()["queued"]
+        queued = self.stats().queued
         if self._died or queued:
             spilled = self._spill_remaining()
             raise RuntimeError(
@@ -190,16 +177,16 @@ class BatchWriter:
                 f"{spilled} rows unwritten (spilled to {self._spill_path})"
             )
 
-    def stats(self) -> dict[str, Any]:
+    def stats(self) -> WriterStats:
         with self._lock:
-            return {
-                "queued": self._queue.qsize() + len(self._in_flight) + self._cap_moving,
-                "written": dict(self._written),
-                "failed_attempts": self._failed_attempts,
-                "quarantined": self._quarantined,
-                "alive": self._thread is not None and self._thread.is_alive(),
-                "spilled": self._cap_spilled,
-            }
+            return WriterStats(
+                queued=self._queue.qsize() + len(self._in_flight) + self._cap_moving,
+                written=dict(self._written),
+                failed_attempts=self._failed_attempts,
+                quarantined=self._quarantined,
+                alive=self._thread is not None and self._thread.is_alive(),
+                spilled=self._cap_spilled,
+            )
 
     # -- writer thread ---------------------------------------------------
 
@@ -210,7 +197,7 @@ class BatchWriter:
             self._died = True
             logger.critical(
                 "batch writer thread died; %d rows unwritten",
-                self.stats()["queued"],
+                self.stats().queued,
                 exc_info=True,
             )
 
@@ -218,14 +205,14 @@ class BatchWriter:
         """Wake once per batch, not once per row: block for a batch's first row, sleep
         until the batch is due (stop() wakes it early), then take everything queued in
         one pass. Per-row wake-ups cost more CPU than the inserts themselves."""
-        backlog = False  # the last pass hit max_batch_rows: flush again without waiting
+        backlog = False  # the last pass hit MAX_BATCH_ROWS: flush again without waiting
         while True:
             if self._spilled:
                 # stop() timed out and spilled every uncommitted row -- the _STOP
                 # sentinel included -- so nothing is left to do: exit, don't idle.
                 return
             try:
-                item = self._queue.get(timeout=self._max_batch_age_s)  # idle: block, don't spin
+                item = self._queue.get(timeout=MAX_BATCH_AGE_S)  # idle: block, don't spin
             except queue.Empty:
                 self._maybe_warn()
                 continue
@@ -235,10 +222,10 @@ class BatchWriter:
                 return
             self._take(pending, item)
             if not backlog:
-                self._wake.wait(self._max_batch_age_s)
+                self._wake.wait(MAX_BATCH_AGE_S)
             stop_seen = False
             backlog = True
-            while len(pending) < self._max_batch_rows:
+            while len(pending) < MAX_BATCH_ROWS:
                 try:
                     item = self._queue.get_nowait()
                 except queue.Empty:
@@ -256,7 +243,7 @@ class BatchWriter:
             self._set_in_flight([])
 
     def _drain(self, pending: list[_Item]) -> None:
-        """Final flush: everything still queued, in max_batch_rows chunks."""
+        """Final flush: everything still queued, in MAX_BATCH_ROWS chunks."""
         while True:
             try:
                 item = self._queue.get_nowait()
@@ -264,9 +251,9 @@ class BatchWriter:
                 break
             if item is not _STOP:
                 self._take(pending, item)
-        for start in range(0, len(pending), self._max_batch_rows):
-            self._flush(pending[start : start + self._max_batch_rows])
-            self._set_in_flight(pending[start + self._max_batch_rows :])
+        for start in range(0, len(pending), MAX_BATCH_ROWS):
+            self._flush(pending[start : start + MAX_BATCH_ROWS])
+            self._set_in_flight(pending[start + MAX_BATCH_ROWS :])
         self._set_in_flight([])
 
     def _flush(self, batch: list[_Item]) -> None:
@@ -323,7 +310,7 @@ class BatchWriter:
                     return exc
                 with self._lock:
                     self._failed_attempts += 1
-                delay = self._retry_delays_s[min(attempt, len(self._retry_delays_s) - 1)]
+                delay = RETRY_DELAYS_S[min(attempt, len(RETRY_DELAYS_S) - 1)]
                 attempt += 1
                 logger.exception(
                     "batch write failed (attempt %d, %d rows queued); retrying in %ss",
@@ -332,7 +319,7 @@ class BatchWriter:
                     delay,
                 )
                 self._cap_queue()
-                self._sleep(delay)
+                sleep(delay)
                 continue
             self._close(session)
             self._cap_logged = False  # a write succeeded: the outage episode is over
@@ -397,12 +384,12 @@ class BatchWriter:
 
     def _cap_queue(self) -> None:
         """Writer thread, between retries: spill the oldest queued rows while the
-        queue is over max_queue_rows. Each item leaves the queue exactly once
+        queue is over MAX_QUEUE_ROWS. Each item leaves the queue exactly once
         (SimpleQueue.get), so a row taken here is never also taken by
         _spill_remaining or the writer loop; a taken _STOP is put back."""
-        if self._spill_path is None or self._queue.qsize() <= self._max_queue_rows:
+        if self._spill_path is None or self._queue.qsize() <= MAX_QUEUE_ROWS:
             return
-        target = self._max_queue_rows // 2
+        target = MAX_QUEUE_ROWS // 2
         rows: list[_Item] = []
         stop_taken = False
         with self._lock:
@@ -464,7 +451,7 @@ class BatchWriter:
                 "writer queue over the cap (%d rows) during a database outage; spilled the "
                 "oldest %d rows to %s (reload with reload_jsonl); further spills this outage "
                 "are logged at WARNING",
-                self._max_queue_rows, len(rows), self._spill_path,
+                MAX_QUEUE_ROWS, len(rows), self._spill_path,
             )
         else:
             logger.warning("writer queue over the cap: spilled %d more rows to %s",
@@ -530,7 +517,7 @@ class BatchWriter:
     def _maybe_warn(self) -> None:
         queued = self._queue.qsize()
         now = time.monotonic()
-        if queued > self._warn_queue_rows and now - self._last_warn >= _QUEUE_WARN_INTERVAL_S:
+        if queued > WARN_QUEUE_ROWS and now - self._last_warn >= _QUEUE_WARN_INTERVAL_S:
             self._last_warn = now
             logger.warning("writer queue backlog: %d rows waiting", queued)
 

@@ -4,7 +4,7 @@ range or a single run covers (with the end of a run that crashed derived from it
 A run that never recorded an end is either still collecting (it is the latest collector run and stored a
 row in the last ``ACTIVE_WINDOW_MS``: ``RangeScope.live``) or crashed (``RangeScope.derived``: its end is
 its last stored row, as `CollectionTracker.close_stale` would set it). Scoping never refuses a live run:
-the caller decides what a live run means (an export cuts it at a snapshot cutoff, a research read of the running
+the caller decides what a live run means (an export cuts it shortly before its last row, a research read of the running
 collection reads it as it is).
 """
 
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from sqlalchemy import func, select, text
@@ -34,9 +34,7 @@ ACTIVITY_BUDGET_S = 60.0
 STATEMENT_TIMEOUT = "120s"     # for the queries that look for a crashed connection's last row
 
 
-def last_activity(session: Session, conns: list[Connection], now_ms: int, *,
-                  budget_s: float = ACTIVITY_BUDGET_S,
-                  monotonic: Callable[[], float] = time.monotonic) -> dict[int, int]:
+def last_activity(session: Session, conns: list[Connection], now_ms: int) -> dict[int, int]:
     """connection id -> when it last stored a row: the latest max(server_time, local_recv_time) of its last
     bbo and trades rows, and the local_recv_time of its last asset_ctx row (fallback: its init_time), never
     later than ``now_ms``.
@@ -47,18 +45,18 @@ def last_activity(session: Session, conns: list[Connection], now_ms: int, *,
     asset_ctx), the init_time of the next connection that started). Only this connection was writing within
     that window (one collector per database), so rows after it belong to another connection and must not
     extend this one's end. Each query runs under a statement timeout, and all of them together get
-    ``budget_s`` seconds: once it is spent, the remaining connections end at their init_time (or the latest
+    ACTIVITY_BUDGET_S seconds: once it is spent, the remaining connections end at their init_time (or the latest
     row found so far), with one WARNING."""
     if not conns:
         return {}
     session.execute(text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"))
-    deadline = monotonic() + budget_s
+    deadline = time.monotonic() + ACTIVITY_BUDGET_S
     last: dict[int, int] = {}
     cut_short = 0
     for conn in sorted(conns, key=lambda c: c.init_time, reverse=True):     # newest first: the budget cannot starve a live one
         latest = conn.init_time
         try:
-            if monotonic() >= deadline:
+            if time.monotonic() >= deadline:
                 raise _BudgetSpent
             hi = session.scalar(select(func.min(Connection.init_time)).where(Connection.init_time > conn.init_time))
             coin_ids = list(session.scalars(
@@ -70,7 +68,7 @@ def last_activity(session: Session, conns: list[Connection], now_ms: int, *,
                                  (AssetCtx, (AssetCtx.local_recv_time,))):
                 lo = conn.init_time - ACTIVITY_LOOKBACK_MS[table.__tablename__]
                 for coin_id in coin_ids:
-                    if monotonic() >= deadline:
+                    if time.monotonic() >= deadline:
                         raise _BudgetSpent
                     row = session.execute(
                         select(*times)
@@ -86,7 +84,7 @@ def last_activity(session: Session, conns: list[Connection], now_ms: int, *,
     if cut_short:
         logger.warning("looking up the last stored rows took over the %g s budget: %d of %d connection(s) end at "
                        "their init_time (or the last row found before the budget ran out)",
-                       budget_s, cut_short, len(conns))
+                       ACTIVITY_BUDGET_S, cut_short, len(conns))
     return last
 
 
@@ -144,7 +142,7 @@ def _unclosed_ends(session, unclosed: list[Run], now_ms: int) -> tuple[dict[int,
     except DBAPIError as exc:
         raise ValueError(f"could not find the last stored row of the unclosed run(s) "
                          f"{', '.join(str(r.id) for r in unclosed)} ({getattr(exc, 'orig', exc)}); start "
-                         f"`collect` once to close them, then export again") from None
+                         f"`collect` once to close them, then try again") from None
     conn_end = {c.id: (c.ended_time if c.ended_time is not None else seen[c.id]) for c in conns}
     run_end = {r.id: max([r.init_time, *(conn_end[c.id] for c in conns if c.run_id == r.id)]) for r in unclosed}
     live = {i for i, end in run_end.items() if i == latest and end > now_ms - ACTIVE_WINDOW_MS}

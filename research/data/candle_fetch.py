@@ -13,12 +13,11 @@ MAX_BARS_PER_REQUEST = 4_000
 API_BAR_CAP = 5_000
 
 
-def chunk_ranges(start_ms: int, end_ms: int, interval_ms: int,
-                 max_bars: int = MAX_BARS_PER_REQUEST) -> list[tuple[int, int]]:
-    """Consecutive [start, end) ranges, oldest first, each at most `max_bars` bars wide."""
+def chunk_ranges(start_ms: int, end_ms: int, interval_ms: int) -> list[tuple[int, int]]:
+    """Consecutive [start, end) ranges, oldest first, each at most MAX_BARS_PER_REQUEST bars wide."""
     if end_ms <= start_ms:
         return []
-    span = max_bars * interval_ms
+    span = MAX_BARS_PER_REQUEST * interval_ms
     ranges, s = [], start_ms
     while s < end_ms:
         e = min(s + span, end_ms)

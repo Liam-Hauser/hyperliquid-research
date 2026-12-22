@@ -3,13 +3,15 @@ import csv
 import time
 import zipfile
 from datetime import UTC
+from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from sqlalchemy import select
 
-from research.marketdata.export import export_range, export_run, selection_from_logs
+from research.marketdata import export
+from research.marketdata.export import export_range, export_run
 from research.marketdata.schema import (
     Asset,
     AssetCtx,
@@ -20,10 +22,18 @@ from research.marketdata.schema import (
     Run,
     Trade,
 )
+from research.marketdata.selection import SelectionRow, write_selection
 from research.marketdata.stablecoins import StableMap
 
 PX = 10**8
 T0 = 1_794_480_000_000
+
+
+def patched(export_fn, *args, now_ms=None, chunk_rows=None, log_dir=None, **options):
+    """``export_fn`` with export.py's clock, chunk size or log folder replaced."""
+    names = {"now_ms": now_ms and (lambda: now_ms), "CHUNK_ROWS": chunk_rows, "LOG_DIR": log_dir}
+    with patch.multiple(export, **{name: value for name, value in names.items() if value is not None}):
+        return export_fn(*args, **options)
 
 
 def _seed(s, *, ended=True):
@@ -33,7 +43,7 @@ def _seed(s, *, ended=True):
     s.add_all([w, nvda, other])
     s.flush()
     run = Run(kind="collector", init_time=T0, ended_time=T0 + 600_000 if ended else None,
-              end_reason="shutdown" if ended else None, notes="by_volume=2 universe=native,hip3")
+              end_reason="shutdown" if ended else None, notes="by_volume=2 universe=native,hip3 volumes=selection_x.csv coins=W")
     old = Run(kind="collector", init_time=T0 - 10**6, ended_time=T0 - 1)
     s.add_all([run, old])
     s.flush()
@@ -76,12 +86,9 @@ def test_export_writes_exact_values_flags_coverage_and_coins(md_session, md_sess
     run_id = _seed(md_session)
     logs = tmp_path / "logs"
     logs.mkdir()
-    (logs / "collect_x.log").write_text(
-        "2026 INFO x [MainThread] selected 2 perps by 24 h volume (universe=native,hip3):\n"
-        "2026 INFO x [MainThread]   xyz:NVDA         hip3   $1,264,874,007\n"
-        "2026 INFO x [MainThread]   W                native $86,616\n"
-        f"2026 INFO x [MainThread] run {run_id} started: by_volume=2\n", encoding="utf-8")
-    summary = export_run(md_session_factory, run_id, tmp_path / "out", log_dir=logs,
+    write_selection(logs / "selection_x.csv", [SelectionRow("xyz:NVDA", "hip3", 1_264_874_007.0, "t"),
+                                               SelectionRow("W", "native", 86_616.0, "t")])
+    summary = patched(export_run, md_session_factory, run_id, tmp_path / "out", log_dir=logs,
                          stablecoins=StableMap({"": "USDC"}, {}), chunk_rows=2, make_zip=True)
     assert (summary.coins, summary.bbo_rows, summary.trade_rows) == (2, 4, 2)
 
@@ -141,7 +148,7 @@ def _add_ctx_and_funding(s, run_id):
 def test_export_writes_asset_ctx_and_funding(md_session, md_session_factory, tmp_path):
     run_id = _seed(md_session)
     _add_ctx_and_funding(md_session, run_id)
-    summary = export_run(md_session_factory, run_id, tmp_path / "out", log_dir=tmp_path, chunk_rows=2, make_zip=True)
+    summary = patched(export_run, md_session_factory, run_id, tmp_path / "out", chunk_rows=2, make_zip=True)
     assert (summary.ctx_rows, summary.funding_rows) == (3, 2)
 
     ctx = pq.read_table(tmp_path / "out" / "asset_ctx.parquet")
@@ -172,7 +179,7 @@ def test_export_writes_asset_ctx_and_funding(md_session, md_session_factory, tmp
 
 def test_export_without_ctx_or_funding_still_writes_both_files(md_session, md_session_factory, tmp_path):
     run_id = _seed(md_session)
-    summary = export_run(md_session_factory, run_id, tmp_path / "out", log_dir=tmp_path)
+    summary = export_run(md_session_factory, run_id, tmp_path / "out")
     assert (summary.ctx_rows, summary.funding_rows) == (0, 0)
     assert pq.read_table(tmp_path / "out" / "asset_ctx.parquet").num_rows == 0
     assert pq.read_table(tmp_path / "out" / "funding.parquet").num_rows == 0
@@ -188,10 +195,10 @@ def test_a_snapshot_cuts_ctx_on_receive_time_and_a_range_filters_it_and_funding(
     md_session.add(AssetCtx(coin_id=w, connection_id=c2, local_recv_time=cutoff, oracle_px=PX, mark_px=PX,
                             funding=0, open_interest=0))                                    # at the cutoff: excluded
     md_session.commit()
-    snap = export_run(md_session_factory, run_id, tmp_path / "s", log_dir=tmp_path, now_ms=T0 + 660_000)
+    snap = patched(export_run, md_session_factory, run_id, tmp_path / "s", now_ms=T0 + 660_000)
     assert snap.cutoff_ms == cutoff and snap.ctx_rows == 3 and snap.funding_rows == 1
 
-    part = export_range(md_session_factory, T0 + 150, T0 + 270_501, tmp_path / "p", log_dir=tmp_path,
+    part = patched(export_range, md_session_factory, T0 + 150, T0 + 270_501, tmp_path / "p",
                         now_ms=T0 + 660_000)
     assert [r["local_recv_time"] for r in pq.read_table(tmp_path / "p" / "asset_ctx.parquet").to_pylist()] == [
         T0 + 200, T0 + 270_500]
@@ -200,7 +207,7 @@ def test_a_snapshot_cuts_ctx_on_receive_time_and_a_range_filters_it_and_funding(
 
 def test_export_writes_replay_column(md_session, md_session_factory, tmp_path):
     run_id = _seed(md_session)
-    export_run(md_session_factory, run_id, tmp_path / "out", log_dir=tmp_path, chunk_rows=1)
+    patched(export_run, md_session_factory, run_id, tmp_path / "out", chunk_rows=1)
     table = pq.read_table(tmp_path / "out" / "trades.parquet")
     assert table.schema.field("replay").type == pa.bool_() and table.column_names[-1] == "replay"
     assert [(r["tid"], r["replay"]) for r in table.to_pylist()] == [(6, True), (7, False)]
@@ -209,19 +216,19 @@ def test_export_writes_replay_column(md_session, md_session_factory, tmp_path):
 
 def test_chunk_size_does_not_change_the_output(md_session, md_session_factory, tmp_path):
     run_id = _seed(md_session)
-    export_run(md_session_factory, run_id, tmp_path / "a", chunk_rows=1, log_dir=tmp_path)
-    export_run(md_session_factory, run_id, tmp_path / "b", chunk_rows=10_000, log_dir=tmp_path)
+    patched(export_run, md_session_factory, run_id, tmp_path / "a", chunk_rows=1)
+    patched(export_run, md_session_factory, run_id, tmp_path / "b", chunk_rows=10_000)
     for name in ("bbo.parquet", "trades.parquet"):
         assert pq.read_table(tmp_path / "a" / name).equals(pq.read_table(tmp_path / "b" / name))
 
 
 def test_coin_filter_and_unknown_coins(md_session, md_session_factory, tmp_path):
     run_id = _seed(md_session)
-    summary = export_run(md_session_factory, run_id, tmp_path / "w", coins=["W"], log_dir=tmp_path)
+    summary = export_run(md_session_factory, run_id, tmp_path / "w", coins=["W"])
     assert summary.coins == 1 and summary.bbo_rows == 3
     assert {r["coin"] for r in pq.read_table(tmp_path / "w" / "bbo.parquet").to_pylist()} == {"W"}
     with pytest.raises(ValueError, match="BTC"):
-        export_run(md_session_factory, run_id, tmp_path / "x", coins=["BTC"], log_dir=tmp_path)
+        export_run(md_session_factory, run_id, tmp_path / "x", coins=["BTC"])
 
 
 def test_a_run_still_collecting_exports_a_snapshot_up_to_its_cutoff(md_session, md_session_factory, tmp_path):
@@ -231,7 +238,7 @@ def test_a_run_still_collecting_exports_a_snapshot_up_to_its_cutoff(md_session, 
     md_session.add(Bbo(coin_id=w_id, connection_id=c2, server_time=T0 + 590_000, local_recv_time=T0 + 590_001,
                        bid_px=PX, bid_sz=PX, bid_n=1, ask_px=PX, ask_sz=PX, ask_n=1))   # after the cutoff
     md_session.commit()
-    summary = export_run(md_session_factory, run_id, tmp_path / "o", log_dir=tmp_path, now_ms=T0 + 660_000)
+    summary = patched(export_run, md_session_factory, run_id, tmp_path / "o", now_ms=T0 + 660_000)
     cutoff = T0 + 600_000 - 60_000
     assert summary.cutoff_ms == cutoff and (summary.bbo_rows, summary.trade_rows) == (4, 2)
     assert max(r["server_time"] for r in pq.read_table(tmp_path / "o" / "bbo.parquet").to_pylist()) < cutoff
@@ -242,7 +249,7 @@ def test_a_run_still_collecting_exports_a_snapshot_up_to_its_cutoff(md_session, 
     assert "UTC (0.15 h)" in readme                    # 540 s: the run ends at the cutoff, not at 600 s
 
     # A range that ends before the cutoff is complete already: not a snapshot.
-    early = export_range(md_session_factory, T0, T0 + 100_000, tmp_path / "e", log_dir=tmp_path, now_ms=T0 + 660_000)
+    early = patched(export_range, md_session_factory, T0, T0 + 100_000, tmp_path / "e", now_ms=T0 + 660_000)
     assert early.cutoff_ms is None and early.run_ids == [run_id]
     assert "This export is a snapshot" not in (tmp_path / "e" / "README.md").read_text(encoding="utf-8")
 
@@ -262,27 +269,14 @@ def test_a_run_too_young_to_have_complete_rows_is_refused(md_session, md_session
             bid_px=PX, bid_sz=PX, bid_n=1, ask_px=PX, ask_sz=PX, ask_n=1)])
     md_session.commit()
     with pytest.raises(ValueError, match=f"run {young.id} is still collecting .* before the run starts"):
-        export_run(md_session_factory, young.id, tmp_path / "o", log_dir=tmp_path, now_ms=T0 + 720_000)
+        patched(export_run, md_session_factory, young.id, tmp_path / "o", now_ms=T0 + 720_000)
     assert not (tmp_path / "o").exists()
 
 
 def test_refuses_a_missing_run(md_session, md_session_factory, tmp_path):
     _seed(md_session)
     with pytest.raises(ValueError, match="does not exist"):
-        export_run(md_session_factory, 999_999, tmp_path / "o", log_dir=tmp_path)
-
-
-def test_selection_from_logs_takes_the_block_right_before_the_run(tmp_path):
-    (tmp_path / "collect_1.log").write_text(
-        "a [MainThread] selected 1 perps by 24 h volume (universe=native):\n"
-        "a [MainThread]   OLD              native $5\n"
-        "a [MainThread] run 3 started: x\n"
-        "a [MainThread] selected 1 perps by 24 h volume (universe=native):\n"
-        "a [MainThread]   NEW              native $1,000\n"
-        "a [MainThread] run 4 started: y\n", encoding="utf-8")
-    assert selection_from_logs(4, tmp_path) == {"NEW": 1000.0}
-    assert selection_from_logs(3, tmp_path) == {"OLD": 5.0}
-    assert selection_from_logs(5, tmp_path) == {}
+        export_run(md_session_factory, 999_999, tmp_path / "o")
 
 
 def test_a_failed_export_leaves_no_partial_files(md_session, md_session_factory, tmp_path, monkeypatch):
@@ -291,9 +285,9 @@ def test_a_failed_export_leaves_no_partial_files(md_session, md_session_factory,
 
     def boom(*a, **k):
         raise RuntimeError("disk full")
-    monkeypatch.setattr(ex, "selection_from_logs", boom)            # fails after both parquet files
+    monkeypatch.setattr(ex, "_selection_volumes", boom)            # fails after both parquet files
     with pytest.raises(RuntimeError, match="disk full"):
-        export_run(md_session_factory, run_id, tmp_path / "out", log_dir=tmp_path)
+        export_run(md_session_factory, run_id, tmp_path / "out")
     assert list((tmp_path / "out").iterdir()) == []
 
 
@@ -364,7 +358,7 @@ def _seed_campaign(s):
 
 def test_range_takes_rows_from_both_runs_clipped_to_the_range(md_session, md_session_factory, tmp_path):
     ra, rb, rc = _seed_campaign(md_session)
-    summary = export_range(md_session_factory, START, END, tmp_path / "r", log_dir=tmp_path, chunk_rows=2,
+    summary = patched(export_range, md_session_factory, START, END, tmp_path / "r", chunk_rows=2,
                            stablecoins=StableMap({"": "USDC", "xyz": "USDC"}, {}))
     assert summary.run_ids == [ra, rb] and (summary.coins, summary.bbo_rows, summary.trade_rows) == (2, 5, 3)
 
@@ -394,70 +388,60 @@ def test_range_takes_rows_from_both_runs_clipped_to_the_range(md_session, md_ses
 
 def test_range_inside_one_run_selects_only_that_run(md_session, md_session_factory, tmp_path):
     ra, rb, _ = _seed_campaign(md_session)
-    a = export_range(md_session_factory, START, T0 + 500_000, tmp_path / "a", log_dir=tmp_path)
+    a = export_range(md_session_factory, START, T0 + 500_000, tmp_path / "a")
     assert a.run_ids == [ra] and a.bbo_rows == 3
 
 
 def test_range_coin_filter(md_session, md_session_factory, tmp_path):
     _seed_campaign(md_session)
-    s = export_range(md_session_factory, START, END, tmp_path / "w", coins=["W"], log_dir=tmp_path)
+    s = export_range(md_session_factory, START, END, tmp_path / "w", coins=["W"])
     assert s.coins == 1 and s.bbo_rows == 4
     with pytest.raises(ValueError, match="BTC"):
-        export_range(md_session_factory, START, END, tmp_path / "x", coins=["BTC"], log_dir=tmp_path)
+        export_range(md_session_factory, START, END, tmp_path / "x", coins=["BTC"])
 
 
-def test_range_volumes_from_the_selection_file_else_the_earliest_runs_log(md_session, md_session_factory,
-                                                                          tmp_path):
-    from research.marketdata.selection import SelectionRow, write_selection
+def _volumes_in(out):
+    with open(out / "coins.csv", encoding="utf-8") as f:
+        return {r["coin"]: r["day_volume_usd_at_selection"] for r in csv.DictReader(f)}
+
+
+def test_range_volumes_from_the_given_file_else_the_earliest_runs_own_copy(md_session, md_session_factory, tmp_path, caplog):
     ra, rb, _ = _seed_campaign(md_session)
     logs = tmp_path / "logs"
     logs.mkdir()
-    (logs / "collect_s.log").write_text(
-        "x [MainThread] selected 2 perps by 24 h volume (universe=native,hip3):\n"
-        "x [MainThread]   xyz:NVDA         hip3   $1,000\n"
-        "x [MainThread]   W                native $200\n"
-        f"x [MainThread] run {ra} started: by_volume=2\n", encoding="utf-8")
-    (logs / "collect_s.2026-11-13.log").write_text(           # the log rolled over a day later
-        "x [MainThread] selected 1 perps by 24 h volume (universe=native):\n"
-        "x [MainThread]   W                native $999\n"
-        f"x [MainThread] run {rb} started: by_volume=1\n", encoding="utf-8")
+    write_selection(logs / "selection_1.csv", [SelectionRow("xyz:NVDA", "hip3", 1_000.0, "t"), SelectionRow("W", "native", 200.0, "t")])
+    write_selection(logs / "selection_2.csv", [SelectionRow("W", "native", 999.0, "t")])
+    write_selection(logs / "selection.csv", [SelectionRow("W", "native", 777.0, "t")])     # a later campaign reused the name
 
-    export_range(md_session_factory, START, END, tmp_path / "log", log_dir=logs)
-    with open(tmp_path / "log" / "coins.csv", encoding="utf-8") as f:
-        coins = {r["coin"]: r["day_volume_usd_at_selection"] for r in csv.DictReader(f)}
-    assert coins == {"W": "200", "xyz:NVDA": "1000"}
+    def volumes(name, **options):
+        patched(export_range, md_session_factory, START, END, tmp_path / name, log_dir=logs, **options)
+        return _volumes_in(tmp_path / name)
 
-    sel = tmp_path / "selection.csv"
-    write_selection(sel, [SelectionRow("W", "native", 5_000_000.0, "2026-11-12T10:00:00Z"),
-                          SelectionRow("xyz:NVDA", "hip3", None, "2026-11-12T10:00:00Z")])
-    export_range(md_session_factory, START, END, tmp_path / "file", log_dir=logs, selection_file=sel)
-    with open(tmp_path / "file" / "coins.csv", encoding="utf-8") as f:
-        coins = {r["coin"]: r["day_volume_usd_at_selection"] for r in csv.DictReader(f)}
-    assert coins == {"W": "5000000", "xyz:NVDA": ""}
-
-
-def test_selection_from_logs_still_finds_the_block_when_dated_files_exist(tmp_path):
-    (tmp_path / "collect_s.log").write_text(
-        "a [MainThread] selected 1 perps by 24 h volume (universe=native):\n"
-        "a [MainThread]   FIRST            native $7\n"
-        "a [MainThread] run 3 started: x\n", encoding="utf-8")
-    (tmp_path / "collect_s.2026-11-13.log").write_text(
-        "a [MainThread] selected 1 perps by 24 h volume (universe=native):\n"
-        "a [MainThread]   SECOND           native $8\n"
-        "a [MainThread] run 4 started: y\n", encoding="utf-8")
-    (tmp_path / "collect_s.2026-11-14.log").write_text("a [MainThread] heartbeat\n", encoding="utf-8")
-    assert selection_from_logs(3, tmp_path) == {"FIRST": 7.0}
-    assert selection_from_logs(4, tmp_path) == {"SECOND": 8.0}
+    unknown = {"W": "", "xyz:NVDA": ""}
+    md_session.get(Run, ra).notes = "selection_file=selection.csv coins=xyz:NVDA,W"
+    md_session.get(Run, rb).notes = "by_volume=1 volumes=selection_2.csv coins=W"
+    md_session.commit()
+    assert volumes("no_copy") == unknown
+    md_session.get(Run, ra).notes = "selection_file=selection.csv volumes=selection_1.csv coins=xyz:NVDA,W"
+    md_session.commit()
+    assert volumes("copy") == {"W": "200", "xyz:NVDA": "1000"}
+    given = tmp_path / "given.csv"
+    write_selection(given, [SelectionRow("W", "native", 5_000_000.0, "t"), SelectionRow("xyz:NVDA", "hip3", None, "t")])
+    assert volumes("given", selection_file=given) == {"W": "5000000", "xyz:NVDA": ""}
+    (logs / "selection_1.csv").write_text("not a selection", encoding="utf-8")
+    assert volumes("unreadable") == unknown and "selection_1.csv" in caplog.text
+    (logs / "selection_1.csv").unlink()                 # exported on a machine without the collector's logs
+    assert volumes("gone") == unknown
 
 
 def test_range_refusals(md_session, md_session_factory, tmp_path):
     ra, rb, _ = _seed_campaign(md_session)
     with pytest.raises(ValueError, match="after the start"):
-        export_range(md_session_factory, END, START, tmp_path / "o", log_dir=tmp_path)
+        export_range(md_session_factory, END, START, tmp_path / "o")
     with pytest.raises(ValueError, match="after the start"):
-        export_range(md_session_factory, START, START, tmp_path / "o", log_dir=tmp_path)
+        export_range(md_session_factory, START, START, tmp_path / "o")
     with pytest.raises(ValueError, match="no collected data"):             # between runs B and C
-        export_range(md_session_factory, T0 + 2_000_000, T0 + 3_000_000, tmp_path / "o", log_dir=tmp_path)
+        export_range(md_session_factory, T0 + 2_000_000, T0 + 3_000_000, tmp_path / "o")
     assert not (tmp_path / "o").exists()                                  # nothing written on refusal
 
     latest = RUN_C_AT + 1_000_000                                   # after every other run
@@ -465,7 +449,7 @@ def test_range_refusals(md_session, md_session_factory, tmp_path):
     md_session.add(active)
     md_session.commit()
     # An active run with no connection in the range is not part of it: no snapshot, not listed as a source.
-    past = export_range(md_session_factory, START, latest + 500_000, tmp_path / "past", log_dir=tmp_path,
+    past = patched(export_range, md_session_factory, START, latest + 500_000, tmp_path / "past",
                         now_ms=latest + 60_000)
     assert active.id not in past.run_ids and past.cutoff_ms is None
 
@@ -592,7 +576,7 @@ def _seed_with_crashed_middle_run(s):
 def test_range_across_a_crashed_run_ends_it_at_its_last_row_and_reports_the_gaps(md_session,
                                                                                md_session_factory, tmp_path):
     r1, r2, r3 = _seed_with_crashed_middle_run(md_session)
-    summary = export_range(md_session_factory, T0, T0 + 3_000_000, tmp_path / "x", log_dir=tmp_path)
+    summary = export_range(md_session_factory, T0, T0 + 3_000_000, tmp_path / "x")
     assert summary.run_ids == [r1, r2, r3] and summary.unclosed_run_ids == [r2]
     with open(tmp_path / "x" / "coverage.csv", encoding="utf-8") as f:
         cov = sorted((int(r["start_ms"]), int(r["end_ms"])) for r in csv.DictReader(f))
@@ -621,10 +605,10 @@ def test_a_latest_run_is_a_snapshot_only_while_its_last_row_is_recent(md_session
     md_session.execute(Run.__table__.update().where(Run.id == r3).values(ended_time=None))
     md_session.commit()
     last_row = T0 + 2_600_000                  # the run's last connection ended here
-    live = export_range(md_session_factory, T0, T0 + 3_000_000, tmp_path / "a", log_dir=tmp_path,
+    live = patched(export_range, md_session_factory, T0, T0 + 3_000_000, tmp_path / "a",
                         now_ms=last_row + 60_000)               # last row 1 min ago: really running
     assert live.cutoff_ms == last_row - 60_000 and live.unclosed_run_ids == [r2]
-    ok = export_range(md_session_factory, T0, T0 + 3_000_000, tmp_path / "b", log_dir=tmp_path,
+    ok = patched(export_range, md_session_factory, T0, T0 + 3_000_000, tmp_path / "b",
                       now_ms=last_row + 10 * 60_000)            # 10 min ago: crashed, export it
     assert ok.unclosed_run_ids == [r2, r3] and ok.cutoff_ms is None
 
@@ -640,7 +624,7 @@ def test_a_timeout_finding_an_unclosed_runs_last_row_is_a_clear_error(md_session
         raise OperationalError("SELECT", {}, Exception("canceling statement due to statement timeout"))
     monkeypatch.setattr(cov, "last_activity", timeout)
     with pytest.raises(ValueError, match=f"unclosed run.*{r2}.*start `collect` once"):
-        export_run(md_session_factory, r2, tmp_path / "o", log_dir=tmp_path)
+        export_run(md_session_factory, r2, tmp_path / "o")
 
 
 def test_a_crashed_runs_coin_that_stored_nothing_exports_with_zero_gaps(md_session, md_session_factory, tmp_path):
@@ -653,7 +637,7 @@ def test_a_crashed_runs_coin_that_stored_nothing_exports_with_zero_gaps(md_sessi
     md_session.flush()
     md_session.add(ConnectionSubscription(connection_id=conn.id, coin_id=w.id, channel="bbo", subscribed_at=T0))
     md_session.commit()
-    export_run(md_session_factory, run.id, tmp_path / "o", log_dir=tmp_path, now_ms=T0 + 3_600_000)
+    patched(export_run, md_session_factory, run.id, tmp_path / "o", now_ms=T0 + 3_600_000)
     with open(tmp_path / "o" / "coins.csv", encoding="utf-8") as f:
         (coin,) = list(csv.DictReader(f))
     assert coin["coin"] == "W" and coin["gaps"] == "0" and coin["covered_minutes"] == "0.0"
@@ -675,12 +659,12 @@ def test_an_export_reads_one_moment_whatever_a_stalled_collector_writes_meanwhil
                 s.commit()
 
     now = T0 + 600_000 + 10 * 60_000
-    kwargs = dict(log_dir=tmp_path, now_ms=now)
-    during = export_run(md_session_factory, run_id, tmp_path / "a", progress=collector_catches_up, **kwargs)
+    kwargs = dict(now_ms=now)
+    during = patched(export_run, md_session_factory, run_id, tmp_path / "a", progress=collector_catches_up, **kwargs)
     assert wrote and during.cutoff_ms is None and during.unclosed_run_ids == [run_id]
     assert during.trade_rows == 2
     assert "had stored nothing for 5 minutes" in (tmp_path / "a" / "README.md").read_text(encoding="utf-8")
-    assert export_run(md_session_factory, run_id, tmp_path / "b", **kwargs).trade_rows == 3
+    assert patched(export_run, md_session_factory, run_id, tmp_path / "b", **kwargs).trade_rows == 3
 
 
 def test_a_range_has_the_trades_in_it_that_a_later_connection_replayed(md_session, md_session_factory, tmp_path):
@@ -690,6 +674,6 @@ def test_a_range_has_the_trades_in_it_that_a_later_connection_replayed(md_sessio
     md_session.add(Trade(coin_id=w, connection_id=later, tid=77, server_time=END - 10, local_recv_time=RUN_C_AT + 1,
                          side="B", px=PX, sz=PX))
     md_session.commit()
-    summary = export_range(md_session_factory, START, END, tmp_path / "o", log_dir=tmp_path)
+    summary = export_range(md_session_factory, START, END, tmp_path / "o")
     rows = {r["tid"]: r["replay"] for r in pq.read_table(tmp_path / "o" / "trades.parquet").to_pylist()}
     assert set(rows) == {1, 2, 5, 77} and rows[77] is True and len(summary.run_ids) == 2

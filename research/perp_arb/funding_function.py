@@ -18,16 +18,12 @@ Notation (all rates in 8-hour units; S = oracle price, F = perp price, i = INTER
 * No-arbitrage price. The long perp pays r * S per 8 hours to the short exactly when Phi(p) = r,
   so F* satisfies (F* - S) / S = x*(r), i.e. F* = (1 + x*) S. At r = i, F* is the interval
   [(1 + i - c) S, (1 + i + c) S].
-* Cost band (Prop. 3, to first order in the round-trip proportional cost k, i.e. F ~ S in the cost term):
-  F in [(1 + x_low - k) S, (1 + x_high + k) S], with x_low = x_high = x* away from r = i.
 * Deviation delta = p - x*(r) (eq. 17 in Hyperliquid form: p + c * sgn(i - r) - r). It is linear in p, so it
   crosses 0 at the no-arbitrage premium. A Phi-implied rate would be flat inside the clamp and never
   return to 0, which is why delta is measured in premium space. At r = i it is the signed distance from p
   to [i - c, i + c] (0 inside the band).
-* Entry threshold theta = m * k (eq. 18-19: theta ~ k in premium units to first order).
 
-Functions taking and returning a single number are scalar-in/float-out; the elementwise ones
-(funding_rate_hourly, deviation) also take numpy arrays and pandas Series and return arrays.
+funding_rate_hourly and deviation also take numpy arrays and pandas Series and return arrays.
 """
 
 import numpy as np
@@ -46,10 +42,6 @@ LEGACY_OFFSET = 3e-4
 
 def rate_8h_from_annual[T: (float, np.ndarray)](r_annual: T) -> T:
     return r_annual / PERIODS_8H_PER_YEAR
-
-
-def annualise_8h(x):
-    return x * PERIODS_8H_PER_YEAR
 
 
 def _scalar_or_array(values):
@@ -83,12 +75,6 @@ def fair_value(oracle_px: float, r_8h: float) -> tuple[float, float]:
     return (1 + x_low) * oracle_px, (1 + x_high) * oracle_px
 
 
-def cost_band(oracle_px: float, r_8h: float, round_trip_cost: float) -> tuple[float, float]:
-    """No-trade band ((1 + x_low - k) S, (1 + x_high + k) S): Prop. 3 to first order in k."""
-    x_low, x_high = implied_premium(r_8h)
-    return (1 + x_low - round_trip_cost) * oracle_px, (1 + x_high + round_trip_cost) * oracle_px
-
-
 def deviation(premium, r_8h):
     """delta = p - x*(r); at r = i the signed distance from p to [i - c, i + c] (0 inside). Arrays allowed for both."""
     p = np.asarray(premium, dtype=float)
@@ -98,12 +84,7 @@ def deviation(premium, r_8h):
     return _scalar_or_array(np.where(_is_at_interest(r), band, point))
 
 
-def entry_threshold(round_trip_cost: float, multiple: float = 1.0) -> float:
-    """theta = m * k in premium units (paper eq. 18-19)."""
-    return multiple * round_trip_cost
-
-
-def check_funding_records(funding: pd.DataFrame, tolerance: float = FUNDING_CHECK_TOLERANCE) -> pd.DataFrame:
+def check_funding_records(funding: pd.DataFrame) -> pd.DataFrame:
     """Compare every record's rate with Phi_h(premium); flag formula changes as regimes.
 
     Input columns time, coin, funding_rate, premium. Adds expected_rate, fits (current formula),
@@ -112,8 +93,8 @@ def check_funding_records(funding: pd.DataFrame, tolerance: float = FUNDING_CHEC
     """
     checked = funding.sort_values(["coin", "time"]).reset_index(drop=True)
     checked["expected_rate"] = funding_rate_hourly(checked["premium"].to_numpy())
-    checked["fits"] = (checked["funding_rate"] - checked["expected_rate"]).abs() <= tolerance
-    checked["fits_legacy"] = (checked["funding_rate"] - (checked["premium"] + LEGACY_OFFSET)).abs() <= tolerance
+    checked["fits"] = (checked["funding_rate"] - checked["expected_rate"]).abs() <= FUNDING_CHECK_TOLERANCE
+    checked["fits_legacy"] = (checked["funding_rate"] - (checked["premium"] + LEGACY_OFFSET)).abs() <= FUNDING_CHECK_TOLERANCE
     changed = (checked["coin"] != checked["coin"].shift()) | (checked["fits"] != checked["fits"].shift())
     checked["regime_id"] = changed.groupby(checked["coin"]).cumsum() - 1
     return checked

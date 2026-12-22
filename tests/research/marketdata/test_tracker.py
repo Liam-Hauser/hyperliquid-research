@@ -284,19 +284,22 @@ def test_last_activity_looks_back_minutes_not_a_day():
     assert got == {7: 10_000_600}
 
 
-def test_last_activity_has_a_total_time_budget(caplog):
+def test_last_activity_has_a_total_time_budget(caplog, monkeypatch):
     """Past the budget the remaining connections end at their init_time (a WARNING says so) instead of
     holding a collector start for minutes."""
     import logging
+    from types import SimpleNamespace
 
     import research.marketdata.coverage as cov
 
     clock = [0.0]
+    monkeypatch.setattr(cov, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(cov, "ACTIVITY_BUDGET_S", 60.0)
     session = _ScriptedSession(tick=lambda: clock.__setitem__(0, clock[0] + 10.0))   # 10 s per statement
     session.margin = {"trades": 5 * 60_000, "bbo": 60_000, "asset_ctx": 60_000}
     conns = [_conn(1, 1_000_000), _conn(2, 2_000_000), _conn(3, 3_000_000)]
     with caplog.at_level(logging.WARNING, logger="research.marketdata.coverage"):
-        got = cov.last_activity(session, conns, now_ms=99_000_000, budget_s=60.0, monotonic=lambda: clock[0])
+        got = cov.last_activity(session, conns, now_ms=99_000_000)
     assert got[3] == 3_000_600                      # the newest, fully looked up within the budget
     assert got[1] == 1_000_000                      # budget spent: its own init_time
     assert 2_000_000 <= got[2] <= 2_000_600         # cut short: what was found so far, never below init

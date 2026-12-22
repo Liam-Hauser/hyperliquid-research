@@ -28,6 +28,8 @@ from _fakes import (
     wait_until,
 )
 
+from research.marketdata import collector as collector_mod
+from research.marketdata import ws_client
 from research.marketdata.collector import (
     FUNDING_SYNC_OFFSET_S,
     MarketDataCollector,
@@ -36,13 +38,12 @@ from research.marketdata.collector import (
 from research.marketdata.schema import AssetCtx, Bbo, FundingRate, Trade
 
 CLOSED = websocket.WebSocketConnectionClosedException
-FAST_BACKOFF = {"backoff_initial_s": 0.001, "backoff_max_s": 0.001}
 
 
 def test_message_routing():
     script = [
         lambda ws: ws.connect(1_000),
-        lambda ws: ws.message(trade_msg("BTC", 900, tid=99), 1_005),  # subscribe snapshot
+        lambda ws: ws.message(trade_msg("BTC", 900, tid=99), 1_005),  # replay
         lambda ws: ws.message(bbo_msg("BTC", 1_500, bid="100.0", ask="100.00000003"), 1_510),
         lambda ws: ws.message(trade_msg("BTC", 1_600), 1_610),
     ]
@@ -88,7 +89,7 @@ def test_snapshot_trade_gets_null_at_recv():
     script = [
         lambda ws: ws.connect(1_000),
         lambda ws: ws.message(bbo_msg("BTC", 1_100), 1_110),
-        # first trades message of the connection = subscribe snapshot, whatever its times
+        # first trades message of the connection = replay, whatever its times
         lambda ws: ws.message(trade_msg("BTC", 1_150, tid=5), 1_120),
         # a later message is live even if the exchange clock is behind ours
         lambda ws: ws.message(trade_msg("BTC", 900, tid=6), 1_210),
@@ -139,7 +140,7 @@ def test_trade_not_annotated_with_previous_connections_book():
         lambda ws: ws.message(bbo_msg("BTC", 1_100), 1_110),
         lambda ws: ws.disconnect(),
         lambda ws: ws.connect(2_000),
-        lambda ws: ws.message(trade_msg("BTC", 1_900, tid=99), 2_005),  # subscribe snapshot
+        lambda ws: ws.message(trade_msg("BTC", 1_900, tid=99), 2_005),  # replay
         lambda ws: ws.message(trade_msg("BTC", 2_100), 2_110),
     ]
     collector, _, _, writer, _ = make_collector(script)
@@ -152,7 +153,7 @@ def test_trade_not_annotated_with_previous_connections_book():
 def test_one_sided_book_has_no_mid():
     script = [
         lambda ws: ws.connect(1_000),
-        lambda ws: ws.message(trade_msg("BTC", 900, tid=99), 1_005),  # subscribe snapshot
+        lambda ws: ws.message(trade_msg("BTC", 900, tid=99), 1_005),  # replay
         lambda ws: ws.message(bbo_msg("BTC", 1_100, ask=None), 1_110),
         lambda ws: ws.message(trade_msg("BTC", 1_200), 1_210),
     ]
@@ -311,14 +312,15 @@ def test_exchange_error_message_logged_not_fatal(caplog):
     assert tracker.named("end_run")[0][3] == "shutdown"
 
 
-def _status_driver():
+def _status_driver(monkeypatch):
     """A collector whose status tick is driven by hand (no ws, no timing): returns
     (collector, clock, tick) where tick() runs one _log_status."""
     from types import SimpleNamespace
 
-    collector, _, _, _, _ = make_collector([], stale_warn_s=1)
     clock = FakeClock(now=10_000)
-    collector._clock_ms = clock
+    monkeypatch.setattr(collector_mod, "STALE_WARN_S", 1)
+    monkeypatch.setattr(collector_mod, "now_ms", clock)
+    collector, *_ = make_collector([])
     collector._ws = SimpleNamespace(reconnect_count=0)
     state = {"last": (time.monotonic(), {})}
 
@@ -332,11 +334,15 @@ def _msgs(caplog, level):
     return [r.getMessage() for r in caplog.records if r.levelno == level]
 
 
-def test_stale_warns_once_per_quiet_spell_and_logs_resumption(caplog):
-    collector, clock, tick = _status_driver()
+def test_stale_warns_once_per_quiet_spell_and_logs_resumption(caplog, monkeypatch):
+    collector, clock, tick = _status_driver(monkeypatch)
     collector._last_msg_ms[("trades", "ETH")] = 10_000
     collector._last_msg_ms[("bbo", "ETH")] = 10_000
     with caplog.at_level(logging.INFO, logger="research.marketdata.collector"):
+        clock.now = 11_000                      # quiet for exactly the 1 s limit: not stale yet
+        tick()
+        assert not _msgs(caplog, logging.WARNING)
+        clock.now = 10_000
         for _ in range(3):                      # (trades, ETH) quiet across three ticks
             clock.now += 2_000
             collector._last_msg_ms[("bbo", "ETH")] = clock.now   # bbo stays fresh
@@ -364,8 +370,8 @@ def test_stale_warns_once_per_quiet_spell_and_logs_resumption(caplog):
 
 
 @pytest.mark.parametrize("channel", ["trades", "bbo"])
-def test_resumed_then_quiet_again_between_ticks_does_both(caplog, channel):
-    collector, clock, tick = _status_driver()
+def test_resumed_then_quiet_again_between_ticks_does_both(caplog, monkeypatch, channel):
+    collector, clock, tick = _status_driver(monkeypatch)
     collector._last_msg_ms[(channel, "ETH")] = 10_000
     with caplog.at_level(logging.INFO, logger="research.marketdata.collector"):
         clock.now = 12_000
@@ -379,10 +385,10 @@ def test_resumed_then_quiet_again_between_ticks_does_both(caplog, channel):
         f"stale: no {channel} message for ETH in 2 s", f"stale: no {channel} message for ETH in 3 s"]
 
 
-def test_status_line_has_cpu_and_mem(caplog):
+def test_status_line_has_cpu_and_mem(caplog, monkeypatch):
     import re
 
-    collector, _, tick = _status_driver()
+    collector, _, tick = _status_driver(monkeypatch)
     with caplog.at_level(logging.INFO, logger="research.marketdata.collector"):
         tick()
         tick()
@@ -394,10 +400,8 @@ def test_status_line_has_cpu_and_mem(caplog):
 
 
 def test_status_line_mem_unknown_when_rss_unreadable(caplog, monkeypatch):
-    import research.marketdata.collector as collector_mod
-
     monkeypatch.setattr(collector_mod, "rss_mb", lambda: None)
-    collector, _, tick = _status_driver()
+    collector, _, tick = _status_driver(monkeypatch)
     with caplog.at_level(logging.INFO, logger="research.marketdata.collector"):
         tick()
     (line,) = [m for m in _msgs(caplog, logging.INFO) if m.startswith("status:")]
@@ -532,8 +536,6 @@ def test_ws_error_during_shutdown_ends_run_with_error():
 
 
 def test_dead_writer_stops_run_with_error(monkeypatch, caplog):
-    import research.marketdata.collector as collector_mod
-
     monkeypatch.setattr(collector_mod, "WRITER_CHECK_INTERVAL_S", 0.02)
     script = [lambda ws: ws.connect(1_000)]
     collector, _, tracker, writer, _ = make_collector(
@@ -595,8 +597,6 @@ def test_one_message_uses_one_connection_id():
 
 
 def test_hung_ws_close_cannot_be_double_closed(monkeypatch):
-    import research.marketdata.collector as collector_mod
-
     monkeypatch.setattr(collector_mod, "WS_JOIN_TIMEOUT_S", 0.1)
     entered, release = threading.Event(), threading.Event()
 
@@ -643,7 +643,7 @@ def test_bbo_requests_an_l2book_snapshot_per_coin():
     collector, built, tracker, writer, _ = make_collector(
         [lambda ws: ws.connect(1_000), stop_run], coins=("BTC", "ETH"))
     collector.run()
-    assert built[0].snapshots == [("l2Book", "BTC"), ("l2Book", "ETH")]
+    assert built[0].seeds == [("l2Book", "BTC"), ("l2Book", "ETH")]
     # the snapshot is not a data subscription: no connection_subscriptions row for l2Book
     assert {c[3] for c in tracker.named("add_subscription")} == {"bbo", "trades"}
 
@@ -712,7 +712,7 @@ def test_l2book_ignored_when_bbo_not_requested_or_coin_unknown():
     collector.run()
     assert _bbo_rows(writer) == []
     assert getattr(built[0], "unsubscribed", []) == []
-    assert getattr(built[0], "snapshots", []) == []
+    assert getattr(built[0], "seeds", []) == []
 
 
 def test_malformed_l2book_still_unsubscribes_and_logs_once(caplog):
@@ -735,10 +735,8 @@ def test_too_many_subscriptions_rejected_before_anything_starts():
     from research.marketdata.collector import MAX_WS_SUBSCRIPTIONS
     coins = [f"C{i}" for i in range(MAX_WS_SUBSCRIPTIONS // 3 + 1)]   # x (bbo, trades, l2Book)
     with pytest.raises(ValueError, match="subscriptions"):
-        MarketDataCollector(coins, ["bbo", "trades"], FakeSession, object(), duration_s=1,
-                            tracker=FakeTracker(), writer=FakeWriter())
-    MarketDataCollector(coins, ["trades"], FakeSession, object(), duration_s=1,
-                        tracker=FakeTracker(), writer=FakeWriter())          # 1 per coin: fine
+        MarketDataCollector(coins, ["bbo", "trades"], FakeSession, object(), duration_s=1, writer=FakeWriter())
+    MarketDataCollector(coins, ["trades"], FakeSession, object(), duration_s=1, writer=FakeWriter())   # 1 per coin: fine
 
 
 class RecordingUi:
@@ -809,8 +807,10 @@ def test_failing_ui_is_closed_and_not_ticked_again():
     assert ui.ticks == 1 and ui.closed >= 1
 
 
-def test_snapshot_elapsed_uses_the_run_clock_not_wall_time():
+def test_snapshot_elapsed_uses_the_run_clock_not_wall_time(monkeypatch):
     collector, *_ = make_collector([lambda ws: ws.connect(1_000), stop_run])
+    monkeypatch.setattr(collector_mod, "now_ms", lambda: 5_000)
+    assert collector.snapshot().now_ms == 5_000       # what rates and ages are measured against
     assert collector.snapshot().elapsed_s == 0.0      # before run(): nothing elapsed
     collector.run()
     assert collector.snapshot().elapsed_s >= 0.0
@@ -849,7 +849,7 @@ def test_bbo_only_coins_subscribe_bbo_and_seed_but_not_trades():
     collector, built, tracker, writer, _ = make_collector(script, coins=("BTC", "ETH"), bbo_only=["ETH"])
     collector.run()
     assert built[0].subscriptions == [("bbo", "BTC"), ("bbo", "ETH"), ("trades", "BTC")]
-    assert built[0].snapshots == [("l2Book", "BTC"), ("l2Book", "ETH")]
+    assert built[0].seeds == [("l2Book", "BTC"), ("l2Book", "ETH")]
     assert [row["tid"] for table, row in writer.rows if table.name == "trades"] == [8]
     assert ("trades", "ETH") not in collector._last_msg_ms            # no staleness for it either
 
@@ -857,13 +857,14 @@ def test_bbo_only_coins_subscribe_bbo_and_seed_but_not_trades():
 def test_subscription_cap_counts_bbo_only_coins_as_two():
     from research.marketdata.collector import MAX_WS_SUBSCRIPTIONS
     full = [f"C{i}" for i in range(MAX_WS_SUBSCRIPTIONS // 3)]             # 333 x 3 = 999
-    MarketDataCollector(full, ["bbo", "trades"], FakeSession, object(), duration_s=1,
-                        tracker=FakeTracker(), writer=FakeWriter(), bbo_only=[])
+
+    def build(coins, bbo_only):
+        MarketDataCollector(coins, ["bbo", "trades"], FakeSession, object(), duration_s=1, writer=FakeWriter(), bbo_only=bbo_only)
+
+    build(full, [])
     with pytest.raises(ValueError, match="subscriptions"):
-        MarketDataCollector(full + ["P1"], ["bbo", "trades"], FakeSession, object(), duration_s=1,
-                            tracker=FakeTracker(), writer=FakeWriter(), bbo_only=["P1"])   # 999 + 2
-    MarketDataCollector(full[:-1] + ["P1"], ["bbo", "trades"], FakeSession, object(), duration_s=1,
-                        tracker=FakeTracker(), writer=FakeWriter(), bbo_only=["P1"])       # 996 + 2
+        build(full + ["P1"], ["P1"])            # 999 + 2
+    build(full[:-1] + ["P1"], ["P1"])           # 996 + 2
 
 
 def test_unparseable_message_is_logged_with_its_coin_and_counted(caplog):
@@ -1030,8 +1031,8 @@ def test_a_failing_stale_run_cleanup_does_not_prevent_collection(caplog):
     assert "closing stale runs failed" in caplog.text and tracker.named("start_run")
 
 
-def test_a_failing_status_line_never_ends_the_run_and_logs_once(caplog):
-    collector, clock, tick = _status_driver()
+def test_a_failing_status_line_never_ends_the_run_and_logs_once(caplog, monkeypatch):
+    collector, clock, tick = _status_driver(monkeypatch)
     guard = StubGuard(["warn"], lowest=12.0)
     collector._disk_guard = guard
 
@@ -1049,7 +1050,7 @@ def test_a_failing_status_line_never_ends_the_run_and_logs_once(caplog):
 
 
 def test_a_failing_staleness_check_still_checks_the_disk(caplog, monkeypatch):
-    collector, clock, tick = _status_driver()
+    collector, clock, tick = _status_driver(monkeypatch)
     guard = StubGuard(["stop"], lowest=3.0)
     collector._disk_guard = guard
     monkeypatch.setattr(collector, "_log_staleness", lambda: (_ for _ in ()).throw(RuntimeError("stale bug")))
@@ -1063,7 +1064,6 @@ def test_a_failing_staleness_check_still_checks_the_disk(caplog, monkeypatch):
 def test_a_status_tick_exception_inside_the_run_loop_does_not_end_the_run(monkeypatch):
     script = [lambda ws: ws.connect(1_000)]
     collector, _, tracker, *_ = make_collector(script, duration_s=0.2, status_every_s=0.02)
-    import research.marketdata.collector as collector_mod
     monkeypatch.setattr(collector_mod, "rss_mb", lambda: (_ for _ in ()).throw(RuntimeError("psutil gone")))
     collector.run()
     assert tracker.named("end_run")[0][3] == "shutdown"
@@ -1080,10 +1080,10 @@ def at(clock, ms, value):
     return step
 
 
-def test_reconnect_storm_twenty_cycles():
+def test_reconnect_storm_twenty_cycles(monkeypatch):
     """20 connect/drop cycles with data in between (real ws client): 20 connection rows opened and
     closed with ended_ms = last packet, no row without a connection, no bbo leaking across
-    connections, every subscribe snapshot unannotated."""
+    connections, every replay unannotated."""
     clock = FakeClock(1_000)
     holder = {}
     socks = []
@@ -1103,7 +1103,10 @@ def test_reconnect_storm_twenty_cycles():
         return TIMEOUT
 
     socks.append(ScriptSocket([stop_step]))
-    collector, _, tracker, writer, _ = make_collector(ws_factory=real_ws_factory(socks, **FAST_BACKOFF), clock=clock,
+    monkeypatch.setattr(ws_client, "now_ms", clock)
+    monkeypatch.setattr(ws_client, "BACKOFF_INITIAL_S", 0.001)
+    monkeypatch.setattr(ws_client, "BACKOFF_MAX_S", 0.001)
+    collector, _, tracker, writer, _ = make_collector(ws_factory=real_ws_factory(monkeypatch, socks), clock=clock,
                                                       duration_s=30)
     holder["c"] = collector
     run_with_safety(collector)
@@ -1242,7 +1245,7 @@ def test_open_connection_fails_three_times_then_data_attributed(monkeypatch):
         return TIMEOUT
 
     sock = ScriptSocket([json.dumps(bbo_msg("BTC", 1)), json.dumps(trade_msg("BTC", 2)), stop_step])
-    collector, _, tracker, writer, _ = make_collector(ws_factory=real_ws_factory([sock]), tracker=Flaky(),
+    collector, _, tracker, writer, _ = make_collector(ws_factory=real_ws_factory(monkeypatch, [sock]), tracker=Flaky(),
                                                       duration_s=30)
     holder["c"] = collector
     run_with_safety(collector)
@@ -1252,13 +1255,15 @@ def test_open_connection_fails_three_times_then_data_attributed(monkeypatch):
     assert len(tracker.named("add_subscription")) == 2
 
 
-def test_duration_elapses_during_reconnect_backoff_shuts_down_promptly():
+def test_duration_elapses_during_reconnect_backoff_shuts_down_promptly(monkeypatch):
     """Every connect fails and the backoff is 30 s; a 0.1 s duration still ends the run in well under
     a second (the backoff waits on the stop event)."""
     backoff_s = 30.0
     factory = SocketFactory([OSError("refused")] * 50)
+    monkeypatch.setattr(ws_client, "BACKOFF_INITIAL_S", backoff_s)
+    monkeypatch.setattr(ws_client, "BACKOFF_MAX_S", backoff_s)
     collector, _, tracker, writer, _ = make_collector(
-        ws_factory=real_ws_factory(factory, backoff_initial_s=backoff_s, backoff_max_s=backoff_s), duration_s=0.1)
+        ws_factory=real_ws_factory(monkeypatch, factory), duration_s=0.1)
     started = time.monotonic()
     run_with_safety(collector)
     assert time.monotonic() - started < backoff_s / 3      # waiting out the backoff would take all of it
@@ -1318,7 +1323,7 @@ def test_ctrl_c_during_writer_stop_after_reconnects_closes_each_row_once():
     assert tracker.named("end_run") == [("end_run", 7, 5_000, "error")]
 
 
-def test_writer_submit_raising_is_contained_per_message():
+def test_writer_submit_raising_is_contained_per_message(monkeypatch):
     """A writer.submit bug on one message (ValueError) is logged by the ws client; the connection
     stays up and later messages are still stored."""
     class W(FakeWriter):
@@ -1334,7 +1339,7 @@ def test_writer_submit_raising_is_contained_per_message():
         return TIMEOUT
 
     raw = [json.dumps(bbo_msg("BTC", t)) for t in (1, 2, 3)] + [stop_step]
-    collector, _, tracker, writer, _ = make_collector(ws_factory=real_ws_factory([ScriptSocket(raw)]), writer=W(),
+    collector, _, tracker, writer, _ = make_collector(ws_factory=real_ws_factory(monkeypatch, [ScriptSocket(raw)]), writer=W(),
                                                       duration_s=30)
     holder["c"] = collector
     run_with_safety(collector)

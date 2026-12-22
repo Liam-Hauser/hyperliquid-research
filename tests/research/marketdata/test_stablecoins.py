@@ -1,7 +1,7 @@
 """Stablecoin per coin and the USDC spot pair that converts it; no network."""
 import pytest
 
-from research.marketdata.stablecoins import NO_QUOTES, QuoteInfo, load_stablecoins, resolve_quotes
+from research.marketdata.stablecoins import NO_QUOTES, StableMap, load_stablecoins, resolve_quotes
 
 SPOT = {
     "tokens": [{"index": 0, "name": "USDC", "szDecimals": 8}, {"index": 360, "name": "USDH", "szDecimals": 2},
@@ -44,13 +44,11 @@ def test_one_lookup_maps_every_dex_and_pair():
     assert (m.label("@230"), m.label("@150"), m.label("@1")) == ("USDH/USDC", "USDE/USDC", "@1")
 
 
-def test_resolve_quotes_is_a_view_for_the_requested_coins():
+def test_resolve_quotes_keeps_only_what_the_requested_coins_need():
     q = resolve_quotes(Client(), ["BTC", "ETH", "xyz:NVDA", "flx:GOLD", "flx:OIL", "@230"])
-    assert q.stable_of == {"BTC": "USDC", "ETH": "USDC", "xyz:NVDA": "USDC", "flx:GOLD": "USDH", "flx:OIL": "USDH"}
-    assert q.pair_of == {"USDH": "@230"} and q.labels == {"@230": "USDH/USDC"}
-    assert q.pair_coins == ["@230"]
+    assert q == StableMap({"": "USDC", "xyz": "USDC", "flx": "USDH"}, {"USDH": "@230"})      # not hyna's USDE
     assert q.pair_for("flx:GOLD") == "@230" and q.pair_for("BTC") is None
-    assert resolve_quotes(Client(), ["BTC", "@230"]).pair_of == {}
+    assert resolve_quotes(Client(), ["BTC", "@230"]) == StableMap({"": "USDC"}, {})
 
 
 def test_unknown_collateral_without_a_usdc_pair_fails_clearly():
@@ -60,9 +58,5 @@ def test_unknown_collateral_without_a_usdc_pair_fails_clearly():
         resolve_quotes(Client(), ["unlisted:X"])
 
 
-def test_quote_info_stable_and_label_accessors_and_the_empty_default():
-    q = QuoteInfo({"flx:GOLD": "USDH"}, {"USDH": "@230"}, {"@230": "USDH/USDC"})
-    assert [q.stable(c) for c in ("flx:GOLD", "@230", "BTC")] == ["USDH", "USDC", "-"]
-    assert (q.label("@230"), q.label("BTC")) == ("USDH/USDC", "BTC")
-    assert NO_QUOTES == QuoteInfo({}, {}) and NO_QUOTES.pair_coins == [] and NO_QUOTES.pair_for("BTC") is None
-    assert (NO_QUOTES.stable("BTC"), NO_QUOTES.label("BTC")) == ("-", "BTC")
+def test_nothing_looked_up_means_unknown_not_usdc():
+    assert (NO_QUOTES.stable_of("BTC"), NO_QUOTES.pair_for("BTC"), NO_QUOTES.label("BTC")) == ("?", None, "BTC")
