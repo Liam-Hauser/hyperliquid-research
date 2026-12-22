@@ -115,7 +115,8 @@ def parse_status(doc: dict[str, Any]) -> tuple[CollectorSnapshot, StableMap, Ext
         # an older collector's file lacks the newer optional keys: their defaults apply
         known = {k: doc[k] for k in _SNAPSHOT_KEYS if k in doc}
         snap = CollectorSnapshot(**{**known, "writer": WriterStats(**doc["writer"])}, coins=coins)
-        quotes = StableMap(dict(doc["quotes"]["dex_stable"]), dict(doc["quotes"]["pair_of"]))
+        quotes = StableMap(dict(doc["quotes"]["dex_stable"]), dict(doc["quotes"]["pair_of"]),
+                           dict(doc["quotes"]["spot_quote"]))
         proc = doc.get("process") or {}
         extras = Extras(proc.get("cpu_pct"), proc.get("rss_mb"),
                         tuple((str(t), int(level), str(msg)) for t, level, msg in doc.get("events") or ()),

@@ -193,6 +193,7 @@ def test_keep_deletes_only_older_dumps_of_the_same_database_and_only_after_a_goo
     assert {p.name for p in tmp_path.iterdir()} == {*others, *old}
     tools.fail.clear()
     main(command)
+    others.remove("hl_general_2026-01-01T0000Z.dump.partial")       # left by a killed backup: gone after a good one
     left = {p.name for p in tmp_path.iterdir()} - set(others)
     assert len(left) == 2 and old[2] in left and not left & set(old[:2])
     assert {p.name for p in tmp_path.iterdir()} >= set(others) and capsys.readouterr().out.count("deleted the older") == 2
@@ -390,3 +391,27 @@ def test_an_existing_but_empty_schema_is_not_dropped_without_replace(md_session,
     with pytest.raises(SystemExit, match="market-data schema"):
         restore_database(dump, scratch_url)
     assert _runs_in(scratch_url) == 0                                   # still there, untouched
+
+
+def test_a_dump_of_another_timescaledb_version_is_refused_before_anything_is_dropped(md_session, test_url, scratch_url,
+                                                                                    tmp_path, monkeypatch):
+    dump = _seeded_dump(md_session, test_url, tmp_path)
+    restore_database(dump, scratch_url)
+    engine = create_engine(scratch_url, poolclass=NullPool)
+    with engine.connect() as conn:
+        installed = conn.execute(text("SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'")).scalar()
+    engine.dispose()
+    run_tool = backup._run_tool
+    monkeypatch.setattr(backup, "_run_tool", lambda argv, *rest: run_tool(argv, *rest).replace(
+        f"timescaledb_version\t{installed}", "timescaledb_version\t9.9.9"))
+    with pytest.raises(SystemExit, match=f"made with TimescaleDB 9.9.9 .* this server has {installed}. Nothing was changed"):
+        restore_database(dump, scratch_url, replace=SCRATCH_DB)
+    assert _runs_in(scratch_url) == 2
+
+
+def test_a_suddenly_small_backup_deletes_no_older_one(tmp_path):
+    for name, size in (("db_2026-01-01T0000Z.dump", 900), ("db_2026-01-08T0000Z.dump", 950), ("db_2026-01-15T0000Z.dump", 400)):
+        (tmp_path / name).write_bytes(b"x" * size)
+    with pytest.raises(SystemExit, match="less than half the size .* No old backup was deleted"):
+        backup.delete_old_backups(tmp_path / "db_2026-01-15T0000Z.dump", 2)
+    assert len(list(tmp_path.iterdir())) == 3

@@ -50,7 +50,8 @@ def test_round_trip_is_exact_through_real_json():
     assert doc["version"] == 3
     assert doc["coins"][0] == ["BTC", 73748 * PX, 73749 * PX, 5_000, 400, 4_599_500]   # the whole row
     assert "channels" not in doc and "coins_requested" not in doc
-    assert doc["quotes"] == {"dex_stable": {"": "USDC", "xyz": "USDH"}, "pair_of": {"USDH": "@230"}}
+    assert doc["quotes"] == {"dex_stable": {"": "USDC", "xyz": "USDH"}, "pair_of": {"USDH": "@230"},
+                             "spot_quote": {"@232": "USDH"}}
     assert doc["writer"]["queued"] == 12 and doc["writer"]["written"]["bbo"] == 1_204_331
     back = through_json(snap, QUOTES)[0]
     assert back.coins[1].bid_px is None and back.coins[2].ask_px is None and back.coins[1].last_msg_ms is None

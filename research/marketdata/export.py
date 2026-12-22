@@ -40,12 +40,12 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, text
 
 from research import db
 from research.cli_types import csv_list, utc_time
 from research.data.hl_market_client import default_client
-from research.marketdata.coins import dex_of, is_spot, kind_of
+from research.marketdata.coins import is_spot, kind_of
 from research.marketdata.coverage import ACTIVE_WINDOW_MS, RangeScope, gaps, merge_intervals, scope_range, scope_run, subscription_spans
 from research.marketdata.data import ARROW_TYPES, CHUNK_ROWS, CLOCK_SLACK_MS, column_chunks, database_replay, first_row_ids
 from research.marketdata.parsers import CTX_VALUES
@@ -146,7 +146,7 @@ def export_run(session_factory, run_id: int, out_dir: str | Path, **kwargs) -> E
     collecting gives a snapshot up to `_live_run_cutoff` (``ExportSummary.cutoff_ms``).
 
     ``coins`` limits the export to those coins; ``stablecoins`` (``stablecoins.load_stablecoins``) fills
-    coins.csv's stablecoin column (blank for perps without it); ``selection_file`` (a campaign's selection CSV)
+    coins.csv's stablecoin column (blank without it); ``selection_file`` (a campaign's selection CSV)
     supplies the 24 h volume at selection, else the run's own copy in ``LOG_DIR``.
     If anything fails, the export's files are removed: never a half export that looks complete."""
     now = now_ms()
@@ -231,11 +231,22 @@ def _quotes_in_force(session, pair_ids: list[int], lo_ms: int, now_ms: int) -> t
     return ids, spans
 
 
+def _partly_compressed_days(session_factory) -> set[str]:
+    """The compressed chunks that got rows afterwards (status bit 8), each with the version of its catalog row, so that
+    one compressed and then given another late row counts as changed. Once TimescaleDB's daily job has compressed those
+    rows too, a query in an older snapshot no longer finds them: it is planned from the newest catalog, which says that
+    the uncompressed part is empty. A lock does not stop the job (seen on 2.21.4 and 2.32.3)."""
+    with session_factory() as session:
+        return set(session.scalars(text(
+            "SELECT id || ' ' || xmin FROM _timescaledb_catalog.chunk WHERE status & 8 <> 0")))
+
+
 def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path, *, now_ms: int,
             selection_file: str | Path | None = None,
             coins: list[str] | None = None,
             stablecoins: StableMap | None = None, make_zip: bool = False,
             progress: Callable[[str], None] = lambda _msg: None) -> ExportSummary:
+    partial_before = _partly_compressed_days(session_factory)
     with session_factory() as session:
         # One snapshot of the database for everything read below: whatever a collector writes meanwhile, also one
         # that stalled so long that its run counts as crashed, the files and the coverage agree.
@@ -341,6 +352,9 @@ def _export(session_factory, scope_fn, window: tuple[int, int] | None, out: Path
                     progress(f"{table.name}: {n:,} rows")
             finally:
                 writer.close()
+    if not partial_before <= _partly_compressed_days(session_factory):
+        raise ValueError("TimescaleDB compressed late rows while they were being exported, so some can be missing from "
+                         f"{out}. The job runs once a day and takes minutes: run the same export again")
 
     # -- coins.csv -------------------------------------------------------------------------------
     picked = _selection_volumes(scope, selection_file)
@@ -430,11 +444,11 @@ def run_export(args) -> None:
 
 
 def _stablecoin_cell(coin: str, stables: StableMap | None) -> str:
-    """A perp's stablecoin (blank if unknown); a spot pair's label ("USDH/USDC"), or "USDC" for another spot pair."""
-    if not is_spot(coin):
-        return "" if stables is None or dex_of(coin) not in stables.dex_stable else stables.stable_of(coin)
-    label = coin if stables is None else stables.label(coin)
-    return "USDC" if label == coin else label
+    """The stablecoin a coin is priced in (blank if unknown); a stablecoin's own pair reads "USDH/USDC"."""
+    if stables is None:
+        return ""
+    label = stables.label(coin)
+    return label if label != coin else stables.stable_of(coin).replace("?", "")
 
 
 def _readme(scope: RangeScope, window: tuple[int, int] | None, s: ExportSummary) -> str:
@@ -546,5 +560,5 @@ exchange's record, not something the collector observed: gaps in `coverage.csv` 
   (those can also predate the connection). For pre-trade mids, look up the last `bbo` row with
   `server_time < trade.server_time` instead.
 - **Stablecoins:** prices are in each coin's settlement stablecoin (see `coins.csv`; almost all are USDC).
-  Coins of type `spot` (e.g. `@230`) are stablecoin/USDC pairs collected to convert non-USDC prices.
+  A `spot` coin whose stablecoin cell reads like `USDH/USDC` is the pair that converts such prices to USDC.
 """

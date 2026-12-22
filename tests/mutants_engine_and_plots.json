@@ -58,5 +58,11 @@
   "find": "ConciseDateFormatter(locator, tz=UTC)",
   "replace": "ConciseDateFormatter(locator)",
   "description": "tick labels follow the caller's time zone"
+ },
+ {
+  "file": "research/domain/market_state.py",
+  "find": "found = range(self._length)[index]",
+  "replace": "found = range(len(self._bars))[index]",
+  "description": "an idea can see future bars"
  }
 ]

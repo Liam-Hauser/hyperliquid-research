@@ -166,7 +166,7 @@ def backup_database(url: str, out_dir: Path, *, now_utc: datetime) -> BackupResu
 
 def delete_old_backups(newest: Path, keep: int) -> list[Path]:
     """Delete all but the ``keep`` newest dumps of the same database in ``newest``'s folder; the deleted ones. Goes
-    by the time in the file names, and touches only files named like a backup."""
+    by the time in the file names, and touches only files named like a backup, finished or not."""
     if keep < 1:
         raise ValueError(f"keep must be at least 1, got {keep}")
     stamp = re.compile(r"_\d{4}-\d{2}-\d{2}T\d{4}Z\.dump")
@@ -175,6 +175,13 @@ def delete_old_backups(newest: Path, keep: int) -> list[Path]:
                     if p.name.startswith(database) and stamp.fullmatch(p.name[len(database):])), key=lambda p: p.name)
     others = [p for p in dumps if p != newest]      # a file from a clock that ran ahead must not push out the new one
     old = others[:max(len(others) - (keep - 1), 0)]
+    # Collected data only grows. A much smaller dump means the database was wiped or replaced: keep the old ones.
+    if any(newest.stat().st_size < path.stat().st_size / 2 for path in old):
+        raise SystemExit(f"{newest} is less than half the size of an older backup: is the data still in the database? "
+                         f"No old backup was deleted. If this is right, move the old ones out of {newest.parent}")
+    for path in newest.parent.glob("*.dump.partial"):       # left behind by a backup that was killed, e.g. by a reboot
+        if path.name.startswith(database) and stamp.fullmatch(path.name[len(database):-len(".partial")]):
+            path.unlink()
     for path in old:
         path.unlink()
     return old
@@ -187,6 +194,13 @@ def _refuse_if_in_use(conn: SqlConnection, name: str) -> None:
                                "AND pid <> pg_backend_pid() AND backend_type = 'client backend'")).scalar()
     if others:
         raise SystemExit(f"{others} other connections to {name}; stop the collector and anything else using it first")
+
+
+def _timescaledb_version_of(dump: Path, pg_restore: Path, parsed: URL) -> str | None:
+    """The TimescaleDB version in the dump's own metadata table; None for a dump without one."""
+    metadata = _run_tool([pg_restore, "--data-only", "--table=metadata", "--file=-", dump], parsed, TOOL_TIMEOUT_S)
+    found = re.search(r"^timescaledb_version\t(\S+)", metadata, re.MULTILINE)
+    return found and found.group(1)
 
 
 def restore_database(dump: Path, url: str, *, replace: str | None = None) -> None:
@@ -206,6 +220,7 @@ def restore_database(dump: Path, url: str, *, replace: str | None = None) -> Non
         raise SystemExit(f"no such file: {dump}")
     major, _ = _server_major_and_size(url)   # also proves the target database exists and is reachable
     pg_restore = find_pg_tool("pg_restore", major)
+    dumped = _timescaledb_version_of(dump, pg_restore, parsed)
     engine = db.make_engine(url, connect_args=db.DB_CONNECT_ARGS, poolclass=NullPool)   # fresh session per step
     try:
         with engine.begin() as conn:
@@ -213,6 +228,12 @@ def restore_database(dump: Path, url: str, *, replace: str | None = None) -> Non
             if has_schema and replace is None:
                 raise SystemExit(f"database {name!r} already has the market-data schema (a runs table); restoring "
                                  f"would mix two databases. To wipe it first: --replace {name}")
+            # without a wipe, an extension that is already there stays; else the server's default version is created
+            version = "default_version" if has_schema else "coalesce(installed_version, default_version)"
+            offered = conn.execute(text(f"SELECT {version} FROM pg_available_extensions WHERE name = 'timescaledb'")).scalar()
+            if dumped and dumped != offered:
+                raise SystemExit(f"{dump.name} was made with TimescaleDB {dumped} and restores only onto exactly that version; "
+                                 f"this server has {offered or 'none'}. Nothing was changed")
             if replace is not None:
                 _refuse_if_in_use(conn, name)
             if has_schema:

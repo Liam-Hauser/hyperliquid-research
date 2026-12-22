@@ -43,6 +43,9 @@ logger = logging.getLogger(__name__)
 
 MAX_BATCH_ROWS = 5000
 MAX_BATCH_AGE_S = 2.0
+# TimescaleDB's compression job can block inserts into an old day for as long as a backup runs. Give up, so that the
+# batch is retried like any outage and the queue cap applies, instead of waiting while the queue grows without limit.
+LOCK_TIMEOUT = "30s"
 RETRY_DELAYS_S = (1, 2, 5, 10, 30)  # the last delay repeats
 WARN_QUEUE_ROWS = 200_000
 MAX_QUEUE_ROWS = 1_000_000
@@ -78,6 +81,7 @@ def _insert_rows(session: Any, table: Table, rows: list[dict[str, Any]]) -> None
               else [(row[columns[0]],) for row in rows])
     try:
         with dbapi.cursor() as cursor:
+            cursor.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
             execute_values(cursor, sql, values, page_size=max(len(values), 1))
     except psycopg2.Error as exc:
         # Mark disconnects the way SQLAlchemy itself would (e.g. "SSL SYSCALL error: EOF" arrives as

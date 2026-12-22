@@ -322,7 +322,9 @@ class _Folder:
     """An export folder: bbo.parquet, trades.parquet, asset_ctx.parquet, funding.parquet, coverage.csv, coins.csv
     (older folders have no ``replay`` column, nor the ctx and funding files). Coins are known by name only, so a perp
     and a spot asset of one name would be mixed (Hyperliquid's spot pairs are named "@230" or "PURR/USDC", never like a
-    perp). If the stablecoin lookup failed at export time, that column is blank: every ``stable`` is "?"."""
+    perp). If the stablecoin lookup failed at export time, that column is blank: every ``stable`` is "?".
+    Folders written before 2026-12-22 call every spot pair USDC-priced, also one quoted in USDH, USDE or USDT0: export
+    those again."""
 
     def __init__(self, path: Path):
         if not (path / "coins.csv").is_file():
@@ -378,8 +380,8 @@ class _Folder:
         return {**got, "ms": ms, "recv": _ints(got["local_recv_time"]), "replay": _numpy(got["replay"])}
 
     def stables(self, names: list[str]) -> tuple[dict[str, str], dict[str, str]]:
-        """As ``_Database.stables``, from coins.csv: a blank cell is an unknown stablecoin ("?"), a spot pair's
-        cell reads "USDH/USDC" (priced in USDC)."""
+        """As ``_Database.stables``, from coins.csv: a blank cell is an unknown stablecoin ("?"), the cell of a
+        stablecoin's own pair reads "USDH/USDC" (priced in USDC)."""
         _unknown(names, self.coins)
         cell = {coin: row["stablecoin"] for coin, row in self.coins.items()}
         return ({n: cell[n].split("/")[-1] or "?" for n in names},
@@ -425,7 +427,7 @@ def _loaded_stable_map() -> StableMap:
 
 def _stable_map() -> StableMap:
     """Coin -> stablecoin, from the Hyperliquid API once per process. API unreachable: one WARNING and the
-    map that needs no lookup (native perps and spot pairs in USDC; a HIP-3 dex is "?", so its ``usdc_rate``
+    map that needs no lookup (native perps in USDC; HIP-3 dexes and spot pairs are "?", so their ``usdc_rate``
     is NaN, never guessed), for ``_STABLECOIN_RETRY_S`` before the next try."""
     global _stablecoin_lookup_failed_s
     offline = StableMap({"": USDC}, {})
@@ -436,7 +438,7 @@ def _stable_map() -> StableMap:
     try:
         return _loaded_stable_map()
     except Exception as exc:  # noqa: BLE001 - stored data stays readable offline
-        logger.warning("could not look up the stablecoins (%s); HIP-3 coins get stable '?' and a NaN usdc_rate "
+        logger.warning("could not look up the stablecoins (%s); HIP-3 coins and spot pairs get stable '?' and a NaN usdc_rate "
                        "until the Hyperliquid API is reachable (asked again after %g s)", exc, _STABLECOIN_RETRY_S)
         _stablecoin_lookup_failed_s = time.monotonic()
         return offline
@@ -549,7 +551,7 @@ def load_bbo(coins: str | Sequence[str], start, end, *, source=None) -> pd.DataF
     pair's first row, in a gap of the pair's bbo coverage and after it until the pair's next row, or when the
     pair was not collected
     (never guessed). The coin -> stablecoin map comes from the Hyperliquid API, once per process; when the API is
-    unreachable a WARNING is logged and a HIP-3 coin's ``stable`` is "?" with a NaN ``usdc_rate``, also for the
+    unreachable a WARNING is logged and the ``stable`` of a HIP-3 coin or spot pair is "?" with a NaN ``usdc_rate``, also for the
     reads in the minute after it (then the API is asked again)."""
     lo, hi = _range(start, end)
     names = _names(coins)

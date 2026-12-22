@@ -145,8 +145,10 @@ def test_coin_rows_list_stablecoin_pairs_last_and_fill_usdc_only_when_a_coin_is_
     assert (btc.rate, nvda.rate) == ("12.5", "-")                      # no rate yet: a dash, not 0.0
     assert (btc.bbo, btc.trades, btc.last, btc.level) == ("5,000", "400", "0s", "g")
     unknown = coin_rows(snap, NO_QUOTES, {})[0]
-    foreign = make_snap(0, coins=[*coins, CoinSnapshot("@232", PX, PX, 1, 0, 0)])      # not one of the known USDC pairs
-    assert coin_rows(foreign, QUOTES, {})[-1].stable == "?"
+    foreign = make_snap(0, coins=[*coins, CoinSnapshot("@232", 2000 * PX, 2002 * PX, 1, 0, 0), CoinSnapshot("@9", PX, PX, 1, 0, 0)])
+    hype, stranger = coin_rows(foreign, QUOTES, {})[-2:]
+    assert (hype.stable, hype.stable_level, hype.usdc) == ("USDH", "c", "1990.995")      # as nvda: USDH/USDC is 0.995
+    assert (stranger.stable, stranger.usdc) == ("?", "-")
     assert (unknown.usdc, unknown.stable, unknown.stable_level) == ("", "?", "")   # no non-USDC coin: no such column
 
 

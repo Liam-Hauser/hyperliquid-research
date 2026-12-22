@@ -390,7 +390,7 @@ def run_with_safety(collector, timeout_s=10):
 
 # -- display snapshots --------------------------------------------------------------------------
 
-QUOTES = StableMap({"": "USDC", "xyz": "USDH"}, {"USDH": "@230"})
+QUOTES = StableMap({"": "USDC", "xyz": "USDH"}, {"USDH": "@230"}, {"@232": "USDH"})
 
 
 def make_snap(n_coins=2, **kw):

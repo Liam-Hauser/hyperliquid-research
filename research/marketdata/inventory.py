@@ -133,7 +133,7 @@ def build_inventory(coverage, counts, stables: StableMap | None, now_ms: int) ->
         spot = is_spot(name)
         coins.append(CoinInventory(
             coin=name, label=stables.label(name) if spot and stables else None,
-            stablecoin=stables.stable_of(name) if stables else "USDC" if spot else None,
+            stablecoin=stables.stable_of(name) if stables else None,
             intervals=intervals,
             bbo_rows=(bbo[0] if bbo else 0) if counts else None,
             trade_rows=(trades[0] if trades else 0) if counts else None,

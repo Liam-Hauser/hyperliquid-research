@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from research.marketdata import export
 from research.marketdata.export import export_range, export_run
@@ -677,3 +677,41 @@ def test_a_range_has_the_trades_in_it_that_a_later_connection_replayed(md_sessio
     summary = export_range(md_session_factory, START, END, tmp_path / "o")
     rows = {r["tid"]: r["replay"] for r in pq.read_table(tmp_path / "o" / "trades.parquet").to_pylist()}
     assert set(rows) == {1, 2, 5, 77} and rows[77] is True and len(summary.run_ids) == 2
+
+
+@pytest.mark.parametrize("then_another", [False, True])
+def test_an_export_fails_when_timescaledb_compresses_late_rows_meanwhile(md_engine, md_session, md_session_factory, tmp_path,
+                                                                         then_another):
+    """The daily job rewrites a compressed day that got late rows. Done between snapshot and read, the export misses them."""
+    run_id = _seed(md_session)
+    md_session.commit()
+    [w] = md_session.scalars(select(Asset.id).where(Asset.name == "W"))
+    [conn] = md_session.scalars(select(Connection.id).where(Connection.run_id == run_id, Connection.init_time == T0))
+    md_session.commit()
+
+    def on_chunks(function: str) -> None:
+        with md_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as other:
+            other.execute(text(f"SELECT {function}(c, true) FROM show_chunks('trades') c"))
+
+    def add_late_trade(tid: int) -> None:
+        md_session.add(Trade(coin_id=w, connection_id=conn, tid=tid, server_time=T0 + 40, local_recv_time=T0 + 40, side="B",
+                             px=PX, sz=PX))
+        md_session.commit()
+
+    try:
+        on_chunks("compress_chunk")
+        add_late_trade(1000)
+
+        def recompress(line: str) -> None:
+            if line.startswith("bbo"):
+                on_chunks("compress_chunk")
+            elif then_another and line.startswith("trades"):        # its day is partly compressed again at the end
+                add_late_trade(1001)
+
+        with pytest.raises(ValueError, match="run the same export again"):
+            export_run(md_session_factory, run_id, tmp_path / "o", progress=recompress)
+        assert not (tmp_path / "o" / "coins.csv").exists()                  # so nothing loads it as an export
+        export_run(md_session_factory, run_id, tmp_path / "o")
+        assert 1000 in set(pq.read_table(tmp_path / "o" / "trades.parquet")["tid"].to_pylist())
+    finally:
+        on_chunks("decompress_chunk")

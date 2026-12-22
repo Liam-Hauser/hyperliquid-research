@@ -3,7 +3,7 @@ import threading
 
 import pytest
 from _fakes import make_asset
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import OperationalError
 
 from research.marketdata import writer as writer_module
@@ -319,3 +319,19 @@ def test_reload_skips_poison_row_and_inserts_the_rest(md_session, md_session_fac
     errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
     assert any("'tid': 2" in m for m in errors)
     assert any("1 bad row" in m for m in errors)
+
+
+def test_a_blocked_insert_gives_up_and_is_retried(md_session, md_session_factory, patch_writer):
+    """TimescaleDB's compression job can hold a lock for as long as a backup runs; a writer that waited would not cap its queue."""
+    coin_id = make_asset(md_session)
+    gave_up = threading.Event()
+    patch_writer(MAX_BATCH_AGE_S=0.05, LOCK_TIMEOUT="100ms", RETRY_DELAYS_S=(0.05,), sleep=lambda _delay: gave_up.set())
+    with md_session_factory() as blocker:
+        blocker.execute(text("LOCK TABLE trades IN EXCLUSIVE MODE"))
+        writer = BatchWriter(md_session_factory)
+        writer.start()
+        writer.submit(Trade.__table__, _trade_row(coin_id))
+        assert gave_up.wait(10)
+        blocker.rollback()
+    writer.stop(timeout_s=30)
+    assert _trade_tids(md_session_factory) == [1]

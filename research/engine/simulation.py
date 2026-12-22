@@ -4,7 +4,7 @@ from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from research.domain.market_state import AssetState, Bar
+from research.domain.market_state import AssetState, Bar, BarHistory
 from research.engine.execution_models import ExecutionModel, Fill
 from research.engine.ledger import PortfolioLedger
 from research.ideas.base import Idea, Intent
@@ -76,7 +76,7 @@ class SimulationEngine:
                 fills = [fill for resting in self.resting[asset] for fill in self.execution_model.fill(resting, bar)]
                 self.ledger.apply(asset, fills)  # applied in fill()'s returned order
 
-                history = tuple(asset_bars[: idx + 1])  # through and including bar_k -- now fully realized
+                history = BarHistory(asset_bars, idx + 1)  # through and including bar_k -- now fully realized
                 position_qty, position_avg_px, cum_funding_usd = self.ledger.position_snapshot(asset)
                 state = AssetState(bar_history=history, position_qty=position_qty,
                                     position_avg_px=position_avg_px, cum_funding_usd=cum_funding_usd)

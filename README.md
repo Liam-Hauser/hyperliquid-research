@@ -267,7 +267,8 @@ Read these before estimating anything:
 `selection_<stamp>.csv` for a run whose coins were picked by volume (the coins and their volumes; `export` reads it),
 and, only when something went wrong, `unwritten_<stamp>.jsonl` (rows the database could not take; empty is the normal state)
 and `quarantine_<stamp>.jsonl` (rows it rejected as malformed: fix the cause before reloading). Reload an unwritten file
-once the database is reachable (it inserts with `ON CONFLICT DO NOTHING` and returns the number inserted):
+**once**, when the database is reachable again and before the next run if you can, then rename it to `done_...`: a second
+reload stores its bbo rows twice (only trades have a key), and rows reloaded after a restart can show up as a gap in `load_gaps`:
 
 ```python
 from research import db

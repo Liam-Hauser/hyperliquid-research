@@ -27,5 +27,14 @@
  {"file": "research/marketdata/backup.py", "find": "                _refuse_if_in_use(conn, name)\n                conn.execute(text(\"DROP", "replace": "                conn.execute(text(\"DROP", "description": "--replace does not look again once the tables are locked"},
  {"file": "research/marketdata/backup.py", "find": "conn.execute(text(\"SELECT pg_stat_clear_snapshot()\"))      #", "replace": "pass      #", "description": "the second look repeats the first answer"},
  {"file": "research/marketdata/backup.py", "find": "difference_update_query([\"password\"]).", "replace": "difference_update_query([]).", "description": "a password in the URL query is on the command line"},
- {"file": "research/marketdata/backup.py", "find": "query.replace(\"+\", \"%20\")", "replace": "query", "description": "spaces in a URL parameter do not reach the tools"}
+ {"file": "research/marketdata/backup.py", "find": "query.replace(\"+\", \"%20\")", "replace": "query", "description": "spaces in a URL parameter do not reach the tools"},
+ {"file": "research/marketdata/stablecoins.py", "find": "self.spot_quote.get(coin, \"?\")", "replace": "USDC", "description": "every spot pair is priced in USDC again"},
+ {"file": "research/marketdata/stablecoins.py", "find": "for t in {*collateral.values(), *quote.values()}", "replace": "for t in {*collateral.values()}", "description": "no conversion pair for a stablecoin only spot pairs use"},
+ {"file": "research/marketdata/stablecoins.py", "find": "needed = sorted({*dex_stable.values(), *spot_quote.values()} - {USDC})", "replace": "needed = sorted({*dex_stable.values()} - {USDC})", "description": "the collector skips the conversion pair of a spot pair"},
+ {"file": "research/marketdata/view.py", "find": "if quotes.stable_of(coin) == USDC:", "replace": "if quotes.stable_of(coin) in (USDC, \"?\"):", "description": "an unknown stablecoin counts as USDC in the dashboard"},
+ {"file": "research/marketdata/export.py", "find": "stables.stable_of(coin).replace(\"?\", \"\")", "replace": "\"USDC\"", "description": "an export calls every coin USDC"},
+ {"file": "research/marketdata/backup.py", "find": "if dumped and dumped != offered:", "replace": "if False:", "description": "a dump of another TimescaleDB version wipes the target and then fails"},
+ {"file": "research/marketdata/export.py", "find": "if not partial_before <= _partly_compressed_days(session_factory):", "replace": "if False:", "description": "late rows compressed during an export go missing without a word"},
+ {"file": "research/marketdata/backup.py", "find": "newest.stat().st_size < path.stat().st_size / 2", "replace": "False", "description": "the backup of an emptied database pushes out the good ones"},
+ {"file": "research/marketdata/export.py", "find": "SELECT id || ' ' || xmin FROM", "replace": "SELECT id || '' FROM", "description": "a day compressed and then given another late row looks unchanged"}
 ]

@@ -26,6 +26,9 @@ class _SinkSession:
     def cursor(self):
         return nullcontext(self)
 
+    def execute(self, sql):
+        """The writer's SET LOCAL."""
+
     def get_bind(self):
         return SimpleNamespace(dialect=SimpleNamespace(is_disconnect=self.sink.is_disconnect))
 

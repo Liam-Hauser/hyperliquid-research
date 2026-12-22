@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 from research.marketdata.coins import is_spot
 from research.marketdata.diskguard import STOP_GB, warn_level_gb
-from research.marketdata.stablecoins import StableMap
+from research.marketdata.stablecoins import USDC, StableMap
 from research.marketdata.status_file import STALE_AFTER_S, CoinSnapshot, CollectorSnapshot, Extras
 from research.marketdata.units import PX_SCALE, from_fixed
 from research.marketdata.writer import WriterStats
@@ -149,11 +149,11 @@ class CoinRow:
 
 def _usdc_mid(coin: str, mid: float, quotes: StableMap, books: dict[str, CoinSnapshot]) -> str:
     """``mid`` in USDC: unchanged for USDC-priced coins, times the stablecoin/USDC pair's live mid
-    otherwise ("-" until that pair has a book). Display only; stored prices stay raw."""
-    pair = quotes.pair_for(coin)
-    if pair is None:
+    otherwise ("-" until that pair has a book, or when the coin's stablecoin is unknown). Display only; stored
+    prices stay raw."""
+    if quotes.stable_of(coin) == USDC:
         return f"{mid:.8g}"
-    p = books.get(pair)
+    p = books.get(quotes.pair_for(coin) or "")
     if p is None or p.bid_px is None or p.ask_px is None:
         return "-"
     return f"{mid * (p.bid_px + p.ask_px) / 2 / PX_SCALE:.8g}"
@@ -181,7 +181,7 @@ def coin_rows(snap: CollectorSnapshot, quotes: StableMap, rates: dict[str, float
         else:
             spread = mid = "-"
             usdc = "-" if convert else ""
-        stable = "?" if is_spot(c.coin) and c.coin not in pairs else quotes.stable_of(c.coin)
+        stable = quotes.stable_of(c.coin)
         rows.append(CoinRow(
             quotes.label(c.coin), level, stable, "" if stable in ("USDC", "?") else "c",
             fmt_price(bid), fmt_price(ask), spread, mid, usdc,

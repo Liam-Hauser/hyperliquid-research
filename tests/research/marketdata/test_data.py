@@ -446,9 +446,9 @@ def test_reads_work_offline_and_never_guess_an_unknown_stablecoin(md_session, md
     with caplog.at_level(logging.WARNING, logger="research.marketdata.data"):
         bbo = data.load_bbo(["BTC", "@230", "xyz:AAA"], DAY, DAY + 30 * M, source=md_session_factory)
     assert [r.levelno for r in caplog.records] == [logging.WARNING] and "no network" in caplog.text
-    assert bbo.groupby("coin")["stable"].first().to_dict() == {"@230": "USDC", "BTC": "USDC", "xyz:AAA": "?"}
+    assert bbo.groupby("coin")["stable"].first().to_dict() == {"@230": "?", "BTC": "USDC", "xyz:AAA": "?"}
     rate = bbo.groupby("coin")["usdc_rate"]
-    assert rate.apply(lambda s: s.eq(1.0).all()).to_dict() == {"@230": True, "BTC": True, "xyz:AAA": False}
+    assert rate.apply(lambda s: s.eq(1.0).all()).to_dict() == {"@230": False, "BTC": True, "xyz:AAA": False}
     assert bbo.loc[bbo["coin"] == "xyz:AAA", "usdc_rate"].isna().all()           # never 1.0 for an unknown
     assert data.load_trades("BTC", DAY, DAY + 30 * M, source=md_session_factory)["tid"].tolist() == [6]
 
@@ -520,6 +520,25 @@ def test_a_perp_wins_over_a_same_named_spot_asset(md_session, md_session_factory
     md_session.add_all([_bbo(spot, c, DAY + 1, 1.0, 2.0), _bbo(perp, c, DAY + 2, 5.0, 6.0)])
     md_session.commit()
     assert data.load_bbo("PURR", DAY, DAY + H, source=md_session_factory)["bid_px"].tolist() == [5.0]
+
+
+def test_a_spot_pair_quoted_in_another_stablecoin_is_converted_like_a_perp(md_session, md_session_factory, tmp_path, monkeypatch):
+    """HYPE/USDH at 40, USDH/USDC at (1.0 + 1.004) / 2 = 1.002; from the database and from an export folder."""
+    from research.marketdata.export import export_range
+    stables = StableMap({"": "USDC"}, {"USDH": "@230"}, {"@230": "USDC", "@232": "USDH", "@107": "USDC"})
+    monkeypatch.setattr(data, "_stable_map", lambda: stables)
+    hype, pair, plain = (_asset(md_session, name, "spot", 10_000 + int(name[1:])) for name in ("@232", "@230", "@107"))
+    conn = _conn(md_session, DAY, DAY + H)
+    for coin in (hype, pair, plain):
+        _sub(md_session, conn, coin, DAY)
+    md_session.add_all([_bbo(pair, conn, DAY + 1_000, 1.0, 1.004), _bbo(hype, conn, DAY + 2_000, 40.0, 40.0),
+                        _bbo(plain, conn, DAY + 2_000, 41.0, 41.0)])
+    md_session.commit()
+    export_range(md_session_factory, DAY, DAY + H, tmp_path / "out", stablecoins=stables)
+    for source in (md_session_factory, tmp_path / "out"):
+        got = data.load_bbo(["@232", "@107"], DAY, DAY + H, source=source).set_index("coin")
+        assert got["stable"].to_dict() == {"@107": "USDC", "@232": "USDH"}
+        assert got["usdc_rate"].to_dict() == pytest.approx({"@107": 1.0, "@232": 1.002})
 
 
 # -- export folders as a source ----------------------------------------------------------------------------
