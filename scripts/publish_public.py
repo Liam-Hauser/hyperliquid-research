@@ -43,7 +43,8 @@ DROPPED_GLOBS = (
     "docs/collector-optional.md",
     "scripts/*.ps1", "tests/mutants_server.json",
     "tests/scripts/_powershell.py", "tests/scripts/test_alert.py", "tests/scripts/test_common.py", "tests/scripts/test_doctor.py",
-    "tests/scripts/test_install_collector_task.py", "tests/scripts/test_runbook.py", "tests/scripts/test_supervisor.py",
+    "tests/scripts/test_install_collector_task.py", "tests/scripts/test_runbook.py",
+    "tests/scripts/test_setup_server.py", "tests/scripts/test_supervisor.py",
     "tests/scripts/test_task_scheduler.py",
     # the live-trading bot: gone because history starts at PUBLIC_ROOT_COMMIT; listed so the check proves it
     "alembic.ini", "alembic/*", "db/*", "config.py", "dashboard.py", "funding_bot.py", "hl_client.py",

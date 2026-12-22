@@ -1,7 +1,7 @@
 [
  {"file": "scripts/publish_public.py", "find": "    \"CLAUDE.md\",\n", "replace": "", "description": "drop rule: CLAUDE.md no longer dropped"},
  {"file": "scripts/publish_public.py", "find": "    \"docs/superpowers/plans/*\",\n", "replace": "", "description": "drop rule: plans no longer dropped"},
- {"file": "scripts/publish_public.py", "find": "    \"scripts/*.ps1\",\n", "replace": "    \"scripts/*.py\",\n", "description": "drop rule: wrong extension in scripts glob"},
+ {"file": "scripts/publish_public.py", "find": "\"scripts/*.ps1\", ", "replace": "\"scripts/*.py\", ", "description": "drop rule: wrong extension in scripts glob"},
  {"file": "scripts/publish_public.py", "find": "\"--invert-paths\", ", "replace": "", "description": "filter keeps only the dropped paths (invert missing)"},
  {"file": "scripts/publish_public.py", "find": "\"--replace-text\", str(rules_file),", "replace": "", "description": "redaction not applied"},
  {"file": "scripts/publish_public.py", "find": "    f\"regex:{_WEB_HOST},?\\\\s+(?=unrelated|website)==>\",\n", "replace": "", "description": "web host rule removed"},

@@ -79,10 +79,7 @@ def md_engine():
     missing = REQUIRED_TABLES - set(inspect(engine).get_table_names())
     if missing:
         pytest.exit(
-            f"{TEST_DB_NAME} is missing {sorted(missing)}. Create it and build the tables:\n"
-            f"  createdb {TEST_DB_NAME}\n"
-            "  python -m alembic -c alembic_marketdata/alembic_marketdata.ini "
-            "-x db_url=$env:MARKET_DATA_TEST_DATABASE_URL upgrade head  (PowerShell)",
+            f"{TEST_DB_NAME} is missing {sorted(missing)}. Build the tables: python -m research.cli init-db",
             returncode=1,
         )
 

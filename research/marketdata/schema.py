@@ -28,10 +28,30 @@ from sqlalchemy import (
     Integer,
     PrimaryKeyConstraint,
     String,
+    inspect,
     text,
 )
 from sqlalchemy.dialects.postgresql import ENUM
+from sqlalchemy.engine import Connection as SqlConnection
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+# The schema revision this code is written for, under each of the two chains that can have built a database: the table
+# where the chain keeps its revision -> that revision. A schema change updates both.
+SCHEMA_REVISIONS = {
+    "alembic_version": "cebb650c0520",                          # market_making_hyperliquid's chain (the owner's databases)
+    "alembic_version_hl_research": "market_data_baseline",      # alembic_marketdata/
+}
+
+
+def schema_problem(conn: SqlConnection) -> str | None:
+    """Why this database is not at the revision this code expects; None if it is. Read-only."""
+    tables = set(inspect(conn).get_table_names())
+    for table, expected in SCHEMA_REVISIONS.items():
+        if table in tables:
+            found = sorted(conn.execute(text(f"SELECT version_num FROM {table}")).scalars())
+            return None if found == [expected] else (
+                f"its schema is at revision {', '.join(found) or 'none'}, this code expects {expected}")
+    return "it has no schema revision, so neither known Alembic chain built it"
 
 
 class MarketDataBase(DeclarativeBase):

@@ -108,24 +108,22 @@ Activate it, then:
 python -m pip install -r requirements-dev.txt -c constraints.txt
 ```
 
-**2. Databases and `.env`.** PostgreSQL with the TimescaleDB extension. Create two empty databases and build the
-market-data tables in each with this repo's baseline migration (`alembic_marketdata/`):
+**2. `.env` and databases.** PostgreSQL 17 with the TimescaleDB extension (on PostgreSQL 17.12 or newer,
+every scheduled job of TimescaleDB before 2.32.1 fails, so nothing is compressed). Copy `.env.example` to `.env` and set
+`MARKET_DATA_DATABASE_URL` (`hl_general`, the collection database) and `MARKET_DATA_TEST_DATABASE_URL`
+(`hl_general_test`, tests only: they delete every row of it). The collector refuses a missing URL and the
+other-system or test databases it must never touch. Then create both databases and build their tables:
 
 ```
-createdb hl_general
-createdb hl_general_test
-python -m alembic -c alembic_marketdata/alembic_marketdata.ini -x db_url=<hl_general URL> upgrade head
-python -m alembic -c alembic_marketdata/alembic_marketdata.ini -x db_url=<hl_general_test URL> upgrade head
+python -m research.cli init-db
 ```
+
+It can be repeated: a database that already has tables is checked, never changed. The tables come from this repo's
+baseline migration (`alembic_marketdata/`).
 
 The baseline equals the schema of a separate, private schema repository (`market_making_hyperliquid`), which the
 owner's own databases are migrated with; a test builds both and compares them object by object, and the baseline
 refuses a database that chain already manages.
-
-Then copy `.env.example` to `.env` and set
-`MARKET_DATA_DATABASE_URL` (`hl_general`, the collection database) and `MARKET_DATA_TEST_DATABASE_URL`
-(`hl_general_test`, tests only: they delete every row of it). The collector refuses a missing URL and the
-other-system or test databases it must never touch.
 
 **3. First collection** (30 minutes, live dashboard; Ctrl+C once stops it cleanly). Coin names are exact and
 case-sensitive (`kPEPE`), HIP-3 perps carry their dex (`xyz:NVDA`); a wrong name fails before anything is recorded.
@@ -176,6 +174,7 @@ Every example starts with `python -m research.cli`.
 | `export` | Writes a run, or a time range across runs, to Parquet + CSV | `--run N` or `--start`/`--end`; `--coins`; `--zip`; `--out` | `export --run 17 --zip` |
 | `arb-backtest` | Perp vs Hyperliquid spot arbitrage backtest: every cell of the realism ladder (L0 paper-ideal, L1 fees, L2 hourly closes plus an assumed spread) to `arb_output/<UTC time>/`; reads only ([spec](docs/superpowers/specs/2026-12-06-random-maturity-arb-backtester-design.md)) | `--coins` (default BTC,ETH,SOL,HYPE,ZEC), `--thin`; `--start`, `--end`; `--levels`; `--rates aave` (the paper's interest rate) or `--rates 5%,10%`; `--rate-csv`; `--allow-short-spot --borrow-annual-pct`; `--source`; `--workers` | `arb-backtest --start 2023-05-12 --end 2026-12-06`<br>`arb-backtest --start 2023-05-12 --end 2026-12-06 --rates aave` |
 | `arb-pairs` | Every native perp vs Hyperliquid spot pair candidate (base token matches and spot mid within 1 % of the perp mid, flagged `within_band`; curated pairs are always listed, even outside the band) with both 24 h volumes, deviation, spot age and `in_curated`; non-USDC quotes are listed and marked in `quote`; reads only; promoting a candidate is an edit to `SPOT_PAIRS` | `--csv` | `arb-pairs` |
+| `init-db` | Creates the databases named in `.env` if missing and builds the tables in an empty one | | `init-db` |
 | `backup` | Dumps the whole database to one file (works while a collector runs) | `--out DIR` (default `backups/`); `--keep N` deletes all but the N newest dumps afterwards | `backup --out E:\backups` |
 | `restore` | Loads a dump into an empty database | `--from FILE`; `--replace <database name>` | `restore --from E:\backups\hl_general_2026-11-22T1830Z.dump` |
 | `backfill` | Downloads candles of one market into the reference database (funding: `backfill-funding`) | `--dex`, `--ticker`, `--start`, `--end` | `backfill --dex para --ticker BIRD --start 2026-01-01 --end 2026-03-01` |

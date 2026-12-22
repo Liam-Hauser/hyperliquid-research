@@ -13,9 +13,11 @@ from sqlalchemy.orm import Session, sessionmaker
 load_dotenv()  # at import, so a test that unsets a variable it needs stays unset
 
 MARKET_DB_ENV = "MARKET_DATA_DATABASE_URL"
+MARKET_TEST_DB_ENV = "MARKET_DATA_TEST_DATABASE_URL"
+MARKET_TEST_DB_NAME = "hl_general_test"      # its tests delete every row, so they accept no other name
 # Databases that belong to other systems or are test databases: never collect or restore into these.
 DENIED_DATABASES = frozenset({
-    "mm_test", "mm_test_pytest", "research_test", "perp_pairs", "perp_pairs_test", "hl_general_test",
+    "mm_test", "mm_test_pytest", "research_test", "perp_pairs", "perp_pairs_test", MARKET_TEST_DB_NAME,
 })
 # Engine settings for every long-lived market-data connection: fail a connect within 10 s and notice a
 # dead server through TCP keepalives (~60 s) instead of hanging on a half-open socket. No
@@ -39,18 +41,24 @@ def refuse_denied_database(database: str | None, action: str) -> None:
                          f"{sorted(DENIED_DATABASES)}")
 
 
+def database_name(env: str) -> str:
+    """The database the URL in ``env`` connects to; SystemExit if it is malformed or does not say so plainly."""
+    try:
+        url = make_url(database_url(env))
+    except ArgumentError:
+        raise SystemExit(f"{env} is not a valid database URL") from None
+    if not url.database:
+        raise SystemExit(f"{env} names no database; it must end in /hl_general (see README)")
+    if "dbname" in url.query:
+        raise SystemExit(f"{env} must not have a dbname parameter: it overrides the database named in the path")
+    return url.database
+
+
 def market_database_url(action: str) -> str:
     """The market-data database URL for a command that writes to it (``action``: "collect into"), or
     SystemExit if it is malformed, names no database or names a denied one."""
-    url = database_url()
-    try:
-        database = make_url(url).database
-    except ArgumentError:
-        raise SystemExit(f"{MARKET_DB_ENV} is not a valid database URL") from None
-    if not database:
-        raise SystemExit(f"{MARKET_DB_ENV} names no database; it must end in /hl_general (see README)")
-    refuse_denied_database(database, action)
-    return url
+    refuse_denied_database(database_name(MARKET_DB_ENV), action)
+    return database_url()
 
 
 def make_engine(url: str, **kw) -> Engine:

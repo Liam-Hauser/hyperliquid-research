@@ -62,7 +62,7 @@ def test_backfill_subcommand_parses_dates():
 def test_main_dispatches_every_command_via_func():
     subcommands = next(a for a in build_arg_parser()._actions if isinstance(a, argparse._SubParsersAction))
     assert set(subcommands.choices) == {"backfill", "run", "sweep", "screen", "collect", "backfill-funding",
-                                        "export", "inventory", "watch", "status-page", "backup", "restore",
+                                        "export", "inventory", "init-db", "watch", "status-page", "backup", "restore",
                                         "arb-backtest", "arb-pairs"}
     for name, sub in subcommands.choices.items():
         assert callable(sub.get_default("func")), name
@@ -231,7 +231,7 @@ def test_no_command_prints_the_cheat_sheet(capsys):
     main([])
     out = capsys.readouterr().out
     assert out == cli.QUICK_HELP + "\n"
-    for word in ("collect", "watch", "inventory", "export", "status-page", "backup", "-h"):
+    for word in ("collect", "watch", "inventory", "init-db", "export", "status-page", "backup", "-h"):
         assert word in out
 
 

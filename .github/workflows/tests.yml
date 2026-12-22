@@ -59,9 +59,8 @@ jobs:
           sudo apt-get install -y postgresql-client-17
       - name: Test databases
         run: |
-          createdb hl_general_test
           createdb research_test
-          python -m alembic -c alembic_marketdata/alembic_marketdata.ini -x db_url="$MARKET_DATA_TEST_DATABASE_URL" upgrade head
+          MARKET_DATA_DATABASE_URL="${MARKET_DATA_TEST_DATABASE_URL%_test}" python -m research.cli init-db
           python -m scripts.bootstrap_research_test_assets
           python -m alembic -c alembic_research/alembic_research.ini -x db_url="$RESEARCH_TEST_DATABASE_URL" upgrade head
       - run: python -m pytest -q -rs
@@ -85,3 +84,23 @@ jobs:
         if: hashFiles('tests/scripts/test_task_scheduler.py') != ''   # the public mirror has no server scripts
         env: {RUN_TASK_SCHEDULER_TESTS: "1"}
         run: python -m pytest -q -rP tests/scripts/test_task_scheduler.py
+      - name: Remove this machine's own PostgreSQL 17, so the next step has to install one
+        if: hashFiles('scripts/setup_server.ps1') != ''
+        shell: powershell
+        run: |
+          Start-Process 'C:\Program Files\PostgreSQL\17\uninstall-postgresql.exe' -ArgumentList '--mode', 'unattended' -Wait
+          foreach ($i in 1..60) { if (-not (Get-Service postgresql-x64-17 -ErrorAction SilentlyContinue)) { break }; Start-Sleep 2 }
+          Remove-Item 'C:\Program Files\PostgreSQL\17', 'C:\PostgreSQL\17' -Recurse -Force -ErrorAction SilentlyContinue
+          if (Get-Service postgresql-x64-17 -ErrorAction SilentlyContinue) { throw 'the service is still there' }
+      - name: Set up a server for real, twice
+        if: hashFiles('scripts/setup_server.ps1') != ''
+        shell: powershell
+        run: |
+          $password = ConvertTo-SecureString 'ci-p@ss%w:#1' -AsPlainText -Force
+          foreach ($i in 1, 2) {
+              .\scripts\setup_server.ps1 -PgPassword $password
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Database tests on that server
+        if: hashFiles('scripts/setup_server.ps1') != ''
+        run: .venv/Scripts/python -m pytest -q -rs tests/research/marketdata
